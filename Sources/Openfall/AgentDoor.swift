@@ -39,7 +39,7 @@ import OpenfallCore
   @ObservationIgnored private var screens = 0
 
   /// A connection.
-  private final class Line {
+  @MainActor private final class Line {
     let socket: Int32
     let source: any DispatchSourceRead
     let guest: String
@@ -55,7 +55,7 @@ import OpenfallCore
   }
   private nonisolated static func way(_ socket: Int32) -> DispatchQueue { DispatchQueue(label: "agent-\(socket)", qos: .userInitiated) }
 
-  private final class Seat {
+  @MainActor private final class Seat {
     let line: Int32
     let guest: String
     let brain: RemoteBrain
@@ -194,15 +194,13 @@ import OpenfallCore
     data.append(10)
     guard line.unsent < 32 else { return hangUp(socket) }
     line.unsent += 1
-    line.out.async { [weak self, weak line] in
-      let isThere = AgentWay.send(data, to: socket, within: 5)
-      DispatchQueue.main.async {
-        MainActor.assumeIsolated {
-          guard let line else { return }
-          line.unsent -= 1
-          if !isThere, let self, self.lines[socket] === line { self.hangUp(socket) }
-        }
+    let out = line.out, sent = data
+    Task { [weak self] in
+      let isThere = await withCheckedContinuation { next in
+        out.async { next.resume(returning: AgentWay.send(sent, to: socket, within: 5)) }
       }
+      line.unsent -= 1
+      if !isThere, let self, self.lines[socket] === line { self.hangUp(socket) }
     }
   }
 
