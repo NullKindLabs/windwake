@@ -57,6 +57,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     "$root/Sources/Openfall/StatusPresentation.swift"
     "$root/Sources/Openfall/VoiceSession.swift"
     "$root/Sources/OpenfallCore/SpeechSegmenter.swift"
+    "$root/Sources/OpenfallCore/QuickCommand.swift"
     "$root/Tests/SpeechTests/VoiceIncrementalTestSupport.swift"
   )
 fi
@@ -65,6 +66,7 @@ swiftc "${swift_flags[@]}" -o "$bin" "${swift_sources[@]}"
 incremental_bin="$tmp/check-voice-incremental"
 swiftc "${swift_flags[@]}" -o "$incremental_bin" \
   "$root/Sources/OpenfallCore/SpeechSegmenter.swift" \
+  "$root/Sources/OpenfallCore/QuickCommand.swift" \
   "$root/Tests/SpeechTests/VoiceIncrementalTestSupport.swift" \
   "$root/Tests/SpeechTests/VoiceIncrementalTests.swift"
 

@@ -2978,7 +2978,9 @@ import SwiftUI
           isComplete: state == .complete,
           isPatient: isPatient
         )
-        beginStart(after: .milliseconds(delayMs))
+        // The wait is there for going on speaking, so the time Whisper took already counts.
+        let sinceSpeech = mic.phraseEndedAt.map { Self.elapsedMilliseconds(since: $0) } ?? 0
+        beginStart(after: .milliseconds(max(0, delayMs - max(0, sinceSpeech))))
       }
     case .ignore:
       break

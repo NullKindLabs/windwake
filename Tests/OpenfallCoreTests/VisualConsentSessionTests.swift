@@ -1795,6 +1795,7 @@ struct VisualConsentSessionTests {
       let controller = source("Sources/Openfall/AgentController.swift"),
       let appModel = source("Sources/Openfall/AppModel.swift"),
       let quickBar = source("Sources/Openfall/QuickBar.swift"),
+      let sideRail = source("Sources/Openfall/SideRail.swift"),
       let providers = source("Sources/Openfall/ProviderController.swift"),
       let capture = source("Sources/Openfall/ScreenCaptureController.swift"),
       let captureExtension = source(
@@ -1924,9 +1925,12 @@ struct VisualConsentSessionTests {
       "if !isOpen { endVisualSession?(\"Task finished.\")",
       "endVisualSession?(safe)",
       "pendingConsentSummary",
-      "hand.raised",
     ] {
       expect(quickBar.contains(token))
+    }
+
+    for token in ["bar.pendingConsentSummary()", "\"hand.raised\"", "resolveVisualConsent(id: id, approved: false)"] {
+      expect(sideRail.contains(token))
     }
 
     expect(providers.contains("var onSelectionChange: ((ModelSelection?) -> Void)?"))

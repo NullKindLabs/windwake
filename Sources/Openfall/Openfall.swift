@@ -69,7 +69,7 @@ import SwiftUI
       }
     }
 
-    Window("Step by step", id: "steps") { Panel(model: model) }
+    Window("Step by step", id: "steps") { StepsWindow(model: model) }
       .windowResizability(.contentSize)
       .windowStyle(.hiddenTitleBar)
       .windowBackgroundDragBehavior(.enabled)
@@ -86,6 +86,15 @@ import SwiftUI
       MenuBarMark(phase: model.bar.phase)
     }
   }
+}
+
+/// Builds the step by step view only once its window is open. Built in the scene itself, its
+/// controllers were made again on every pass, asked macOS for permissions each time and, by
+/// changing while they were being read, called for the next pass at once.
+private struct StepsWindow: View {
+  let model: AppModel
+
+  var body: some View { Panel(model: model) }
 }
 
 private struct MenuBarMark: View {

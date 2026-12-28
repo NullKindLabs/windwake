@@ -130,6 +130,21 @@ private struct LongText: View {
   }
 }
 
+/// Says so while a picture of the screen is, or would be, shared.
+private struct SharingLine: View {
+  let bar: QuickBar
+  var body: some View {
+    if let what = bar.pendingConsentSummary(), !what.isEmpty {
+      Label(FailureDiagnostics.sanitize(what, maxLength: 90), systemImage: "hand.raised")
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+        .help(what)
+        .accessibilityLabel("Visual sharing: \(what)")
+    }
+  }
+}
+
 private struct HeardWords: View {
   let bar: QuickBar
   var body: some View {
@@ -351,6 +366,7 @@ private struct RailQuestion: View {
 
   @ViewBuilder private func consent(_ loop: AgentLoop, _ text: String) -> some View {
     LongText(text: text, font: Look.yours(14, .medium), limit: 180)
+    SharingLine(bar: bar)
     HStack(spacing: 8) {
       Button("Look at it…") { bar.openVisualConsent?() }.buttonStyle(WordButton(isMain: true))
         .accessibilityLabel("Review preview")
@@ -405,6 +421,7 @@ private struct RailDetails: View {
           .lineLimit(2)
           .fixedSize(horizontal: false, vertical: true)
       }
+      SharingLine(bar: bar)
       if bar.takesRequest { ComposeLine(bar: bar) }
       HStack(spacing: 14) {
         Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }

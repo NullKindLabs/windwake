@@ -7,6 +7,7 @@ struct ChatGPTConnectionView: View {
   /// Off where the page already shows them.
   var showsKeychainNotices = true
   @State private var acknowledgedConsent = false
+  @AppStorage("chatGPTFast") private var isFast = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -171,6 +172,20 @@ struct ChatGPTConnectionView: View {
         .font(Look.ours(10.5))
         .foregroundStyle(Look.amber)
         .fixedSize(horizontal: false, vertical: true)
+      }
+
+      if profile.canUsePlan {
+        Toggle(isOn: $isFast) {
+          VStack(alignment: .leading, spacing: 1) {
+            Text("Fast").font(Look.ours(12, .medium)).foregroundStyle(Look.ink)
+            Text("Answers sooner. Uses your plan or credits faster.")
+              .font(Look.ours(10.5))
+              .foregroundStyle(Look.quiet)
+          }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .help("Used for models that offer it; others answer at their normal speed.")
       }
 
       if let pending = providers.pendingChatGPTRegistration {
