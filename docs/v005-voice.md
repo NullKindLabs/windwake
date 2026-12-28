@@ -54,6 +54,9 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   patient mode, when the sentence begins with something risky, or while the microphone only waits for
   the name. `EarlyRequest` holds the rules; `Openfall --early-speech` (debug build) plays them through
   the real bar, tracker and loop.
+- **Whisper starts in the pause:** 0.2 s into the quiet the phrase goes to Whisper (`EarlyFinal`). Its text is
+  used only if nothing but quiet followed; otherwise the whole phrase is read again. The time it took
+  counts towards the short wait before a task starts.
 - **Memory:** nearly all of it is the speech model, in its own process (Whisper Large v3: 1.6 GB, now
   1.3 GB; Small: 430 MB, now 350 MB). `build-speech-helper.sh` loads it without the second decoding
   state that nothing used. The model loads when the microphone opens and goes 20 seconds after it

@@ -50,11 +50,13 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 <td width="50%" valign="top">
 
 ### Voice, or just type
-- **⌥Space** opens the bar over any app, including full-screen Spaces
+- **⌥Space** opens a thin strip at the edge of the screen, over any app and in full-screen Spaces. Its line moves with your voice, shows the work, and a small drawer opens only when there is something to read or decide. Drag it to where it suits you
+- “Undo”, “copy”, “new tab”, “scroll down”, “volume up”, “play” and the like happen **at once**, without a model
 - Simple local commands (apps, known sites, web searches) work **without cloud setup**
 - They run **while you are still talking**: “open Brave and then go to Wikipedia and then search for cricket”
 - A second pointer shows where Windwake clicks and types (Settings → General)
-- Tasks run step by step with visible status, approvals, and **Stop**
+- Tasks run with visible status, approvals, and **Stop**; the model plans several steps ahead, so there is less waiting between them
+- Touch the mouse or keyboard and the task waits; it goes on by itself when you are done
 - Speech transcription runs locally and independently of reasoning and desktop observation
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
 
@@ -85,6 +87,11 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 ## Screenshots
 
 Real macOS 26 screenshots of **Windwake** (Airflow dark UI and Highwind Ice icon) have not yet been captured on an Apple silicon Mac. No mockups are presented as app screenshots here.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/github/strip-dark.png">
+  <img src="assets/github/strip.png" alt="The strip at the edge of the screen: listening, working, asking and done" width="741">
+</picture>
 
 <details>
 <summary>Legacy Openfall v0.0.2 screenshots (pre-rename reference only)</summary>
@@ -171,14 +178,15 @@ Text on a web page or inside an app can contain prompt injections meant to misle
 
 | Do this | To |
 | --- | --- |
-| `⌥Space` | Open or close the request bar |
+| `⌥Space` | Open or close the strip; during a task, open its field |
 | `Return` | Run the typed request |
-| `Esc` | Stop the running task, drop the request, or close the bar |
+| `Esc` | Stop the running task, drop the request, or close the strip |
 | `⌘,` | Open Settings |
-| `⌘W` | Close the bar, or hide the window |
+| `⌘W` | Close the strip, or hide the window |
 | Say “stop” | Stop the running task |
 | Say “never mind” | Drop the request |
-| Say “close” | Close the bar |
+| Say “close” | Close the strip |
+| Say “undo”, “new tab”, “scroll down”, “volume up”… | Do just that, at once |
 
 A spoken “yes” never approves a confirmation prompt.
 
