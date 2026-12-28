@@ -379,7 +379,7 @@ enum KeyStore {
   private func startKept() {
     kept.isBusy = { [weak self] in
       guard let self else { return true }
-      return agent.loop.state.isActive || bar.mic.isSpeaking || bar.isStarting || !bar.text.isEmpty
+      return agent.loop.state.isActive || bar.isTakingWords || bar.isStarting || !bar.text.isEmpty
     }
     kept.lastRequest = { [weak self] in self?.activity.first { $0.outcome == .done }?.request }
     kept.tell = { [weak self] in self?.bar.tell($0) }
@@ -406,10 +406,10 @@ enum KeyStore {
       guard let self else { return }
       bar.showBackground()
       guard item.isOver else { return kept.notify("Needs you: \(item.goal)") }
-      tokens += item.loop.tokens
+      tokens += item.loop?.tokens ?? 0
       kept.notify(item.status)
       var outcome = Activity.Outcome.done
-      if case .stopped = item.loop.state { outcome = .stopped }
+      if case .stopped = item.state { outcome = .stopped }
       record(item.goal, outcome, item.status, origin: .localCommand)
     }
     background.onEmpty = { [weak self] in self?.bar.backgroundIsEmpty() }

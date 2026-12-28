@@ -18,12 +18,16 @@ public struct ScreenControl: Equatable, Sendable {
   public let isSearch: Bool
   /// What is typed now goes here. Only kept for fields.
   public let isFocused: Bool
+  /// What Return presses when it is typed here: the name of the form's button, "" for one without a
+  /// name. Nil when that is not known.
+  public let returnPresses: String?
   public init(
     id: Int, kind: Kind, label: String, value: String = "", isSecure: Bool = false,
     isAddressBar: Bool = false, isBrowserUI: Bool = false, isSearch: Bool = false,
-    isFocused: Bool = false
+    isFocused: Bool = false, returnPresses: String? = nil
   ) {
     self.isFocused = isFocused
+    self.returnPresses = returnPresses
     self.id = id
     self.kind = kind
     self.label = label
@@ -575,11 +579,7 @@ public enum AgentStep: Equatable, Sendable {
     case .ask(let text): return text
     case .keep(let order):
       let what = order.request.map { ": \(ScreenState.clean($0, 200))" } ?? ""
-      let isNow = switch order.start {
-      case .background, .tool: true
-      default: false
-      }
-      return (isNow ? "" : order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
+      return (!order.isLater ? "" : order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
     }
   }
 }

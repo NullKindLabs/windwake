@@ -143,6 +143,55 @@
       try await act(.type(id: id("Search plants", screen), text: "red rose", submit: true))
       check(text().contains("Other page /found?q=red+rose"), "sends a form", text())
       world.close()
+      try await staysInBounds()
+    }
+
+    /// What is pressed is what was judged.
+    private static func staysInBounds() async throws {
+      let server = Server(["/": """
+        <title>Till</title><form action="/paid"><input name="amount" aria-label="Amount"><button>Pay now</button></form>
+        <form action="/in"><input aria-label="Name"><input type="password" aria-label="Password"><button>Sign in</button></form>
+        <button aria-label="Pay 40">Read more</button><p>Twice</p><p>Twice</p><p onclick="this.textContent='Opened'">Once</p>
+        <iframe src="/inside" title="Card form" width="400" height="200"></iframe>
+        <button onclick="for(;;);">Hang</button>
+        """])
+      let base = await server.address()
+      let world = WebWorld(isPersistent: false)
+      var screen = try await world.observe()
+      func act(_ step: AgentStep) async throws {
+        try await world.perform(step, on: screen)
+        screen = try await world.observe()
+      }
+      func refuses(_ step: AgentStep, _ what: String) async {
+        do {
+          try await world.perform(step, on: screen)
+          check(false, what, step)
+        } catch { check(true, what) }
+      }
+      func id(_ label: String) -> Int { screen.controls.first { $0.label == label }?.id ?? -1 }
+      func verdict(_ step: AgentStep) -> AgentPolicy.Verdict {
+        AgentPolicy.decide(step, on: screen, goal: "put 40 into the amount and pay", granted: [WebWorld.name], approvals: Approvals())
+      }
+      func asks(_ step: AgentStep) -> Bool { if case .confirm = verdict(step) { true } else { false } }
+      try await act(.url(URL(string: base + "/")!))
+      check(asks(.type(id: id("Amount"), text: "40", submit: true)), "Return that pays asks", verdict(.type(id: id("Amount"), text: "40", submit: true)))
+      check(!asks(.type(id: id("Amount"), text: "40", submit: false)), "filling in does not")
+      try await act(.type(id: id("Amount"), text: "40", submit: false))
+      check(asks(.press(.enter)), "nor does a later Return slip through", screen.rendered(lookingFor: ""))
+      try await act(.press(.tab))
+      check(screen.controls.first(where: \.isFocused)?.label == "Pay now" && asks(.press(.enter)), "Return on the button asks", screen.rendered(lookingFor: ""))
+      for _ in 0..<2 { try await act(.press(.tab)) }
+      check(screen.controls.first(where: \.isFocused)?.label == "Sign in", "Tab leaves passwords out", screen.rendered(lookingFor: ""))
+      await refuses(.clickText("Read more"), "a text with another name is not pressed")
+      await refuses(.clickText("Twice"), "nor one that is there twice")
+      try await act(.clickText("Once"))
+      check(screen.rendered(lookingFor: "").contains("Opened"), "a plain text can be pressed")
+      check(screen.isPartial && screen.rendered(lookingFor: "").contains("Card form"), "names what it cannot read")
+      let began = Date()
+      do { try await act(.click(id("Hang"))); check(false, "notices a page that hangs") } catch {
+        check(Date().timeIntervalSince(began) < 15, "notices a page that hangs", error)
+      }
+      world.close()
     }
 
     private static func worksByItself() async throws {
@@ -160,12 +209,13 @@
       }
       try tasks.start("pay the bill at \(base)", isPersistent: false)
       let item = tasks.items[0]
-      check(await wait(10) { if case .confirming = item.loop.state { true } else { !item.loop.state.isActive } }, "asks", item.loop.state)
-      guard case .confirming = item.loop.state else { return check(false, "asks before it pays", item.loop.state) }
+      check(await wait(10) { if case .confirming = item.state { true } else { !item.state.isActive } }, "asks", item.state)
+      guard case .confirming = item.state else { return check(false, "asks before it pays", item.state) }
       check(tasks.hasNews && news > 0, "tells that it waits")
-      item.loop.respond(true)
-      check(await wait(10) { item.isOver }, "comes to an end", item.loop.state)
-      check(item.loop.state == .finished("It is paid."), "finishes", item.loop.state)
+      item.loop?.respond(true)
+      check(await wait(10) { item.isOver }, "comes to an end", item.state)
+      check(item.state == .finished("It is paid."), "finishes", item.state)
+      check(item.loop == nil, "and lets its page go")
       for number in 0..<BackgroundTasks.most { try tasks.start("look at \(base) \(number)", isPersistent: false) }
       do {
         try tasks.start("one more", isPersistent: false)

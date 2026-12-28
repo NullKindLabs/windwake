@@ -2374,7 +2374,7 @@ public enum AgentPrompt {
           }
           // What a page says must not come back day after day.
           if !order.isFrom(context.policyUserWords) {
-            let response = await confirm(summary, order.start == .background ? "Some of these words are not yours." : "This will run later, and some of its words are not yours.")
+            let response = await confirm(summary, order.isLater ? "This will run later, and your request does not say so." : "Your request does not say so.")
             guard isCurrent(run) else { return }
             switch response {
             case .cancelled: return
@@ -2385,7 +2385,7 @@ public enum AgentPrompt {
               continue
             case .declined:
               log.append(Entry(id: log.count, text: summary, outcome: .declined))
-              state = .finished(order.start == .background ? "I did not start it." : "I did not save it.")
+              state = .finished(order.isLater ? "I did not save it." : "I did not start it.")
               return
             case .approved: break
             }

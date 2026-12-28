@@ -311,6 +311,8 @@ import SwiftUI
     !voiceTurnBuffer.isEmpty || pendingVoiceTurnID != nil
       || pendingSpellingTurnText != nil || pendingSpellingTurnID != nil
   }
+  /// The user is saying something, or it is still being worked out.
+  var isTakingWords: Bool { mic.isSpeaking || mic.isTranscribing || hasPendingVoiceTurnOrSpelling }
 
   #if DEBUG
     /// Injects deterministic speech readiness and simulated microphone capture state in smoke tests.
@@ -1052,6 +1054,8 @@ import SwiftUI
     if isPanelKey { releaseKeyboard() }
     // Nothing is left to show, and nobody is listening.
     guard !isTaskActive, text.isEmpty else { return }
+    // Then what waits in the background has its turn.
+    if background?.hasNews == true { return showBackground() }
     if !isOpen { hidePanel() } else if !isListening { dismiss() }
   }
 

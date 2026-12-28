@@ -167,7 +167,6 @@ private struct BackgroundLine: View {
   @State private var reply = ""
 
   var body: some View {
-    let loop = item.loop
     VStack(alignment: .leading, spacing: 6) {
       Text(item.goal)
         .font(Look.ours(11.5))
@@ -179,10 +178,10 @@ private struct BackgroundLine: View {
       } else {
         Text(item.status).font(Look.ours(12)).foregroundStyle(Look.ink.opacity(0.8)).lineLimit(1)
       }
-      if let message = loop.approvalMessage, case .confirming = loop.state {
+      if let message = item.loop?.approvalMessage, case .confirming = item.state {
         LongText(text: message, font: Look.yours(13, .regular), limit: 160)
       }
-      if case .asking = loop.state {
+      if case .asking = item.state {
         TextField("Your answer", text: $reply, prompt: Text("Type your answer").foregroundStyle(Look.quiet), axis: .vertical)
           .textFieldStyle(.plain)
           .lineLimit(1...3)
@@ -191,17 +190,17 @@ private struct BackgroundLine: View {
           .onSubmit(answer)
       }
       HStack(spacing: 12) {
-        switch loop.state {
+        switch item.state {
         case .confirming:
-          Button("Allow") { loop.respond(true) }.buttonStyle(WordButton(isMain: true))
-          Button("Don’t") { loop.respond(false) }.buttonStyle(WordButton())
+          Button("Allow") { item.loop?.respond(true) }.buttonStyle(WordButton(isMain: true))
+          Button("Don’t") { item.loop?.respond(false) }.buttonStyle(WordButton())
         case .asking:
           Button("Answer", action: answer).buttonStyle(WordButton(isMain: true))
             .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         default: EmptyView()
         }
         if !item.isOver { Button("Show") { tasks.show(item) }.buttonStyle(PlainWord()) }
-        if case .finished(let text) = loop.state {
+        if case .finished(let text) = item.state {
           Button("Copy") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
@@ -217,9 +216,9 @@ private struct BackgroundLine: View {
 
   private func answer() {
     let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, case .asking = item.loop.state else { return }
+    guard !text.isEmpty, case .asking = item.state else { return }
     reply = ""
-    item.loop.answer(text)
+    item.loop?.answer(text)
   }
 }
 

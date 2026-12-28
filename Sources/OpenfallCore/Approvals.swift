@@ -279,14 +279,19 @@ extension AgentPolicy {
       guard let control = screen.control(id), !control.isSearch, control.kind == .area || isMessage(control) else {
         return nil
       }
-      return text
+      // A longer text only gets more, so all of it goes.
+      return control.kind == .area && !control.value.isEmpty ? control.value + text : text
     case .press(.enter):
       return (drafts.first(where: \.isFocused) ?? (drafts.count == 1 ? drafts[0] : nil))?.value
     case .click(let id):
       guard let label = screen.control(id)?.label.lowercased(),
         !Set(words(label)).isDisjoint(with: ["send", "reply", "post", "publish", "submit", "share", "tweet", "comment"])
       else { return nil }
-      return drafts.max { $0.value.count < $1.value.count }?.value
+      // A button sends the text above it; one that stands on top, the text below.
+      let order = screen.controls.map(\.id)
+      guard let place = order.firstIndex(of: id) else { return nil }
+      func at(_ draft: ScreenControl) -> Int { order.firstIndex(of: draft.id) ?? 0 }
+      return (drafts.last { at($0) < place } ?? drafts.first)?.value
     default: return nil
     }
   }
@@ -301,7 +306,7 @@ extension AgentPolicy {
     return own.count >= 6 && new * 2 > own.count ? "Windwake wrote this for you. Have a look before it goes." : nil
   }
 
-  static func isMessage(_ control: ScreenControl) -> Bool {
+  public static func isMessage(_ control: ScreenControl) -> Bool {
     !Set(words(control.label)).isDisjoint(with: ["message", "comment", "reply", "chat", "post", "email"])
   }
 
@@ -312,6 +317,25 @@ extension AgentPolicy {
   static func serious(
     _ step: AgentStep, on screen: ScreenState, goal: String, elsewhere: [String] = [], carried: Int = 0
   ) -> (kind: SeriousKind, reason: String)? {
+    // Return on a button presses it, and in a form it presses the button of that form.
+    var pressed: (kind: SeriousKind, reason: String)?
+    func press(_ control: ScreenControl) {
+      if !control.acceptsText { return pressed = serious(.click(control.id), on: screen, goal: goal) }
+      guard let name = control.returnPresses, !control.isSearch else { return }
+      guard !name.isEmpty else {
+        return pressed = wantsToSend(in: goal) ? nil : (.sending, "Return sends this form, and its button has no name.")
+      }
+      let button = ScreenControl(id: (screen.controls.map(\.id).max() ?? 0) + 1, kind: .button, label: name)
+      pressed = serious(
+        .click(button.id), on: ScreenState(app: screen.app, window: screen.window, lines: screen.lines + [.control(button)]),
+        goal: goal)
+    }
+    switch step {
+    case .type(let id, _, true): screen.control(id).map(press)
+    case .press(.enter): screen.controls.first(where: \.isFocused).map(press)
+    default: break
+    }
+    if let pressed { return pressed }
     switch step {
     case .click(let id):
       guard let control = screen.control(id), !control.acceptsText else { return nil }

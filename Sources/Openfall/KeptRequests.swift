@@ -37,7 +37,7 @@ import UserNotifications
 
   @ObservationIgnored private let file: URL?
   @ObservationIgnored private var clock: Task<Void, Never>?
-  @ObservationIgnored private var waiting: [Task<Void, Never>] = []
+  @ObservationIgnored private var waiting: [UUID: Task<Void, Never>] = [:]
   @ObservationIgnored private var eyes: [UUID: Task<Void, Never>] = [:]
   @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
@@ -104,11 +104,13 @@ import UserNotifications
   }
 
   func remove(_ id: UUID) {
+    waiting.removeValue(forKey: id)?.cancel()
     list.remove(id)
     save()
   }
 
   func setPaused(_ id: UUID, _ isPaused: Bool) {
+    if isPaused { waiting.removeValue(forKey: id)?.cancel() }
     list.update(id) { $0.isPaused = isPaused }
     save()
   }
@@ -148,15 +150,18 @@ import UserNotifications
       } else if item.isMissed {
         say("Not done, because the Mac was asleep or Windwake was closed: \(request). You find it in Settings → Saved.")
       } else {
-        runWhenQuiet(request, app: nil)
+        runWhenQuiet(request, id: item.item.id)
       }
     }
   }
 
   /// Never takes the Mac out of the user's hands: it waits for a moment without keys and clicks.
-  private func runWhenQuiet(_ request: String, app: NSRunningApplication?) {
-    waiting.append(
+  /// `seen` is the window it is about, as it was then.
+  private func runWhenQuiet(_ request: String, id: UUID, app: NSRunningApplication? = nil, seen: (AXRef, String)? = nil) {
+    waiting[id]?.cancel()
+    waiting[id] =
       Task { [weak self] in
+        defer { if !Task.isCancelled { self?.waiting[id] = nil } }
         let end = ContinuousClock.now + .seconds(KeptList.grace)
         var hasTold = false
         while !Task.isCancelled, let self {
@@ -164,7 +169,12 @@ import UserNotifications
             if let app, !app.isTerminated {
               DesktopWorld.bringForward(app)
               for _ in 0..<40 where !app.isActive { try? await Task.sleep(for: .milliseconds(25)) }
+              if let (window, title) = seen, !(await Self.raise(window.element, title, of: app)) {
+                return self.say("The window in \(app.localizedName ?? "the app") shows something else now, so I did not do this: \(request)")
+              }
               guard !Task.isCancelled else { return }
+            } else if app != nil {
+              return self.say("The app was closed, so I did not do this: \(request)")
             }
             return self.run(request, app)
           }
@@ -177,9 +187,20 @@ import UserNotifications
           }
           try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(300))
         }
-      })
-    waiting.removeAll(where: \.isCancelled)
-    if waiting.count > 20 { waiting.removeFirst(waiting.count - 20) }
+      }
+  }
+
+  /// Brings the very window forward. False when it is gone or shows something else by now.
+  private static func raise(_ window: AXUIElement, _ title: String, of app: NSRunningApplication) async -> Bool {
+    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+    for _ in 0..<20 {
+      if let front = ScreenReader.window(of: app.processIdentifier), CFEqual(front, window) {
+        return ScreenReader.string(ScreenReader.attribute(window, kAXTitleAttribute)) == title
+      }
+      try? await Task.sleep(for: .milliseconds(25))
+    }
+    return false
   }
 
   private static var secondsWithoutInput: Double {
@@ -232,14 +253,16 @@ import UserNotifications
       if read.isGone {
         failures += 1
         if failures > 5 { return say("The window in \(watch.app) is gone, so I stopped watching it.") }
-      } else if pace.shouldAsk(about: read.state.rendered, at: .now) {
+      }
+      let title = ScreenReader.string(ScreenReader.attribute(watch.window.element, kAXTitleAttribute))
+      if !read.isGone, pace.shouldAsk(about: read.state.rendered, at: .now) {
         do {
           let raw = try await ask(WindowWatch.system, WindowWatch.question(watch.sight, screen: read.state))
           guard !Task.isCancelled else { return }
           failures = 0
           if let answer = WindowWatch.answer(raw) {
             say(answer)
-            if let then = watch.then { runWhenQuiet(then, app: app) }
+            if let then = watch.then { runWhenQuiet(then, id: watch.id, app: app, seen: (watch.window, title)) }
             return
           }
         } catch {

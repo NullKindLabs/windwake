@@ -84,6 +84,8 @@ import WebKit
     let k, l: String?
     let v, t: String?
     let s, q, f, h: Bool?
+    /// What Return presses there.
+    let e: String?
   }
   private struct Page: Decodable {
     let title, url: String
@@ -91,8 +93,27 @@ import WebKit
     let more: Bool
   }
 
+  private struct Stuck: LocalizedError { var errorDescription: String? { "The page does not answer any more." } }
+  private final class Once { var isDone = false }
+  /// Its answer as text. A page that hangs never gives one, so this does not wait for it forever.
+  private struct Answer: @unchecked Sendable { let value: Any? }
+
   private func script(_ body: String, _ arguments: [String: Any] = [:]) async throws -> Any? {
-    try await view.callAsyncJavaScript(body, arguments: arguments, in: nil, contentWorld: Self.scripts)
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Answer, any Error>) in
+      let once = Once()
+      let limit = Task {
+        try await Task.sleep(for: .seconds(6))
+        guard !once.isDone else { return }
+        once.isDone = true
+        continuation.resume(throwing: Stuck())
+      }
+      view.callAsyncJavaScript(body, arguments: arguments, in: nil, in: Self.scripts) { result in
+        guard !once.isDone else { return }
+        once.isDone = true
+        limit.cancel()
+        continuation.resume(with: result.map { Answer(value: $0) })
+      }
+    }.value
   }
 
   /// Waits until the page is there and rests, but not forever: some never do.
@@ -105,7 +126,15 @@ import WebKit
       try Task.checkCancellation()
       let waited = clock.now - began
       if waited > .seconds(8) { return }
-      let state = try? await script("return __windwake.state()") as? [String: Any]
+      let state: [String: Any]?
+      do {
+        state = try await script("return __windwake.state()") as? [String: Any]
+      } catch let error as Stuck {
+        throw error
+      } catch {
+        // The page is changing just now.
+        state = nil
+      }
       let changes = state?["changes"] as? Int ?? 0, idle = state?["idle"] as? Double ?? 0
       let isThere = state?["ready"] as? Bool == true && !view.isLoading
       let hasBegun = patience.map { changes != mark || waited > $0 } ?? true
@@ -147,7 +176,8 @@ import WebKit
           .control(
             ScreenControl(
               id: id, kind: kind, label: line.l ?? "", value: line.s == true ? "" : line.v ?? "",
-              isSecure: line.s ?? false, isSearch: line.q ?? false, isFocused: line.f ?? false)))
+              isSecure: line.s ?? false, isSearch: line.q ?? false, isFocused: line.f ?? false,
+              returnPresses: line.e)))
       } else {
         lines.append(.text(line.t ?? ""))
       }
@@ -292,6 +322,15 @@ import WebKit
         return null;
       };
       const byIDs = (el, ids) => clean(ids.split(/\s+/).map(id => el.getRootNode().getElementById?.(id)?.textContent || "").join(" "));
+      // The button that Return presses in this field: the first one of its form that sends it.
+      const sender = el => el.localName === "input" && el.form ? [...el.form.elements].find(b => !b.disabled && (b.type === "submit" || b.type === "image")) : null;
+      const pressedBy = el => {
+        if (el.localName !== "input" || !el.form) return undefined;
+        const button = sender(el);
+        return button ? nameOf(button, "button") : "";
+      };
+      const focused = () => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el; };
+      const isSecret = el => el?.type === "password";
       const nameOf = (el, kind) => {
         let name = clean(el.getAttribute("aria-label")) || (el.getAttribute("aria-labelledby") ? byIDs(el, el.getAttribute("aria-labelledby")) : "");
         if (!name && el.labels?.length) name = clean([...el.labels].map(l => l.contains(el) && el.innerText ? l.innerText.replace(el.innerText, "") : l.innerText).join(" "));
@@ -312,9 +351,9 @@ import WebKit
       w.state = () => ({ changes: w.changes, idle: performance.now() - w.last, ready: document.readyState !== "loading" });
       w.look = () => {
         const lines = []; w.all = []; w.els = []; w.names = [];
-        let more = false;
-        const focused = () => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el; };
+        let more = false, unread = false;
         const active = focused();
+        w.focus = active; w.returns = [];
         const put = (line, el) => { if (lines.length >= 4000) { more = true; return; } lines.push(line); w.all.push(el); };
         const walk = node => {
           if (more) return;
@@ -327,6 +366,15 @@ import WebKit
             put({ t: text.slice(0, 2000), h: isOut(rect) }, node.parentElement);
             return;
           }
+          if (node.localName === "iframe") {
+            // Another page inside this one, such as a payment form. It cannot be read, so it is named.
+            const rect = node.getBoundingClientRect();
+            if (rect.width < 120 || rect.height < 60 || !node.checkVisibility({ visibilityProperty: true })) return;
+            let host = ""; try { host = new URL(node.src).host; } catch {}
+            put({ t: "(another page is embedded here and cannot be read or used: " + (clean(node.title) || host || "no name").slice(0, 100) + ")", h: isOut(rect) }, node);
+            unread = true;
+            return;
+          }
           if (node.nodeType !== 1 || skip.has(node.localName) || node.getAttribute("aria-hidden") === "true") return;
           if (!node.checkVisibility({ visibilityProperty: true })) { if (getComputedStyle(node).display !== "contents") return; }
           const kind = kindOf(node);
@@ -334,8 +382,8 @@ import WebKit
             const name = nameOf(node, kind), rect = node.getBoundingClientRect(), secure = node.type === "password";
             if (kind !== "item" || name && name.length <= 160) {
               if (rect.width > 0 && rect.height > 0) {
-                w.els.push(node); w.names.push(name);
-                put({ k: kind, l: name, v: secure ? "" : valueOf(node, kind), s: secure, h: isOut(rect), f: node === active,
+                w.els.push(node); w.names.push(name); w.returns.push(pressedBy(node));
+                put({ k: kind, l: name, v: secure ? "" : valueOf(node, kind), s: secure, h: isOut(rect), f: node === active, e: pressedBy(node),
                   q: node.type === "search" || node.getAttribute("role") === "searchbox" || !!node.closest('[role="search"], search') && kind === "field" }, node);
               }
               return;
@@ -346,7 +394,7 @@ import WebKit
           if (node.shadowRoot) for (const slot of node.shadowRoot.querySelectorAll("slot")) for (const child of slot.assignedNodes()) walk(child);
         };
         if (document.body) walk(document.body);
-        return { title: document.title, url: location.href, lines, more };
+        return { title: document.title, url: location.href, lines, more: more || unread };
       };
       const find = (id, name) => {
         const el = w.els[id - 1];
@@ -369,8 +417,16 @@ import WebKit
       };
       w.click = (id, name) => { const el = find(id, name); return el ? press(el) : gone; };
       w.clickText = text => {
-        const found = w.all.filter(el => el?.isConnected && clean(el.innerText) === clean(text));
-        return found.length ? press(found[found.length - 1]) : "That exact text is not in view.";
+        const all = [...new Set(w.all)].filter(el => el?.isConnected && clean(el.innerText) === clean(text));
+        const inView = all.filter(el => !isOut(el.getBoundingClientRect()));
+        const found = (inView.length ? inView : all).filter((el, _, list) => !list.some(other => other !== el && el.contains(other)));
+        if (!found.length) return "That exact text is not in view.";
+        if (found.length > 1) return "That text is there more than once. Click a control by its id.";
+        // What was judged is the text, so it must be the whole name of what is pressed.
+        let owner = found[0];
+        while (owner && !w.els.includes(owner)) owner = owner.parentElement || owner.getRootNode().host;
+        if (owner && nameOf(owner, kindOf(owner)) !== clean(text)) return "That text belongs to a control with another name. Click that one by its id.";
+        return press(owner || found[0]);
       };
       const key = (el, name) => {
         const code = { Enter: 13, Escape: 27, Tab: 9, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39 }[name];
@@ -378,7 +434,7 @@ import WebKit
         const goesOn = fire("keydown") && (name !== "Enter" || fire("keypress"));
         if (goesOn && name === "Enter") {
           if (el.localName === "input" && el.form) {
-            const button = [...el.form.elements].find(b => !b.disabled && (b.type === "submit" || b.type === "image"));
+            const button = sender(el);
             button ? button.click() : el.form.requestSubmit();
           } else if (["a", "button", "summary"].includes(el.localName)) el.click();
         }
@@ -387,7 +443,8 @@ import WebKit
       w.type = async (id, name, text, submit) => {
         const el = find(id, name);
         if (!el) return gone;
-        if (el.type === "password") return "Password fields are off limits.";
+        if (isSecret(el)) return "Password fields are off limits.";
+        if (submit && pressedBy(el) !== w.returns[id - 1]) return gone;
         if (el.localName === "select") {
           const wanted = clean(text).toLowerCase(), options = [...el.options];
           const option = options.find(o => clean(o.text).toLowerCase() === wanted) || options.find(o => clean(o.text).toLowerCase().startsWith(wanted));
@@ -407,15 +464,23 @@ import WebKit
           el.dispatchEvent(new Event("change", { bubbles: true }));
           if (el.value !== whole) { await new Promise(r => setTimeout(r, 60)); if (!el.value) return "The field did not take the text."; }
         }
+        if (submit && pressedBy(el) !== w.returns[id - 1]) return "The form changed while typing, so Return was not pressed.";
         if (submit) { await new Promise(r => setTimeout(r, 40)); key(el, "Enter"); }
         return "";
       };
       w.press = name => {
-        const el = document.activeElement || document.body, page = document.scrollingElement;
+        const el = focused() || document.body, page = document.scrollingElement;
         const keys = { enter: "Enter", escape: "Escape", up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight" };
+        if (isSecret(el) && name !== "tab") return "Password fields are off limits.";
+        if (name === "enter") {
+          // Only what was seen, and what Return does there was judged.
+          const at = w.els.indexOf(el), known = document.activeElement === document.body || at >= 0;
+          if (!known || el !== w.focus || at >= 0 && (pressedBy(el) !== w.returns[at] || nameOf(el, kindOf(el)) !== w.names[at]) && !["field", "area"].includes(kindOf(el))) return "The cursor is somewhere else than when the page was read.";
+          if (at >= 0 && pressedBy(el) !== w.returns[at]) return gone;
+        }
         if (name === "tab") {
-          const at = w.els.indexOf(el);
-          (w.els[at + 1] || w.els[0])?.focus();
+          const open = w.els.filter(other => other.isConnected && !isSecret(other)), at = w.els.indexOf(el);
+          (open.find(other => w.els.indexOf(other) > at) || open[0])?.focus();
         } else if (keys[name]) key(el, keys[name]);
         else if (name === "home") page.scrollTo({ top: 0, behavior: "instant" });
         else if (name === "end") page.scrollTo({ top: page.scrollHeight, behavior: "instant" });

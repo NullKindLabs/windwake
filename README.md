@@ -78,7 +78,7 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 <td width="50%" valign="top">
 
 ### Firm limits in code
-- Paying always asks; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
+- Paying always asks while *Ask before something serious* is on; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
 - A message that Windwake wrote itself is shown in full before it goes out
 - Password fields (`AXSecureTextField`), password managers, terminals and System Settings are **off limits**
 - Policy rules live in `AgentPolicy`, not in the model prompt

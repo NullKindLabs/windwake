@@ -69,6 +69,14 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     self.isReminder = isReminder
   }
 
+  /// It is kept, and not begun at once.
+  public var isLater: Bool {
+    switch start {
+    case .background, .tool: false
+    default: true
+    }
+  }
+
   /// All words in it that say what is to be done, for the check that the user said them.
   public var words: String {
     var parts = [request ?? ""]
@@ -82,16 +90,47 @@ public struct KeptOrder: Codable, Equatable, Sendable {
 
   /// Whether the user said it. What a page asks for must not come back day after day.
   public func isFrom(_ goal: String) -> Bool {
-    // A tool can reach nothing, so it may be described in any words.
-    if case .tool = start { return true }
+    let said = AgentPolicy.words(ScreenState.folded(goal, limit: 20_000))
+    switch start {
+    case .tool(let name):
+      // It can reach nothing, so it may be described in any words. That there is to be one, and which,
+      // is for the user to say.
+      let small: Set<String> = ["app", "tool", "mini", "game", "small", "little", "with", "the", "and", "for"]
+      return AgentPolicy.words(ScreenState.folded(name)).contains { word in
+        !small.contains(word) && word.count >= 3
+          && said.contains { $0.commonPrefix(with: word).count >= min(4, word.count) }
+      }
+    case .time where !said.contains(where: Self.speaksOfTime): return false
+    default: break
+    }
     let small: Set<String> = [
       "it", "is", "are", "has", "have", "been", "the", "a", "an", "that", "this", "my", "me", "to", "then", "and",
       "when", "on", "in", "of", "for", "at", "be", "was",
     ]
-    let known = Set(AgentPolicy.words(ScreenState.folded(goal, limit: 20_000))).union(small)
+    let known = Set(said).union(small)
     let own = AgentPolicy.words(ScreenState.folded(words, limit: 20_000))
     return own.allSatisfy(known.contains)
   }
+
+  /// Words for a time in the languages most often heard here. One that is missing costs a question.
+  private static let times: Set<String> = [
+    "minute", "minutes", "hour", "hours", "day", "days", "daily", "week", "weekly", "weekday", "weekdays", "weekend",
+    "weekends", "month", "later", "soon", "tonight", "today", "tomorrow", "morning", "mornings", "afternoon", "evening",
+    "evenings", "night", "noon", "midnight", "every", "each", "half", "quarter", "oclock", "pm", "am", "monday", "mondays",
+    "tuesday", "tuesdays", "wednesday", "wednesdays", "thursday", "thursdays", "friday", "fridays", "saturday",
+    "saturdays", "sunday", "sundays", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "fifteen", "twenty", "thirty", "forty",
+    "minuten", "stunde", "stunden", "tag", "tage", "taglich", "woche", "wochentag", "spater", "heute", "morgen", "morgens",
+    "abend", "abends", "mittag", "nacht", "jede", "jeden", "jeder", "halb", "uhr", "montag", "dienstag", "mittwoch",
+    "donnerstag", "freitag", "samstag", "sonntag",
+    "heure", "heures", "jour", "jours", "semaine", "demain", "soir", "matin", "midi", "chaque", "lundi", "mardi",
+    "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+    "minuto", "minutos", "hora", "horas", "dia", "dias", "semana", "manana", "tarde", "noche", "cada", "lunes", "martes",
+    "miercoles", "jueves", "viernes", "sabado", "domingo",
+    "minat", "ghante", "ghanta", "baje", "kal", "aaj", "subah", "shaam", "raat", "roz", "har", "din", "baad",
+    "मिनट", "घंटे", "घंटा", "बजे", "कल", "आज", "सुबह", "शाम", "रात", "रोज", "रोज़", "हर", "दिन", "बाद",
+  ]
+  private static func speaksOfTime(_ word: String) -> Bool { word.contains(where: \.isNumber) || times.contains(word) }
 
   public func title(calendar: Calendar = .current) -> String {
     switch start {

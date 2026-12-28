@@ -1345,7 +1345,8 @@ enum ScreenReader {
       try requireControl()
       guard app.isActive else { throw Problem("Focus moved away while typing.") }
       if chunk == "\n" {
-        try post(36, [], to: app)
+        // In a chat, Return alone would send the first line.
+        try post(36, AgentPolicy.isMessage(control) ? .maskShift : [], to: app)
       } else {
         let units = Array(chunk.utf16)
         for down in [true, false] {
