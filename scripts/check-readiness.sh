@@ -40,8 +40,8 @@ run_step() {
 }
 
 run_step "00-check-privacy" "$root/scripts/check-privacy.sh"
-run_step "01-openfall-checks" swift run OpenfallChecks
-run_step "02-build-openfall" swift build --product Openfall
+run_step "01-windwake-checks" swift run OpenfallChecks
+run_step "02-build-windwake" swift build --product Openfall
 
 exe="$root/.build/debug/Openfall"
 if [[ ! -x "$exe" ]]; then

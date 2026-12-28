@@ -41,7 +41,7 @@ for name in "${names[@]}"; do
   rm -f "$out_dir/$name.png"
 done
 
-pkg="$tmp/Openfall"
+pkg="$tmp/Windwake"
 mkdir -p "$pkg"
 cp "$root/Package.swift" "$pkg/Package.swift"
 cp -R "$root/Sources" "$pkg/Sources"

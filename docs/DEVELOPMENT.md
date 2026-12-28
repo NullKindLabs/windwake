@@ -1,6 +1,6 @@
 # Development notes
 
-How **Windwake** (formerly Openfall) is built, audited and verified. Internal Swift module names and source paths stay `OpenfallCore` / `Openfall` / `OpenfallChecks`, and the upgrade identity stays `app.openfall.desktop`, so existing Accessibility permissions, Keychain entries, `UserDefaults` preferences and saved workflows carry over cleanly.
+How **Windwake** (repository [`NullKindLabs/windwake`](https://github.com/NullKindLabs/windwake)) is built, audited and verified. Internal Swift module names and source paths stay `OpenfallCore` / `Openfall` / `OpenfallChecks`, and the upgrade identity stays `app.openfall.desktop`, so existing Accessibility permissions, Keychain entries, `UserDefaults` preferences and saved workflows carry over cleanly.
 
 For user-facing behavior and privacy disclosures, read the [README](../README.md). The numbered sections 0.5–0.18 below are preserved historical prototype notes from before the Windwake rename.
 
@@ -92,8 +92,8 @@ scripts/check-layout.sh /abs/out/folder  # temporary harness rendering idle + Ca
 scripts/build-dmg.sh                     # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
-- `scripts/check-readiness.sh` runs `00-check-privacy`, `01-openfall-checks`, `02-build-openfall`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows`, `--check-cancel`, `--check-agent-ui`, and `--check-bar`. It strips provider keys before running and stores logs under `.build/readiness/`. Note: UI checks launch/activate real Safari and Calculator in an isolated session; the wake-word fixture stays `"Hey Openfall"` until `WakePhrase`/`BarTests`/`BarSmoke` migrate to `"Hey Windwake"`.
-- `scripts/check-layout.sh` builds a temporary copy under `${TMPDIR:-/tmp}/windwake-layout.XXXXXX` and matches either `Windwake` or `Openfall` window titles during transition. It imports `ScreenCaptureKit` **only inside that temporary test harness** (falling back to `layer.render(in:)`), never in the shipped app.
+- `scripts/check-readiness.sh` runs `00-check-privacy`, `01-windwake-checks`, `02-build-windwake`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows`, `--check-cancel`, `--check-agent-ui`, and `--check-bar`. It strips provider keys before running and stores logs under `.build/readiness/`. Note: UI checks launch/activate real Safari and Calculator in an isolated session; the wake-word fixture uses `"Hey Windwake"`, while legacy `"Hey Openfall"` phrasing remains covered by the unit and smoke tests.
+- `scripts/check-layout.sh` builds a temporary copy under `${TMPDIR:-/tmp}/windwake-layout.XXXXXX` and matches `Windwake` (and legacy `Openfall`) window titles for upgrade compatibility. It imports `ScreenCaptureKit` **only inside that temporary test harness** (falling back to `layer.render(in:)`), never in the shipped app.
 - `scripts/build-dmg.sh` verifies release-only binary (no `--check-agent-ui`), `codesign --verify --deep --strict`, `scripts/verify-speech-bundle.sh --expected-arch arm64 --require-parakeet` inside the mounted DMG (unless `ALLOW_MISSING_SPEECH_BUNDLE=1`, never set in release CI), `arm64`-only via `lipo -archs`, preserved `CFBundleIdentifier` (`app.openfall.desktop`) and `CFBundleExecutable` (`Openfall`), `CFBundleName`/`CFBundleDisplayName` (`Windwake`), required `NSScreenCaptureUsageDescription`, non-empty `AppIcon.icns`, mounted `/Applications` symlink, read-only mount, and `SHA256SUMS.txt`.
 
 ## Release gate checklist (macOS 26, Apple silicon)
