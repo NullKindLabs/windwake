@@ -81,6 +81,254 @@ enum SpeechError: LocalizedError, Equatable, Sendable {
   }
 }
 
+// MARK: - Redacted Worker Metrics
+
+enum SpeechRequestKind: String, Codable, Equatable, Sendable {
+  case final
+  case partial
+}
+
+enum SpeechWorkerKind: String, Codable, Equatable, Sendable {
+  case warmHelper = "warm-helper"
+  case whisperCLI = "whisper-cli"
+  case afterquillHelper = "hewn"
+  case parakeetGGUF = "parakeet-cli"
+  case parakeetONNX = "sherpa-onnx"
+  case parakeetCoreML = "parakeet-coreml"
+}
+
+enum SpeechWorkerOutcome: String, Codable, Equatable, Sendable {
+  case success
+  case noSpeech
+  case failure
+  case cancelled
+}
+
+/// Privacy-safe, monotonic counts for local speech worker use.
+///
+/// Every field is a numeric counter or aggregate duration measured with a monotonic clock. The
+/// snapshot never contains audio, transcript text, model IDs, file paths, or raw error strings.
+struct SpeechWorkerMetricsSnapshot: Equatable, Sendable, Codable {
+  var engineRequestsWhisper: UInt64 = 0
+  var engineRequestsParakeet: UInt64 = 0
+  var finalRequests: UInt64 = 0
+  var partialRequests: UInt64 = 0
+  var successes: UInt64 = 0
+  var noSpeech: UInt64 = 0
+  var failures: UInt64 = 0
+  var cancellations: UInt64 = 0
+  var fallbacks: UInt64 = 0
+
+  var partialsCoalesced: UInt64 = 0
+  var finalsPrioritized: UInt64 = 0
+
+  var warmHelperSpawns: UInt64 = 0
+  var warmHelperReuses: UInt64 = 0
+  var warmHelperRestarts: UInt64 = 0
+  var warmHelperFallbacks: UInt64 = 0
+
+  var modelLoads: UInt64 = 0
+  var whisperModelLoads: UInt64 = 0
+  var parakeetModelLoads: UInt64 = 0
+  var modelLoadLatencySamples: UInt64 = 0
+  var modelLoadLatencyTotalMs: UInt64 = 0
+  var modelLoadLatencyMaxMs: UInt64 = 0
+
+  var latencySamples: UInt64 = 0
+  var latencyTotalMs: UInt64 = 0
+  var latencyMaxMs: UInt64 = 0
+  var whisperLatencySamples: UInt64 = 0
+  var whisperLatencyTotalMs: UInt64 = 0
+  var whisperLatencyMaxMs: UInt64 = 0
+  var parakeetLatencySamples: UInt64 = 0
+  var parakeetLatencyTotalMs: UInt64 = 0
+  var parakeetLatencyMaxMs: UInt64 = 0
+
+  var workerLatencySamples: UInt64 = 0
+  var workerLatencyTotalMs: UInt64 = 0
+  var workerLatencyMaxMs: UInt64 = 0
+  var warmWorkerLatencySamples: UInt64 = 0
+  var warmWorkerLatencyTotalMs: UInt64 = 0
+  var warmWorkerLatencyMaxMs: UInt64 = 0
+  var cliWorkerLatencySamples: UInt64 = 0
+  var cliWorkerLatencyTotalMs: UInt64 = 0
+  var cliWorkerLatencyMaxMs: UInt64 = 0
+}
+
+final class SpeechWorkerMetrics: @unchecked Sendable {
+  static let shared = SpeechWorkerMetrics()
+
+  private let lock = NSLock()
+  private var state = SpeechWorkerMetricsSnapshot()
+
+  init() {}
+
+  func snapshot() -> SpeechWorkerMetricsSnapshot {
+    lock.withLock { state }
+  }
+
+  /// Clears counters for isolated test runs. Normal app code never resets metrics.
+  func resetForTesting() {
+    lock.withLock { state = SpeechWorkerMetricsSnapshot() }
+  }
+
+  func recordEngineRequest(engine: SpeechEngineKind, kind: SpeechRequestKind) {
+    mutate { snapshot in
+      switch engine {
+      case .whisper:
+        snapshot.engineRequestsWhisper = Self.add(snapshot.engineRequestsWhisper, 1)
+      case .parakeet:
+        snapshot.engineRequestsParakeet = Self.add(snapshot.engineRequestsParakeet, 1)
+      }
+      switch kind {
+      case .final:
+        snapshot.finalRequests = Self.add(snapshot.finalRequests, 1)
+      case .partial:
+        snapshot.partialRequests = Self.add(snapshot.partialRequests, 1)
+      }
+    }
+  }
+
+  func recordEngineOutcome(
+    engine: SpeechEngineKind,
+    kind: SpeechRequestKind,
+    outcome: SpeechWorkerOutcome,
+    durationMs: UInt64
+  ) {
+    let safeMs = durationMs
+    mutate { snapshot in
+      switch outcome {
+      case .success:
+        snapshot.successes = Self.add(snapshot.successes, 1)
+      case .noSpeech:
+        snapshot.noSpeech = Self.add(snapshot.noSpeech, 1)
+      case .failure:
+        snapshot.failures = Self.add(snapshot.failures, 1)
+      case .cancelled:
+        snapshot.cancellations = Self.add(snapshot.cancellations, 1)
+      }
+      snapshot.latencySamples = Self.add(snapshot.latencySamples, 1)
+      snapshot.latencyTotalMs = Self.add(snapshot.latencyTotalMs, safeMs)
+      snapshot.latencyMaxMs = max(snapshot.latencyMaxMs, safeMs)
+      switch engine {
+      case .whisper:
+        snapshot.whisperLatencySamples = Self.add(snapshot.whisperLatencySamples, 1)
+        snapshot.whisperLatencyTotalMs = Self.add(snapshot.whisperLatencyTotalMs, safeMs)
+        snapshot.whisperLatencyMaxMs = max(snapshot.whisperLatencyMaxMs, safeMs)
+      case .parakeet:
+        snapshot.parakeetLatencySamples = Self.add(snapshot.parakeetLatencySamples, 1)
+        snapshot.parakeetLatencyTotalMs = Self.add(snapshot.parakeetLatencyTotalMs, safeMs)
+        snapshot.parakeetLatencyMaxMs = max(snapshot.parakeetLatencyMaxMs, safeMs)
+      }
+      _ = kind
+    }
+  }
+
+  func recordFallback() {
+    mutate { snapshot in
+      snapshot.fallbacks = Self.add(snapshot.fallbacks, 1)
+    }
+  }
+
+  func recordPartialCoalesced() {
+    mutate { snapshot in
+      snapshot.partialsCoalesced = Self.add(snapshot.partialsCoalesced, 1)
+    }
+  }
+
+  func recordFinalPrioritized() {
+    mutate { snapshot in
+      snapshot.finalsPrioritized = Self.add(snapshot.finalsPrioritized, 1)
+    }
+  }
+
+  func recordWarmHelperSpawn() {
+    mutate { snapshot in
+      snapshot.warmHelperSpawns = Self.add(snapshot.warmHelperSpawns, 1)
+    }
+  }
+
+  func recordWarmHelperReuse() {
+    mutate { snapshot in
+      snapshot.warmHelperReuses = Self.add(snapshot.warmHelperReuses, 1)
+    }
+  }
+
+  func recordWarmHelperRestart() {
+    mutate { snapshot in
+      snapshot.warmHelperRestarts = Self.add(snapshot.warmHelperRestarts, 1)
+    }
+  }
+
+  func recordWarmHelperFallback() {
+    mutate { snapshot in
+      snapshot.warmHelperFallbacks = Self.add(snapshot.warmHelperFallbacks, 1)
+    }
+  }
+
+  func recordModelLoad(engine: SpeechEngineKind, loadMs: UInt64?) {
+    mutate { snapshot in
+      snapshot.modelLoads = Self.add(snapshot.modelLoads, 1)
+      switch engine {
+      case .whisper:
+        snapshot.whisperModelLoads = Self.add(snapshot.whisperModelLoads, 1)
+      case .parakeet:
+        snapshot.parakeetModelLoads = Self.add(snapshot.parakeetModelLoads, 1)
+      }
+      if let loadMs {
+        snapshot.modelLoadLatencySamples = Self.add(snapshot.modelLoadLatencySamples, 1)
+        snapshot.modelLoadLatencyTotalMs = Self.add(snapshot.modelLoadLatencyTotalMs, loadMs)
+        snapshot.modelLoadLatencyMaxMs = max(snapshot.modelLoadLatencyMaxMs, loadMs)
+      }
+    }
+  }
+
+  func recordWorkerLatency(
+    engine: SpeechEngineKind,
+    worker: SpeechWorkerKind,
+    outcome: SpeechWorkerOutcome,
+    durationMs: UInt64
+  ) {
+    mutate { snapshot in
+      snapshot.workerLatencySamples = Self.add(snapshot.workerLatencySamples, 1)
+      snapshot.workerLatencyTotalMs = Self.add(snapshot.workerLatencyTotalMs, durationMs)
+      snapshot.workerLatencyMaxMs = max(snapshot.workerLatencyMaxMs, durationMs)
+      if worker == .warmHelper {
+        snapshot.warmWorkerLatencySamples = Self.add(snapshot.warmWorkerLatencySamples, 1)
+        snapshot.warmWorkerLatencyTotalMs = Self.add(snapshot.warmWorkerLatencyTotalMs, durationMs)
+        snapshot.warmWorkerLatencyMaxMs = max(snapshot.warmWorkerLatencyMaxMs, durationMs)
+      } else {
+        snapshot.cliWorkerLatencySamples = Self.add(snapshot.cliWorkerLatencySamples, 1)
+        snapshot.cliWorkerLatencyTotalMs = Self.add(snapshot.cliWorkerLatencyTotalMs, durationMs)
+        snapshot.cliWorkerLatencyMaxMs = max(snapshot.cliWorkerLatencyMaxMs, durationMs)
+      }
+      _ = engine
+      _ = outcome
+    }
+  }
+
+  static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> UInt64 {
+    let duration = ContinuousClock.now - start
+    let components = duration.components
+    guard components.seconds >= 0 else { return 0 }
+    let ms = Double(components.seconds) * 1_000.0
+      + Double(components.attoseconds) / 1_000_000_000_000_000.0
+    guard ms.isFinite, ms > 0 else { return 0 }
+    return UInt64(min(ms.rounded(), Double(UInt64.max)))
+  }
+
+  private func mutate(_ body: (inout SpeechWorkerMetricsSnapshot) -> Void) {
+    lock.withLock {
+      body(&state)
+    }
+  }
+
+  private static func add(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+    let (value, overflow) = lhs.addingReportingOverflow(rhs)
+    return overflow ? .max : value
+  }
+}
+
 // MARK: - Models & Readiness
 
 enum SpeechModelSource: String, Codable, Equatable, Sendable {
@@ -462,6 +710,19 @@ struct SpeechRuntimePaths: Equatable, Sendable {
     }
   }
 
+  /// Returns the optional bundled `hewn-whisper-helper` only after the same strict bundle checks
+  /// applied to every other runtime binary. An invalid helper is ignored for direct Whisper but
+  /// still rejected by `validate(...)` when present.
+  func validatedWarmHelperURL() -> URL? {
+    guard let warmHelperURL, Self.entryExists(warmHelperURL) else { return nil }
+    guard let canonicalRoot = validateCanonicalRoot() else { return nil }
+    guard Self.validateExecutable(
+      warmHelperURL, withinCanonicalRoot: canonicalRoot,
+      label: "warm speech helper") == nil
+    else { return nil }
+    return warmHelperURL
+  }
+
   /// Windwake-owned local speech data directory (models, blobs, records, private temp dir).
   /// Never shares writable state with Hex or a standalone Afterquill desktop app.
   static func defaultDataDirectory(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> URL {
@@ -587,6 +848,12 @@ struct SpeechRuntimePaths: Equatable, Sendable {
       workerURL, withinCanonicalRoot: canonicalRoot, label: "whisper-cli worker")
     {
       return .missingWorker(problem)
+    }
+    if let warmHelperURL, Self.entryExists(warmHelperURL),
+      let problem = Self.validateExecutable(
+        warmHelperURL, withinCanonicalRoot: canonicalRoot, label: "warm speech helper")
+    {
+      return .missingHelper(problem)
     }
     if requireSandbox, let sandboxProblem = Self.validateSandboxWrapper() {
       return .sandboxUnavailable(sandboxProblem)
@@ -1567,6 +1834,1030 @@ enum SpeechProcessRunner {
   }
 }
 
+// MARK: - Worker Scheduling, Warm Helper Pool & Metrics Hooks
+
+/// Identity of a worker binary or model file used to decide whether a loaded helper is still valid.
+struct SpeechWorkerFileStamp: Equatable, Hashable, Sendable {
+  let path: String
+  let size: UInt64
+  let modifiedSeconds: Int64
+  let modifiedNanoseconds: Int64
+
+  static func read(_ url: URL) -> SpeechWorkerFileStamp? {
+    let path = url.resolvingSymlinksInPath().path(percentEncoded: false)
+    var info = stat()
+    guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+    let seconds: Int64
+    let nanoseconds: Int64
+    #if canImport(Darwin)
+      seconds = Int64(info.st_mtimespec.tv_sec)
+      nanoseconds = Int64(info.st_mtimespec.tv_nsec)
+    #elseif canImport(Glibc)
+      seconds = Int64(info.st_mtim.tv_sec)
+      nanoseconds = Int64(info.st_mtim.tv_nsec)
+    #else
+      seconds = 0
+      nanoseconds = 0
+    #endif
+    return SpeechWorkerFileStamp(
+      path: path,
+      size: UInt64(max(0, info.st_size)),
+      modifiedSeconds: seconds,
+      modifiedNanoseconds: nanoseconds
+    )
+  }
+}
+
+struct SpeechWarmWorkerIdentity: Equatable, Hashable, Sendable {
+  let helper: SpeechWorkerFileStamp
+  let model: SpeechWorkerFileStamp
+  let runtimeRootPath: String
+  let requireSandbox: Bool
+}
+
+/// Small cancellation-aware async mutex for serializing access to one long-lived helper process.
+final class SpeechAsyncMutex: @unchecked Sendable {
+  private let lock = NSLock()
+  private var held = false
+
+  func acquire() async throws {
+    while true {
+      try Task.checkCancellation()
+      let acquired: Bool = lock.withLock {
+        guard !held else { return false }
+        held = true
+        return true
+      }
+      if acquired { return }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+  }
+
+  func release() {
+    lock.withLock { held = false }
+  }
+}
+
+struct SpeechWarmHelperReply: Sendable {
+  let type: String
+  let id: UInt64
+  let ok: Bool
+  let modelLoadMs: UInt64?
+  let text: String?
+  let detectedLanguage: String?
+  let inferenceMs: UInt64?
+  let code: String?
+
+  static func parse(_ line: String) -> SpeechWarmHelperReply? {
+    guard let data = line.data(using: .utf8),
+      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let type = object["type"] as? String,
+      let rawID = object["id"]
+    else { return nil }
+    guard let id = nonNegativeUInt64(rawID) else { return nil }
+    let ok = (object["ok"] as? Bool) ?? false
+    let timings = object["timings"] as? [String: Any]
+    return SpeechWarmHelperReply(
+      type: type,
+      id: id,
+      ok: ok,
+      modelLoadMs: nonNegativeUInt64(object["modelLoadMs"]),
+      text: object["text"] as? String,
+      detectedLanguage: object["detectedLanguage"] as? String,
+      inferenceMs: nonNegativeUInt64(timings?["inferenceMs"]),
+      code: object["code"] as? String
+    )
+  }
+
+  var speechError: SpeechError {
+    let normalized = (code ?? "").lowercased()
+    switch normalized {
+    case "cancelled", "canceled":
+      return .cancelled
+    case "audio_empty":
+      return .noSpeech
+    case "invalid_json", "unknown_request", "language_invalid", "task_invalid", "english_only":
+      return .invalidResponse
+    default:
+      // Never surface raw helper messages: they may include paths or diagnostics.
+      return .failed("Local transcription failed. Try again.")
+    }
+  }
+
+  private static func nonNegativeUInt64(_ value: Any?) -> UInt64? {
+    guard let number = value as? NSNumber else { return nil }
+    let numberType = String(cString: number.objCType)
+    guard numberType != "c", numberType != "B" else { return nil }
+    let intValue = number.int64Value
+    guard intValue >= 0 else { return nil }
+    return UInt64(intValue)
+  }
+}
+
+/// One optional warm `hewn-whisper-helper` process. The bundled helper speaks the pinned
+/// line-delimited JSON protocol (`load` / `transcribe` / `shutdown`) over private stdin/stdout
+/// pipes; it does not need a listening port and is never passed invented CLI flags. A helper that
+/// does not confirm cancellation in time is torn down with its process group.
+final class SpeechWarmHelperProcess: @unchecked Sendable {
+  static let maxLineBytes = 1_048_576
+  static let maxQueuedLines = 32
+
+  let pid: pid_t
+  let identity: SpeechWarmWorkerIdentity
+  let workDirectory: URL
+
+  private let state = NSLock()
+  private let writeLock = NSLock()
+  private var stdinFD: Int32
+  private let stdoutFD: Int32
+  private var lines: [String] = []
+  private var outputClosed = false
+  private var protocolBroken = false
+  private var reaped = false
+  private var nextID: UInt64 = 1
+  private let exitSemaphore = DispatchSemaphore(value: 0)
+
+  private init(
+    pid: pid_t,
+    stdinFD: Int32,
+    stdoutFD: Int32,
+    identity: SpeechWarmWorkerIdentity,
+    workDirectory: URL
+  ) {
+    self.pid = pid
+    self.stdinFD = stdinFD
+    self.stdoutFD = stdoutFD
+    self.identity = identity
+    self.workDirectory = workDirectory
+    startReader()
+    startReaper()
+  }
+
+  static func spawn(
+    executableURL: URL,
+    arguments: [String],
+    environment: [String: String],
+    identity: SpeechWarmWorkerIdentity,
+    workDirectory: URL
+  ) throws -> SpeechWarmHelperProcess {
+    var stdinFDs: [Int32] = [0, 0]
+    var stdoutFDs: [Int32] = [0, 0]
+    guard pipe(&stdinFDs) == 0 else { throw SpeechError.launchFailed }
+    guard pipe(&stdoutFDs) == 0 else {
+      close(stdinFDs[0])
+      close(stdinFDs[1])
+      throw SpeechError.launchFailed
+    }
+    _ = fcntl(stdinFDs[0], F_SETFD, FD_CLOEXEC)
+    _ = fcntl(stdoutFDs[0], F_SETFD, FD_CLOEXEC)
+
+    #if canImport(Darwin)
+      var fileActions: posix_spawn_file_actions_t? = nil
+    #else
+      var fileActions = posix_spawn_file_actions_t()
+    #endif
+    posix_spawn_file_actions_init(&fileActions)
+    defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+    posix_spawn_file_actions_adddup2(&fileActions, stdinFDs[0], STDIN_FILENO)
+    posix_spawn_file_actions_adddup2(&fileActions, stdoutFDs[1], STDOUT_FILENO)
+    posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+    for fd in [stdinFDs[0], stdinFDs[1], stdoutFDs[0], stdoutFDs[1]] where fd > 2 {
+      posix_spawn_file_actions_addclose(&fileActions, fd)
+    }
+
+    #if canImport(Darwin)
+      var attrs: posix_spawnattr_t? = nil
+    #else
+      var attrs = posix_spawnattr_t()
+    #endif
+    posix_spawnattr_init(&attrs)
+    defer { posix_spawnattr_destroy(&attrs) }
+    posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP))
+    posix_spawnattr_setpgroup(&attrs, 0)
+
+    let argvStrings = [executableURL.path(percentEncoded: false)] + arguments
+    var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+    argv.append(nil)
+    var envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+    envp.append(nil)
+    defer {
+      for pointer in argv { if let pointer { free(pointer) } }
+      for pointer in envp { if let pointer { free(pointer) } }
+    }
+
+    var childPID: pid_t = 0
+    let rc = posix_spawn(
+      &childPID,
+      executableURL.path(percentEncoded: false),
+      &fileActions,
+      &attrs,
+      argv,
+      envp
+    )
+    // Parent keeps the write end of stdin and the read end of stdout.
+    close(stdinFDs[0])
+    close(stdoutFDs[1])
+    guard rc == 0, childPID > 0 else {
+      close(stdinFDs[1])
+      close(stdoutFDs[0])
+      throw SpeechError.launchFailed
+    }
+    return SpeechWarmHelperProcess(
+      pid: childPID,
+      stdinFD: stdinFDs[1],
+      stdoutFD: stdoutFDs[0],
+      identity: identity,
+      workDirectory: workDirectory
+    )
+  }
+
+  func isAlive() -> Bool {
+    let stillRunning = state.withLock { !reaped && !protocolBroken }
+    return stillRunning && kill(pid, 0) == 0
+  }
+
+  func nextRequestID() -> UInt64 {
+    state.withLock {
+      let current = nextID
+      nextID = nextID == UInt64.max ? 2 : nextID + 1
+      return current
+    }
+  }
+
+  func send(_ object: [String: Any]) throws {
+    let payload: Data
+    do {
+      payload = try JSONSerialization.data(withJSONObject: object, options: [])
+    } catch {
+      throw SpeechError.invalidResponse
+    }
+    var line = payload
+    line.append(0x0A)
+    writeLock.lock()
+    defer { writeLock.unlock() }
+    guard stdinFD >= 0 else {
+      throw SpeechError.failed("The local speech helper stopped unexpectedly.")
+    }
+    guard Self.writeAll(fd: stdinFD, data: line) else {
+      close(stdinFD)
+      stdinFD = -1
+      throw SpeechError.failed("The local speech helper stopped unexpectedly.")
+    }
+  }
+
+  func waitForReply(
+    expectedID: UInt64,
+    deadline: ContinuousClock.Instant
+  ) async throws -> SpeechWarmHelperReply {
+    while true {
+      if Task.isCancelled { throw CancellationError() }
+      let snapshot = state.withLock {
+        () -> (line: String?, broken: Bool, closed: Bool, exited: Bool) in
+        if protocolBroken {
+          return (nil, true, outputClosed, reaped)
+        }
+        if !lines.isEmpty {
+          return (lines.removeFirst(), false, outputClosed, reaped)
+        }
+        return (nil, false, outputClosed, reaped)
+      }
+      if let line = snapshot.line {
+        guard let reply = SpeechWarmHelperReply.parse(line) else {
+          throw SpeechError.invalidResponse
+        }
+        guard reply.id == expectedID else {
+          throw SpeechError.invalidResponse
+        }
+        if reply.type == "error" || !reply.ok {
+          throw reply.speechError
+        }
+        return reply
+      }
+      if snapshot.broken { throw SpeechError.invalidResponse }
+      if snapshot.closed || snapshot.exited {
+        throw SpeechError.failed("The local speech helper stopped unexpectedly.")
+      }
+      let now = ContinuousClock.now
+      guard now < deadline else { throw SpeechError.timedOut }
+      let remaining = deadline - now
+      let poll = min(remaining, .milliseconds(5))
+      do {
+        try await Task.sleep(for: poll)
+      } catch {
+        throw CancellationError()
+      }
+    }
+  }
+
+  func terminate(immediateKill: Bool = false, gracePeriod: TimeInterval = 2.0) {
+    closeStdin()
+    let shouldSignal = state.withLock { !reaped && pid > 0 }
+    guard shouldSignal else { return }
+    _ = kill(-pid, immediateKill ? SIGKILL : SIGTERM)
+    guard !immediateKill else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + gracePeriod) { [weak self] in
+      guard let self else { return }
+      let stillRunning = self.state.withLock { !self.reaped }
+      if stillRunning {
+        _ = kill(-self.pid, SIGKILL)
+      }
+    }
+  }
+
+  /// Stops the process group and waits for reaping without honoring caller cancellation so the
+  /// pool never overlaps two heavyweight model processes.
+  func terminateAndWait(gracePeriod: TimeInterval = 1.0) async {
+    terminate(immediateKill: false, gracePeriod: gracePeriod + 0.25)
+    let exited = await waitForExitIgnoringCancellation(timeout: gracePeriod)
+    if !exited {
+      terminate(immediateKill: true)
+      _ = await waitForExitIgnoringCancellation(timeout: 1.0)
+    }
+    closeStdin()
+  }
+
+  func waitForExitIgnoringCancellation(timeout: TimeInterval) async -> Bool {
+    if state.withLock({ reaped }) { return true }
+    let semaphore = exitSemaphore
+    return await Task.detached(priority: .utility) {
+      semaphore.wait(timeout: .now() + max(0, timeout)) == .success
+    }.value
+  }
+
+  deinit {
+    closeStdin()
+    let shouldKill = state.withLock { !reaped && pid > 0 }
+    if shouldKill {
+      _ = kill(-pid, SIGKILL)
+    }
+  }
+
+  private func closeStdin() {
+    writeLock.lock()
+    if stdinFD >= 0 {
+      close(stdinFD)
+      stdinFD = -1
+    }
+    writeLock.unlock()
+  }
+
+  private func startReader() {
+    let fd = stdoutFD
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      defer {
+        close(fd)
+        if let self {
+          self.state.withLock { self.outputClosed = true }
+        }
+      }
+      var buffer = Data()
+      var chunk = [UInt8](repeating: 0, count: 8192)
+      while true {
+        guard self != nil else { return }
+        let count = read(fd, &chunk, chunk.count)
+        if count > 0 {
+          buffer.append(contentsOf: chunk[0..<count])
+          while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer[buffer.startIndex..<newlineIndex]
+            buffer.removeSubrange(buffer.startIndex...newlineIndex)
+            let line = String(decoding: lineData, as: UTF8.self)
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, let self else { continue }
+            let broken: Bool = self.state.withLock {
+              if self.protocolBroken || self.lines.count >= Self.maxQueuedLines {
+                self.protocolBroken = true
+                self.lines.removeAll()
+                return true
+              }
+              self.lines.append(line)
+              return false
+            }
+            if broken { return }
+          }
+          if buffer.count > Self.maxLineBytes {
+            if let self {
+              self.state.withLock {
+                self.protocolBroken = true
+                self.lines.removeAll()
+              }
+            }
+            return
+          }
+        } else if count == 0 {
+          return
+        } else if errno != EINTR {
+          return
+        }
+      }
+    }
+  }
+
+  private func startReaper() {
+    let childPID = pid
+    let semaphore = exitSemaphore
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      var rawStatus: Int32 = 0
+      while waitpid(childPID, &rawStatus, 0) == -1 {
+        if errno != EINTR {
+          rawStatus = -1
+          break
+        }
+      }
+      _ = Self.decodeWaitStatus(rawStatus)
+      guard let self else {
+        semaphore.signal()
+        return
+      }
+      let firstReap: Bool = self.state.withLock {
+        guard !self.reaped else { return false }
+        self.reaped = true
+        return true
+      }
+      if firstReap { semaphore.signal() }
+    }
+  }
+
+  private static func writeAll(fd: Int32, data: Data) -> Bool {
+    #if canImport(Darwin)
+      var on: Int32 = 1
+      _ = fcntl(fd, F_SETNOSIGPIPE, on)
+    #elseif canImport(Glibc)
+      var blocked = sigset_t()
+      sigemptyset(&blocked)
+      sigaddset(&blocked, SIGPIPE)
+      var previous = sigset_t()
+      let masked = pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0
+      defer {
+        if masked {
+          var timeout = timespec(tv_sec: 0, tv_nsec: 0)
+          _ = sigtimedwait(&blocked, nil, &timeout)
+          pthread_sigmask(SIG_SETMASK, &previous, nil)
+        }
+      }
+    #endif
+    return data.withUnsafeBytes { raw -> Bool in
+      guard let base = raw.baseAddress else { return true }
+      var offset = 0
+      while offset < raw.count {
+        let written = write(fd, base.advanced(by: offset), raw.count - offset)
+        if written > 0 {
+          offset += written
+        } else if written < 0 && errno == EINTR {
+          continue
+        } else {
+          return false
+        }
+      }
+      return true
+    }
+  }
+
+  private static func decodeWaitStatus(_ raw: Int32) -> Int32 {
+    guard raw >= 0 else { return -1 }
+    let signal = raw & 0x7f
+    if signal == 0 { return (raw >> 8) & 0xff }
+    if signal != 0x7f { return 128 + signal }
+    return -1
+  }
+}
+
+/// Serializes optional warm helper requests and keeps one loaded Whisper model warm across
+/// partial and final utterances. The slot is tied to the exact helper binary, model file stamp,
+/// runtime root, and sandbox mode, and is released on failure, idle timeout, or shutdown.
+final class SpeechWarmWorkerPool: @unchecked Sendable {
+  static let shared = SpeechWarmWorkerPool()
+
+  private struct Slot {
+    let process: SpeechWarmHelperProcess
+    let identity: SpeechWarmWorkerIdentity
+  }
+
+  private let idleTimeout: Duration?
+  private let gate = SpeechAsyncMutex()
+  private let state = NSLock()
+  private var slot: Slot?
+  private var activity: UInt64 = 0
+
+  init(idleTimeout: Duration? = .seconds(90)) {
+    self.idleTimeout = idleTimeout
+  }
+
+  func transcribe(
+    runtimePaths: SpeechRuntimePaths,
+    modelURL: URL,
+    modelID: String,
+    wavURL: URL,
+    language: String,
+    threads: Int,
+    timeout: Duration,
+    totalStart: ContinuousClock.Instant,
+    requireSandbox: Bool,
+    metrics: SpeechWorkerMetrics = .shared
+  ) async throws -> SpeechTranscript {
+    try Task.checkCancellation()
+    let started = ContinuousClock.now
+    let deadline = started + timeout
+    guard let helperURL = runtimePaths.validatedWarmHelperURL(),
+      let helperStamp = SpeechWorkerFileStamp.read(helperURL)
+    else { throw SpeechError.workerUnavailable }
+    let resolvedModelURL = modelURL.resolvingSymlinksInPath()
+    guard let modelStamp = SpeechWorkerFileStamp.read(resolvedModelURL) else {
+      throw SpeechError.modelUnavailable(modelID)
+    }
+    let identity = SpeechWarmWorkerIdentity(
+      helper: helperStamp,
+      model: modelStamp,
+      runtimeRootPath: runtimePaths.rootURL.resolvingSymlinksInPath().path(percentEncoded: false),
+      requireSandbox: requireSandbox
+    )
+
+    try await gate.acquire()
+    defer { gate.release() }
+
+    var oldProcess: SpeechWarmHelperProcess?
+    var existingProcess: SpeechWarmHelperProcess?
+    let reused: Bool = state.withLock {
+      if let current = slot, current.identity == identity, current.process.isAlive() {
+        existingProcess = current.process
+        return true
+      }
+      if let current = slot {
+        oldProcess = current.process
+        slot = nil
+      }
+      return false
+    }
+    if let oldProcess {
+      await oldProcess.terminateAndWait()
+      try? FileManager.default.removeItem(at: oldProcess.workDirectory)
+      metrics.recordWarmHelperRestart()
+    }
+
+    if reused, let existingProcess {
+      metrics.recordWarmHelperReuse()
+      return try await runAndCleanup(
+        existingProcess, wavURL: wavURL, modelID: modelID, language: language,
+        threads: threads, deadline: deadline, totalStart: totalStart, metrics: metrics)
+    }
+
+    let workDirectory: URL
+    do {
+      workDirectory = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeWarmHelper")
+    } catch {
+      throw SpeechError.failed("Local transcription couldn’t create a private work directory.")
+    }
+    let wrapped: (executableURL: URL, arguments: [String])
+    do {
+      wrapped = try SpeechSandbox.wrap(
+        executableURL: helperURL,
+        arguments: [],
+        readOnlyPaths: [
+          runtimePaths.rootURL,
+          resolvedModelURL.deletingLastPathComponent(),
+        ],
+        writableTempDir: workDirectory,
+        requireSandbox: requireSandbox
+      )
+    } catch {
+      try? FileManager.default.removeItem(at: workDirectory)
+      throw error
+    }
+    let environment: [String: String] = [
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "HOME": workDirectory.path(percentEncoded: false),
+      "TMPDIR": workDirectory.path(percentEncoded: false),
+    ]
+    let process: SpeechWarmHelperProcess
+    do {
+      process = try SpeechWarmHelperProcess.spawn(
+        executableURL: wrapped.executableURL,
+        arguments: wrapped.arguments,
+        environment: environment,
+        identity: identity,
+        workDirectory: workDirectory
+      )
+    } catch {
+      try? FileManager.default.removeItem(at: workDirectory)
+      throw error
+    }
+    metrics.recordWarmHelperSpawn()
+
+    do {
+      let loadID = process.nextRequestID()
+      let loadStarted = ContinuousClock.now
+      try process.send([
+        "type": "load",
+        "id": loadID,
+        "model": resolvedModelURL.path(percentEncoded: false),
+      ])
+      let reply = try await process.waitForReply(expectedID: loadID, deadline: deadline)
+      guard reply.type == "ready" else { throw SpeechError.invalidResponse }
+      let measuredLoadMs = SpeechWorkerMetrics.elapsedMilliseconds(since: loadStarted)
+      metrics.recordModelLoad(engine: .whisper, loadMs: reply.modelLoadMs ?? measuredLoadMs)
+      state.withLock {
+        slot = Slot(process: process, identity: identity)
+      }
+    } catch {
+      await discard(process)
+      if Task.isCancelled || error is CancellationError {
+        throw CancellationError()
+      }
+      throw error
+    }
+
+    return try await runAndCleanup(
+      process, wavURL: wavURL, modelID: modelID, language: language, threads: threads,
+      deadline: deadline, totalStart: totalStart, metrics: metrics)
+  }
+
+  func shutdown() async {
+    do {
+      try await gate.acquire()
+    } catch {
+      return
+    }
+    defer { gate.release() }
+    let process: SpeechWarmHelperProcess? = state.withLock {
+      let current = slot?.process
+      slot = nil
+      activity &+= 1
+      return current
+    }
+    if let process {
+      await process.terminateAndWait()
+      try? FileManager.default.removeItem(at: process.workDirectory)
+    }
+  }
+
+  /// Explicitly releases any idle loaded helper, e.g. when speech is disabled or a model changes.
+  func releaseLoadedHelper() async {
+    await shutdown()
+  }
+
+  deinit {
+    if let process = state.withLock({ () -> SpeechWarmHelperProcess? in
+      let current = slot?.process
+      slot = nil
+      return current
+    }) {
+      process.terminate(immediateKill: true)
+      try? FileManager.default.removeItem(at: process.workDirectory)
+    }
+  }
+
+  private func runAndCleanup(
+    _ process: SpeechWarmHelperProcess,
+    wavURL: URL,
+    modelID: String,
+    language: String,
+    threads: Int,
+    deadline: ContinuousClock.Instant,
+    totalStart: ContinuousClock.Instant,
+    metrics: SpeechWorkerMetrics
+  ) async throws -> SpeechTranscript {
+    do {
+      return try await transcribe(
+        on: process, wavURL: wavURL, modelID: modelID, language: language, threads: threads,
+        deadline: deadline, totalStart: totalStart, metrics: metrics)
+    } catch {
+      if let speechError = error as? SpeechError, speechError == .noSpeech {
+        throw speechError
+      }
+      await discard(process)
+      if Task.isCancelled || error is CancellationError {
+        throw CancellationError()
+      }
+      if let speechError = error as? SpeechError, speechError == .cancelled {
+        throw SpeechError.cancelled
+      }
+      throw error
+    }
+  }
+
+  private func transcribe(
+    on process: SpeechWarmHelperProcess,
+    wavURL: URL,
+    modelID: String,
+    language: String,
+    threads: Int,
+    deadline: ContinuousClock.Instant,
+    totalStart: ContinuousClock.Instant,
+    metrics: SpeechWorkerMetrics
+  ) async throws -> SpeechTranscript {
+    if Task.isCancelled { throw CancellationError() }
+    let requestURL: URL
+    do {
+      let data = try Data(contentsOf: wavURL, options: [.mappedIfSafe])
+      guard data.count <= Int(SpeechWAVValidator.maxFileBytes) else {
+        throw SpeechError.recordingTooLong
+      }
+      requestURL = try SpeechTempFiles.writePrivateWAV(
+        data,
+        in: process.workDirectory,
+        name: "request-\(UUID().uuidString).wav"
+      )
+    } catch let error as SpeechError {
+      throw error
+    } catch {
+      throw SpeechError.unreadableRecording
+    }
+    defer { SpeechTempFiles.removeIfPresent(requestURL) }
+
+    let requestID = process.nextRequestID()
+    let started = ContinuousClock.now
+    do {
+      try process.send([
+        "type": "transcribe",
+        "id": requestID,
+        "wav": requestURL.path(percentEncoded: false),
+        "language": language,
+        "task": "transcribe",
+        "threads": max(1, min(threads, 64)),
+      ])
+      let reply = try await process.waitForReply(expectedID: requestID, deadline: deadline)
+      guard reply.type == "result" else { throw SpeechError.invalidResponse }
+      let roundTripMs = SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      let trimmed = (reply.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty || AfterquillTranscriber.isNonSpeechPlaceholder(trimmed) {
+        touch(process)
+        retireIfDead(process)
+        metrics.recordWorkerLatency(
+          engine: .whisper, worker: .warmHelper, outcome: .noSpeech, durationMs: roundTripMs)
+        throw SpeechError.noSpeech
+      }
+      let detected = reply.detectedLanguage.flatMap(AfterquillTranscriber.sanitizeDetectedLanguage)
+      let reasons = AfterquillTranscriber.assessUncertainty(
+        text: trimmed, detectedLanguage: detected, requestedLanguage: language
+      )
+      let workerMs = reply.inferenceMs ?? roundTripMs
+      touch(process)
+      retireIfDead(process)
+      metrics.recordWorkerLatency(
+        engine: .whisper, worker: .warmHelper, outcome: .success, durationMs: roundTripMs)
+      return SpeechTranscript(
+        text: trimmed,
+        modelID: modelID,
+        requestedLanguage: language,
+        detectedLanguage: detected,
+        workerElapsedMs: workerMs,
+        totalElapsedMs: SpeechWorkerMetrics.elapsedMilliseconds(since: totalStart),
+        isUncertain: !reasons.isEmpty,
+        uncertaintyReasons: reasons
+      )
+    } catch {
+      let elapsed = SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      let outcome: SpeechWorkerOutcome
+      if Task.isCancelled || error is CancellationError {
+        outcome = .cancelled
+      } else if let speechError = error as? SpeechError, speechError == .noSpeech {
+        outcome = .noSpeech
+      } else {
+        outcome = .failure
+      }
+      metrics.recordWorkerLatency(
+        engine: .whisper, worker: .warmHelper, outcome: outcome, durationMs: elapsed)
+      throw error
+    }
+  }
+
+  private func touch(_ process: SpeechWarmHelperProcess) {
+    let generation: UInt64 = state.withLock {
+      activity &+= 1
+      return activity
+    }
+    guard let idleTimeout else { return }
+    let seconds = Self.timeInterval(idleTimeout)
+    guard seconds > 0 else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) {
+      [weak self, weak process] in
+      guard let self, let process else { return }
+      self.releaseIfIdle(process: process, generation: generation)
+    }
+  }
+
+  private func releaseIfIdle(process: SpeechWarmHelperProcess, generation: UInt64) {
+    let expired: Bool = state.withLock {
+      guard activity == generation, slot?.process === process else { return false }
+      slot = nil
+      return true
+    }
+    guard expired else { return }
+    Task.detached(priority: .utility) {
+      await process.terminateAndWait()
+      try? FileManager.default.removeItem(at: process.workDirectory)
+    }
+  }
+
+  private func discard(_ process: SpeechWarmHelperProcess) async {
+    _ = state.withLock { () -> Bool in
+      guard slot?.process === process else { return false }
+      slot = nil
+      return true
+    }
+    await process.terminateAndWait()
+    try? FileManager.default.removeItem(at: process.workDirectory)
+  }
+
+  private func retireIfDead(_ process: SpeechWarmHelperProcess) {
+    let removed: Bool = state.withLock {
+      guard slot?.process === process, !process.isAlive() else { return false }
+      slot = nil
+      return true
+    }
+    guard removed else { return }
+    Task.detached(priority: .utility) {
+      await process.terminateAndWait()
+      try? FileManager.default.removeItem(at: process.workDirectory)
+    }
+  }
+
+  private static func timeInterval(_ duration: Duration) -> Double {
+    let components = duration.components
+    let seconds = Double(components.seconds)
+      + Double(components.attoseconds) / 1_000_000_000_000_000_000.0
+    return seconds.isFinite ? max(0, seconds) : 0
+  }
+}
+
+/// Prioritizes final transcriptions ahead of partials, coalesces obsolete partial requests, and
+/// cancels an active partial when a newer partial or a final arrives. The scheduler is
+/// deliberately engine-agnostic so Whisper, Parakeet, warm helper, and scripted transcribers share
+/// one ordering guarantee.
+actor SpeechWorkerScheduler {
+  private struct QueuedJob {
+    let id: UUID
+    let priority: SpeechRequestKind
+    let sequence: UInt64
+    let operation: @Sendable () async throws -> SpeechTranscript
+    let continuation: CheckedContinuation<SpeechTranscript, Error>
+  }
+
+  private struct ActiveJob {
+    let id: UUID
+    let priority: SpeechRequestKind
+    let operation: @Sendable () async throws -> SpeechTranscript
+    let continuation: CheckedContinuation<SpeechTranscript, Error>
+    var task: Task<Void, Never>?
+    var cancelled = false
+    var preempted = false
+  }
+
+  private let metrics: SpeechWorkerMetrics
+  private var pending: [QueuedJob] = []
+  private var active: ActiveJob?
+  private var sequence: UInt64 = 0
+  private var cancelledBeforeEnqueue = Set<UUID>()
+
+  init(metrics: SpeechWorkerMetrics = .shared) {
+    self.metrics = metrics
+  }
+
+  func submit(
+    priority: SpeechRequestKind,
+    coalesceKey: String? = nil,
+    operation: @escaping @Sendable () async throws -> SpeechTranscript
+  ) async throws -> SpeechTranscript {
+    _ = coalesceKey
+    try Task.checkCancellation()
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        Task {
+          self.enqueue(
+            id: id,
+            priority: priority,
+            operation: operation,
+            continuation: continuation
+          )
+        }
+      }
+    } onCancel: {
+      Task { await self.cancel(id: id) }
+    }
+  }
+
+  private func enqueue(
+    id: UUID,
+    priority: SpeechRequestKind,
+    operation: @escaping @Sendable () async throws -> SpeechTranscript,
+    continuation: CheckedContinuation<SpeechTranscript, Error>
+  ) {
+    if cancelledBeforeEnqueue.remove(id) != nil {
+      continuation.resume(throwing: CancellationError())
+      return
+    }
+
+    if priority == .partial {
+      dropPendingPartials()
+      preemptActivePartial(reason: .coalesced)
+    } else {
+      dropPendingPartials()
+      preemptActivePartial(reason: .final)
+    }
+
+    sequence &+= 1
+    let job = QueuedJob(
+      id: id,
+      priority: priority,
+      sequence: sequence,
+      operation: operation,
+      continuation: continuation
+    )
+    let index = pending.firstIndex { existing in
+      if existing.priority != job.priority {
+        return job.priority == .final
+      }
+      return existing.sequence > job.sequence
+    } ?? pending.endIndex
+    pending.insert(job, at: index)
+    pump()
+  }
+
+  private func dropPendingPartials() {
+    guard pending.contains(where: { $0.priority == .partial }) else { return }
+    var remaining: [QueuedJob] = []
+    for job in pending {
+      if job.priority == .partial {
+        job.continuation.resume(throwing: CancellationError())
+        metrics.recordPartialCoalesced()
+      } else {
+        remaining.append(job)
+      }
+    }
+    pending = remaining
+  }
+
+  private enum PreemptReason {
+    case coalesced
+    case final
+  }
+
+  private func preemptActivePartial(reason: PreemptReason) {
+    guard var current = active, current.priority == .partial, !current.preempted else { return }
+    current.preempted = true
+    active = current
+    current.task?.cancel()
+    switch reason {
+    case .coalesced:
+      metrics.recordPartialCoalesced()
+    case .final:
+      metrics.recordFinalPrioritized()
+    }
+  }
+
+  private func pump() {
+    guard active == nil, !pending.isEmpty else { return }
+    let job = pending.removeFirst()
+    active = ActiveJob(
+      id: job.id,
+      priority: job.priority,
+      operation: job.operation,
+      continuation: job.continuation
+    )
+    let task = Task { [weak self] in
+      let result: Result<SpeechTranscript, Error>
+      do {
+        result = .success(try await job.operation())
+      } catch {
+        result = .failure(error)
+      }
+      await self?.complete(id: job.id, result: result)
+    }
+    active?.task = task
+  }
+
+  private func complete(id: UUID, result: Result<SpeechTranscript, Error>) {
+    guard var current = active, current.id == id else { return }
+    active = nil
+    current.task = nil
+    if current.cancelled || current.preempted {
+      current.continuation.resume(throwing: CancellationError())
+    } else {
+      current.continuation.resume(with: result)
+    }
+    pump()
+  }
+
+  private func cancel(id: UUID) {
+    if let index = pending.firstIndex(where: { $0.id == id }) {
+      let job = pending.remove(at: index)
+      job.continuation.resume(throwing: CancellationError())
+      return
+    }
+    if var current = active, current.id == id {
+      current.cancelled = true
+      active = current
+      current.task?.cancel()
+      return
+    }
+    if cancelledBeforeEnqueue.count < 64 {
+      cancelledBeforeEnqueue.insert(id)
+    }
+  }
+}
+
 // MARK: - Transcriber Protocol & Afterquill Implementation
 
 protocol SpeechTranscribing: Sendable {
@@ -1583,6 +2874,7 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
   let dataDirectory: URL
   let requireSandbox: Bool
   let busyGate: SpeechBusyGate
+  let metrics: SpeechWorkerMetrics
 
   private static let nonSpeechTokens: Set<String> = [
     "blank_audio", "blank audio", "music", "silence", "inaudible", "no speech", "sound",
@@ -1592,12 +2884,14 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
     runtimePaths: SpeechRuntimePaths = .bundleDefault(),
     dataDirectory: URL = SpeechRuntimePaths.defaultDataDirectory(),
     requireSandbox: Bool = true,
-    busyGate: SpeechBusyGate = .shared
+    busyGate: SpeechBusyGate = .shared,
+    metrics: SpeechWorkerMetrics = .shared
   ) {
     self.runtimePaths = runtimePaths
     self.dataDirectory = dataDirectory
     self.requireSandbox = requireSandbox
     self.busyGate = busyGate
+    self.metrics = metrics
   }
 
   func transcribe(
@@ -1642,19 +2936,46 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
       "--timeout-ms", String(timeoutMs),
       "--json",
     ]
-    let result = try await SpeechProcessRunner.run(
-      executableURL: runtimePaths.helperURL,
-      arguments: arguments,
-      environment: environment,
-      timeout: timeout
-    )
-    return try Self.parseTranscribeResult(
-      status: result.exitStatus,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      requestedModelID: modelID,
-      requestedLanguage: normalizedLanguage
-    )
+    let started = ContinuousClock.now
+    do {
+      let result = try await SpeechProcessRunner.run(
+        executableURL: runtimePaths.helperURL,
+        arguments: arguments,
+        environment: environment,
+        timeout: timeout
+      )
+      metrics.recordModelLoad(engine: .whisper, loadMs: nil)
+      let transcript = try Self.parseTranscribeResult(
+        status: result.exitStatus,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        requestedModelID: modelID,
+        requestedLanguage: normalizedLanguage
+      )
+      metrics.recordWorkerLatency(
+        engine: .whisper,
+        worker: .afterquillHelper,
+        outcome: .success,
+        durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      )
+      return transcript
+    } catch {
+      let outcome: SpeechWorkerOutcome
+      if Task.isCancelled || error is CancellationError {
+        outcome = .cancelled
+      } else if let speechError = error as? SpeechError, speechError == .noSpeech {
+        outcome = .noSpeech
+      } else {
+        outcome = .failure
+      }
+      metrics.recordWorkerLatency(
+        engine: .whisper,
+        worker: .afterquillHelper,
+        outcome: outcome,
+        durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      )
+      throw error
+    }
   }
 
   static func parseTranscribeResult(
@@ -1782,13 +3103,15 @@ final class AfterquillTranscriber: SpeechTranscribing, @unchecked Sendable {
   }
 
   private static func uint64Field(_ value: Any?) -> UInt64? {
-    guard let number = value as? NSNumber, !(value is Bool) else { return nil }
+    guard let number = value as? NSNumber else { return nil }
+    let numberType = String(cString: number.objCType)
+    guard numberType != "c", numberType != "B" else { return nil }
     let intValue = number.int64Value
     guard intValue >= 0 else { return nil }
     return UInt64(intValue)
   }
 
-  private static func sanitizeDetectedLanguage(_ raw: String) -> String? {
+  static func sanitizeDetectedLanguage(_ raw: String) -> String? {
     let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !lower.isEmpty, lower.count <= 16,
       lower.utf8.allSatisfy({
@@ -1821,6 +3144,8 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
   let requireSandbox: Bool
   let busyGate: SpeechBusyGate
   let minModelBytes: UInt64
+  let warmWorkerPool: SpeechWarmWorkerPool
+  let metrics: SpeechWorkerMetrics
 
   init(
     runtimePaths: SpeechRuntimePaths = .bundleDefault(),
@@ -1828,7 +3153,9 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
     modelID: String,
     requireSandbox: Bool = true,
     busyGate: SpeechBusyGate = .shared,
-    minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes
+    minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes,
+    warmWorkerPool: SpeechWarmWorkerPool = .shared,
+    metrics: SpeechWorkerMetrics = .shared
   ) {
     self.runtimePaths = runtimePaths
     self.modelURL = modelURL
@@ -1836,6 +3163,8 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
     self.requireSandbox = requireSandbox
     self.busyGate = busyGate
     self.minModelBytes = minModelBytes
+    self.warmWorkerPool = warmWorkerPool
+    self.metrics = metrics
   }
 
   func transcribe(
@@ -1844,7 +3173,10 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
     language: String = "auto",
     timeout: Duration = .seconds(180)
   ) async throws -> SpeechTranscript {
+    let totalStart = ContinuousClock.now
+    let deadline = totalStart + timeout
     let normalizedLanguage = AfterquillTranscriber.sanitizeLanguage(language)
+    let requestedModelID = modelID.isEmpty ? displayModelID : modelID
     try SpeechWAVValidator.validateFile(at: wavURL)
     if let problem = runtimePaths.validateWhisperWorker(requireSandbox: requireSandbox) {
       throw Self.mapReadiness(problem)
@@ -1859,10 +3191,56 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
     }
     defer { busyGate.release() }
 
+    let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
+    var firstError: Error?
+    var shouldFallbackFromWarmHelper = false
+    if runtimePaths.validatedWarmHelperURL() != nil {
+      do {
+        let remaining = deadline - ContinuousClock.now
+        if remaining <= .zero { throw SpeechError.timedOut }
+        return try await warmWorkerPool.transcribe(
+          runtimePaths: runtimePaths,
+          modelURL: modelInfo.resolvedURL,
+          modelID: requestedModelID,
+          wavURL: wavURL,
+          language: normalizedLanguage,
+          threads: threads,
+          timeout: remaining,
+          totalStart: totalStart,
+          requireSandbox: requireSandbox,
+          metrics: metrics
+        )
+      } catch let error as SpeechError {
+        if Task.isCancelled || error == .cancelled { throw CancellationError() }
+        switch error {
+        case .noSpeech, .sandboxUnavailable, .modelUnavailable, .recordingTooLong,
+          .unreadableRecording, .unsupportedRecordingFormat, .busy, .downloadFailed,
+          .downloadNotAllowed, .modelAlreadyAvailable, .invalidModel:
+          throw error
+        case .workerUnavailable:
+          // The helper disappeared between validation and use; the one-shot worker may still work.
+          firstError = error
+        default:
+          firstError = error
+          shouldFallbackFromWarmHelper = true
+        }
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        if Task.isCancelled { throw CancellationError() }
+        firstError = error
+        shouldFallbackFromWarmHelper = true
+      }
+      if firstError != nil, deadline - ContinuousClock.now <= .zero {
+        throw SpeechError.timedOut
+      }
+    } else {
+      firstError = nil
+    }
+
     let tempDir = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeWhisperRun")
     defer { SpeechTempFiles.removeIfPresent(tempDir) }
 
-    let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
     let rawArgs = [
       "-m", modelInfo.resolvedURL.path(percentEncoded: false),
       "-f", wavURL.path(percentEncoded: false),
@@ -1887,22 +3265,56 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
       "HOME": tempDir.path(percentEncoded: false),
       "TMPDIR": tempDir.path(percentEncoded: false),
     ]
-    let start = ContinuousClock.now
-    let result = try await SpeechProcessRunner.run(
-      executableURL: wrapped.executableURL,
-      arguments: wrapped.arguments,
-      environment: env,
-      timeout: timeout
-    )
-    let elapsedMs = UInt64(max(0, (ContinuousClock.now - start) / .milliseconds(1)))
-    return try Self.parseWhisperCLIOutput(
-      status: result.exitStatus,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      requestedModelID: modelID.isEmpty ? displayModelID : modelID,
-      requestedLanguage: normalizedLanguage,
-      totalElapsedMs: elapsedMs
-    )
+    let remainingTimeout = deadline - ContinuousClock.now
+    guard remainingTimeout > .zero else {
+      throw firstError ?? SpeechError.timedOut
+    }
+    if shouldFallbackFromWarmHelper {
+      metrics.recordWarmHelperFallback()
+    }
+    let started = ContinuousClock.now
+    do {
+      let result = try await SpeechProcessRunner.run(
+        executableURL: wrapped.executableURL,
+        arguments: wrapped.arguments,
+        environment: env,
+        timeout: remainingTimeout
+      )
+      let stderrText = String(decoding: result.stderr, as: UTF8.self)
+      metrics.recordModelLoad(
+        engine: .whisper, loadMs: Self.parseTimingLoadMs(from: stderrText))
+      let transcript = try Self.parseWhisperCLIOutput(
+        status: result.exitStatus,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        requestedModelID: requestedModelID,
+        requestedLanguage: normalizedLanguage,
+        totalElapsedMs: SpeechWorkerMetrics.elapsedMilliseconds(since: totalStart)
+      )
+      metrics.recordWorkerLatency(
+        engine: .whisper,
+        worker: .whisperCLI,
+        outcome: .success,
+        durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      )
+      return transcript
+    } catch {
+      let outcome: SpeechWorkerOutcome
+      if Task.isCancelled || error is CancellationError {
+        outcome = .cancelled
+      } else if let speechError = error as? SpeechError, speechError == .noSpeech {
+        outcome = .noSpeech
+      } else {
+        outcome = .failure
+      }
+      metrics.recordWorkerLatency(
+        engine: .whisper,
+        worker: .whisperCLI,
+        outcome: outcome,
+        durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      )
+      throw error
+    }
   }
 
   static func parseWhisperCLIOutput(
@@ -1961,9 +3373,17 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
   }
 
   private static func parseTimingTotalMs(from stderr: String) -> UInt64? {
+    parseTimingMs(from: stderr, marker: "total time")
+  }
+
+  static func parseTimingLoadMs(from stderr: String) -> UInt64? {
+    parseTimingMs(from: stderr, marker: "load time")
+  }
+
+  private static func parseTimingMs(from stderr: String, marker: String) -> UInt64? {
     for line in stderr.split(whereSeparator: \.isNewline) {
       let lower = line.lowercased()
-      guard lower.contains("whisper_print_timings"), lower.contains("total time"),
+      guard lower.contains("whisper_print_timings"), lower.contains(marker),
         let eq = line.lastIndex(of: "=")
       else { continue }
       let rhs = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
@@ -1993,19 +3413,22 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
   let requireSandbox: Bool
   let busyGate: SpeechBusyGate
   let minModelBytes: UInt64
+  let metrics: SpeechWorkerMetrics
 
   init(
     runtimePaths: SpeechRuntimePaths = .bundleDefault(),
     model: DiscoveredSpeechModel,
     requireSandbox: Bool = true,
     busyGate: SpeechBusyGate = .shared,
-    minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes
+    minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes,
+    metrics: SpeechWorkerMetrics = .shared
   ) {
     self.runtimePaths = runtimePaths
     self.model = model
     self.requireSandbox = requireSandbox
     self.busyGate = busyGate
     self.minModelBytes = minModelBytes
+    self.metrics = metrics
   }
 
   func transcribe(
@@ -2016,6 +3439,9 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
   ) async throws -> SpeechTranscript {
     let normalizedLanguage = AfterquillTranscriber.sanitizeLanguage(language)
     try SpeechWAVValidator.validateFile(at: wavURL)
+    if let issue = SpeechModelRuntimeValidator.validate(model) {
+      throw SpeechError.runtimeUnavailable(issue.reason)
+    }
     let runtime = model.runtime
     if let problem = runtimePaths.validateParakeetRuntime(runtime, requireSandbox: requireSandbox) {
       if case .sandboxUnavailable = problem { throw SpeechError.sandboxUnavailable }
@@ -2061,11 +3487,11 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
       readOnlyDir = model.locationURL
 
     case .parakeetGGUF:
-      guard case .success(let info) = SpeechModelFormatValidator.inspectGGUF(
-        at: model.locationURL, minSizeBytes: minModelBytes
-      ), case .success = SpeechModelFormatValidator.classifyGGUF(
-        info: info, filename: model.locationURL.lastPathComponent
-      ) else {
+      guard SpeechModelRuntimeValidator.validate(model) == nil,
+        case .success(let info) = SpeechModelFormatValidator.validateParakeetGGUF(
+          at: model.locationURL, minSizeBytes: minModelBytes
+        )
+      else {
         throw SpeechError.modelUnavailable(model.id)
       }
       rawArgs = [
@@ -2109,35 +3535,69 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
       "TMPDIR": tempDir.path(percentEncoded: false),
     ]
     let start = ContinuousClock.now
-    let result = try await SpeechProcessRunner.run(
-      executableURL: wrapped.executableURL,
-      arguments: wrapped.arguments,
-      environment: env,
-      timeout: timeout
-    )
-    let elapsedMs = UInt64(max(0, (ContinuousClock.now - start) / .milliseconds(1)))
-
+    let workerKind: SpeechWorkerKind
     switch model.format {
-    case .parakeetONNX:
-      return try Self.parseSherpaONNXOutput(
-        status: result.exitStatus,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        requestedModelID: modelID.isEmpty ? model.id : modelID,
-        requestedLanguage: normalizedLanguage,
-        totalElapsedMs: elapsedMs
+    case .parakeetONNX: workerKind = .parakeetONNX
+    case .parakeetGGUF: workerKind = .parakeetGGUF
+    case .parakeetCoreML: workerKind = .parakeetCoreML
+    case .whisperGGMLBin: workerKind = .whisperCLI
+    }
+    do {
+      let result = try await SpeechProcessRunner.run(
+        executableURL: wrapped.executableURL,
+        arguments: wrapped.arguments,
+        environment: env,
+        timeout: timeout
       )
-    case .parakeetGGUF, .parakeetCoreML:
-      return try Self.parseJSONOutput(
-        status: result.exitStatus,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        requestedModelID: modelID.isEmpty ? model.id : modelID,
-        requestedLanguage: normalizedLanguage,
-        totalElapsedMs: elapsedMs
+      // Each standalone Parakeet CLI process loads its own model once per request.
+      metrics.recordModelLoad(engine: .parakeet, loadMs: nil)
+      let elapsedMs = SpeechWorkerMetrics.elapsedMilliseconds(since: start)
+      let transcript: SpeechTranscript
+      switch model.format {
+      case .parakeetONNX:
+        transcript = try Self.parseSherpaONNXOutput(
+          status: result.exitStatus,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          requestedModelID: modelID.isEmpty ? model.id : modelID,
+          requestedLanguage: normalizedLanguage,
+          totalElapsedMs: elapsedMs
+        )
+      case .parakeetGGUF, .parakeetCoreML:
+        transcript = try Self.parseJSONOutput(
+          status: result.exitStatus,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          requestedModelID: modelID.isEmpty ? model.id : modelID,
+          requestedLanguage: normalizedLanguage,
+          totalElapsedMs: elapsedMs
+        )
+      case .whisperGGMLBin:
+        throw SpeechError.failed("Invalid runtime format.")
+      }
+      metrics.recordWorkerLatency(
+        engine: .parakeet,
+        worker: workerKind,
+        outcome: .success,
+        durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: start)
       )
-    case .whisperGGMLBin:
-      throw SpeechError.failed("Invalid runtime format.")
+      return transcript
+    } catch {
+      let outcome: SpeechWorkerOutcome
+      if Task.isCancelled || error is CancellationError {
+        outcome = .cancelled
+      } else if let speechError = error as? SpeechError, speechError == .noSpeech {
+        outcome = .noSpeech
+      } else {
+        outcome = .failure
+      }
+      metrics.recordWorkerLatency(
+        engine: .parakeet,
+        worker: workerKind,
+        outcome: outcome,
+        durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: start)
+      )
+      throw error
     }
   }
 
@@ -2670,8 +4130,15 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     return compatibleInstalledModels.first { $0.id == selectedModelID }
   }
 
+  /// Privacy-safe monotonic counters for local speech worker diagnostics.
+  var workerMetricsSnapshot: SpeechWorkerMetricsSnapshot {
+    workerMetrics.snapshot()
+  }
+
   @ObservationIgnored let runtimePaths: SpeechRuntimePaths
   @ObservationIgnored let dataDirectory: URL
+  @ObservationIgnored let workerMetrics: SpeechWorkerMetrics
+  @ObservationIgnored let warmWorkerPool: SpeechWarmWorkerPool
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private let transcriber: any SpeechTranscribing
   @ObservationIgnored private let usesCustomTranscriber: Bool
@@ -2682,6 +4149,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   @ObservationIgnored private let folderStore: SpeechFolderAuthorizationStore
   @ObservationIgnored private let scanner: SpeechModelScanner
   @ObservationIgnored private let minDiscoveredModelBytes: UInt64
+  @ObservationIgnored private let requestScheduler: SpeechWorkerScheduler
   @ObservationIgnored private var managedModelIDs = Set<String>()
   @ObservationIgnored private var discoveredByID: [String: DiscoveredSpeechModel] = [:]
   @ObservationIgnored private var curatedMatchToDiscovered: [String: DiscoveredSpeechModel] = [:]
@@ -2690,6 +4158,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
   @ObservationIgnored private var installTask: Task<Void, Never>?
   @ObservationIgnored private var activeTranscriptionTask: Task<SpeechTranscript, Error>?
+  @ObservationIgnored private var activeTranscriptionToken: UUID?
 
   init(
     runtimePaths: SpeechRuntimePaths = .bundleDefault(),
@@ -2700,10 +4169,15 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     requireSandbox: Bool = true,
     knownCacheRoots: [SpeechCacheRoot]? = nil,
     folderStore: SpeechFolderAuthorizationStore? = nil,
-    minDiscoveredModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes
+    minDiscoveredModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes,
+    warmWorkerPool: SpeechWarmWorkerPool = .shared,
+    workerMetrics: SpeechWorkerMetrics = .shared
   ) {
     self.runtimePaths = runtimePaths
     self.dataDirectory = dataDirectory
+    self.workerMetrics = workerMetrics
+    self.warmWorkerPool = warmWorkerPool
+    self.requestScheduler = SpeechWorkerScheduler(metrics: workerMetrics)
     self.defaults = userDefaults
     self.requireSandbox = requireSandbox
     self.usesCustomTranscriber = transcriber != nil
@@ -2717,7 +4191,8 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       ?? AfterquillTranscriber(
         runtimePaths: runtimePaths,
         dataDirectory: dataDirectory,
-        requireSandbox: requireSandbox
+        requireSandbox: requireSandbox,
+        metrics: workerMetrics
       )
     self.modelManager =
       modelManager
@@ -3115,14 +4590,42 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     modelID overrideModelID: String? = nil,
     timeout: Duration = .seconds(180)
   ) async throws -> SpeechTranscript {
-    try await transcribeInternal(
-      wavURL,
-      language: overrideLanguage,
-      modelID: overrideModelID,
-      timeout: timeout,
-      marksTranscribing: true,
-      allowFallback: true
-    )
+    guard !isTranscribing else { throw SpeechError.busy }
+    isTranscribing = true
+    let token = UUID()
+    activeTranscriptionToken = token
+    let task = Task { @MainActor [weak self] () throws -> SpeechTranscript in
+      guard let self else { throw SpeechError.failed("Local speech isn’t ready.") }
+      defer {
+        if self.activeTranscriptionToken == token {
+          self.isTranscribing = false
+        }
+      }
+      return try await self.transcribeInternal(
+        wavURL,
+        language: overrideLanguage,
+        modelID: overrideModelID,
+        timeout: timeout,
+        marksTranscribing: true,
+        allowFallback: true,
+        reservedFinal: true
+      )
+    }
+    activeTranscriptionTask = task
+    defer {
+      if activeTranscriptionTask == task {
+        activeTranscriptionTask = nil
+        if activeTranscriptionToken == token {
+          activeTranscriptionToken = nil
+          isTranscribing = false
+        }
+      }
+    }
+    return try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
   }
 
   /// Transcribes a bounded rolling partial snapshot without taking the user-visible final
@@ -3150,7 +4653,8 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     modelID overrideModelID: String?,
     timeout: Duration,
     marksTranscribing: Bool,
-    allowFallback: Bool
+    allowFallback: Bool,
+    reservedFinal: Bool = false
   ) async throws -> SpeechTranscript {
     if let runtimeProblem = runtimePaths.validate(requireSandbox: requireSandbox) {
       readiness = runtimeProblem
@@ -3173,17 +4677,20 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       throw error(for: readiness)
     }
     if marksTranscribing {
-      guard !isTranscribing else {
-        throw SpeechError.busy
+      if !reservedFinal {
+        guard !isTranscribing else {
+          throw SpeechError.busy
+        }
+        isTranscribing = true
       }
-      isTranscribing = true
     } else if isTranscribing {
       throw SpeechError.busy
     }
     defer {
-      if marksTranscribing { isTranscribing = false }
+      if marksTranscribing && !reservedFinal { isTranscribing = false }
     }
 
+    let kind: SpeechRequestKind = marksTranscribing ? .final : .partial
     let lang = AfterquillTranscriber.sanitizeLanguage(overrideLanguage ?? language)
     var candidates: [String] = [preferredModelID]
     if allowFallback {
@@ -3196,7 +4703,16 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
     var firstError: Error?
     for (index, candidateID) in candidates.enumerated() {
-      if Task.isCancelled { throw CancellationError() }
+      if Task.isCancelled {
+        let engine = engineKind(for: candidateID, fallback: preferredModelID)
+        workerMetrics.recordEngineRequest(engine: engine, kind: kind)
+        workerMetrics.recordEngineOutcome(
+          engine: engine, kind: kind, outcome: .cancelled, durationMs: 0)
+        throw CancellationError()
+      }
+      let engine = engineKind(for: candidateID, fallback: preferredModelID)
+      let attemptStart = ContinuousClock.now
+      workerMetrics.recordEngineRequest(engine: engine, kind: kind)
       do {
         let transcript = try await runTranscriptionAttempt(
           wavURL: wavURL,
@@ -3205,19 +4721,56 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           timeout: timeout,
           marksTranscribing: marksTranscribing
         )
+        workerMetrics.recordEngineOutcome(
+          engine: engine,
+          kind: kind,
+          outcome: .success,
+          durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: attemptStart)
+        )
         if index == 0 { return transcript }
         return transcript.markingFallback(from: preferredModelID)
       } catch {
+        let outcome: SpeechWorkerOutcome
+        if Task.isCancelled || error is CancellationError {
+          outcome = .cancelled
+        } else if let speechError = error as? SpeechError, speechError == .noSpeech {
+          outcome = .noSpeech
+        } else {
+          outcome = .failure
+        }
+        workerMetrics.recordEngineOutcome(
+          engine: engine,
+          kind: kind,
+          outcome: outcome,
+          durationMs: SpeechWorkerMetrics.elapsedMilliseconds(since: attemptStart)
+        )
         if index == 0 { firstError = error }
         guard allowFallback, index + 1 < candidates.count,
-          SpeechFallbackPolicy.shouldFallback(after: error)
+          SpeechFallbackPolicy.shouldFallback(after: error), !Task.isCancelled
         else {
           if index == 0 { throw error }
           throw firstError ?? error
         }
+        workerMetrics.recordFallback()
       }
     }
     throw firstError ?? SpeechError.failed("No local speech model could transcribe the recording.")
+  }
+
+  private func engineKind(for modelID: String, fallback preferredModelID: String) -> SpeechEngineKind {
+    if let descriptor = installedModels.first(where: { $0.id == modelID }) {
+      return descriptor.engine
+    }
+    if let discovered = discoveredByID[modelID] ?? curatedMatchToDiscovered[modelID] {
+      return discovered.engine
+    }
+    if let preferred = installedModels.first(where: { $0.id == preferredModelID }) {
+      return preferred.engine
+    }
+    if let discovered = discoveredByID[preferredModelID] ?? curatedMatchToDiscovered[preferredModelID] {
+      return discovered.engine
+    }
+    return .whisper
   }
 
   /// Orders fallback candidates: alternate engine (Whisper ↔ Parakeet) first, then same-engine
@@ -3258,8 +4811,15 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
     let resolvedDiscovered = discoveredByID[modelID]
       ?? (!managedModelIDs.contains(modelID) ? curatedMatchToDiscovered[modelID] : nil)
+    if let discovered = resolvedDiscovered, !discovered.hasCompatibleRuntime {
+      let detail = SpeechModelRuntimeValidator.validate(discovered)?.reason
+        ?? "The model’s engine, format, and runtime do not match."
+      throw SpeechError.runtimeUnavailable(detail)
+    }
     let folderID = resolvedDiscovered?.folderAuthorizationID
     let runner: any SpeechTranscribing
+    let workerMetrics = self.workerMetrics
+    let warmWorkerPool = self.warmWorkerPool
     if usesCustomTranscriber && (resolvedDiscovered == nil || resolvedDiscovered?.engine == .whisper && managedModelIDs.contains(modelID)) {
       runner = transcriber
     } else if let discovered = resolvedDiscovered {
@@ -3270,7 +4830,9 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           modelURL: discovered.locationURL,
           modelID: modelID,
           requireSandbox: requireSandbox,
-          minModelBytes: minDiscoveredModelBytes
+          minModelBytes: minDiscoveredModelBytes,
+          warmWorkerPool: warmWorkerPool,
+          metrics: workerMetrics
         )
       case .parakeetCoreML, .parakeetONNX, .parakeetGGUF:
         guard runtimeCapabilities.isAvailable(for: discovered.runtime) else {
@@ -3280,7 +4842,8 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           runtimePaths: runtimePaths,
           model: discovered,
           requireSandbox: requireSandbox,
-          minModelBytes: minDiscoveredModelBytes
+          minModelBytes: minDiscoveredModelBytes,
+          metrics: workerMetrics
         )
       }
     } else if !runtimeCapabilities.hewnHelperAvailable && runtimeCapabilities.whisperCLIAvailable,
@@ -3291,43 +4854,49 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         modelURL: managedDiscovered.locationURL,
         modelID: modelID,
         requireSandbox: requireSandbox,
-        minModelBytes: minDiscoveredModelBytes
+        minModelBytes: minDiscoveredModelBytes,
+        warmWorkerPool: warmWorkerPool,
+        metrics: workerMetrics
       )
     } else {
       runner = transcriber
     }
 
     let store = folderStore
-    let task = Task.detached(priority: .userInitiated) {
-      if let folderID {
-        guard let folderURL = store.resolveAccessURL(folderID: folderID) else {
-          throw SpeechError.modelUnavailable(modelID)
+    let priority: SpeechRequestKind = marksTranscribing ? .final : .partial
+    return try await requestScheduler.submit(priority: priority) {
+      try Task.checkCancellation()
+      let task = Task.detached(priority: .userInitiated) {
+        if let folderID {
+          guard let folderURL = store.resolveAccessURL(folderID: folderID) else {
+            throw SpeechError.modelUnavailable(modelID)
+          }
+          let needsAccess = folderURL.windwakeStartSecurityScope()
+          defer { if needsAccess { folderURL.windwakeStopSecurityScope() } }
+          return try await runner.transcribe(
+            wavURL: wavURL, modelID: modelID, language: language, timeout: timeout)
         }
-        let needsAccess = folderURL.windwakeStartSecurityScope()
-        defer { if needsAccess { folderURL.windwakeStopSecurityScope() } }
         return try await runner.transcribe(
           wavURL: wavURL, modelID: modelID, language: language, timeout: timeout)
       }
-      return try await runner.transcribe(
-        wavURL: wavURL, modelID: modelID, language: language, timeout: timeout)
-    }
-    if marksTranscribing { activeTranscriptionTask = task }
-    defer {
-      if marksTranscribing, activeTranscriptionTask == task {
-        activeTranscriptionTask = nil
+      return try await withTaskCancellationHandler {
+        try await task.value
+      } onCancel: {
+        task.cancel()
       }
-    }
-    return try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
     }
   }
 
   func cancelTranscription() {
     activeTranscriptionTask?.cancel()
     activeTranscriptionTask = nil
+    activeTranscriptionToken = nil
     isTranscribing = false
+  }
+
+  /// Releases any idle warm Whisper helper process (for example after removing or switching models).
+  func releaseWarmWorkers() async {
+    await warmWorkerPool.releaseLoadedHelper()
   }
 
   func dismissMigrationNotice() {
@@ -3521,6 +5090,21 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     }
 
     installedModels = mergedInstalled
+
+    // Reconcile a persisted stale selection now that discovery has re-validated every model's
+    // architecture/runtime. Only provable legacy aliases are migrated or cleared; unrelated
+    // missing selections stay untouched.
+    let selectionMigration = SpeechSelectionMigration.migrateStoredSelection(
+      defaults: defaults,
+      discovery: discovery,
+      key: SpeechPreferencesMigration.selectedModelKey
+    )
+    if selectionMigration.didChange {
+      selectedModelID = selectionMigration.selectedModelID
+      if let warning = selectionMigration.warning {
+        discoveryWarnings.append(warning)
+      }
+    }
 
     if let runtimeProblem {
       readiness = runtimeProblem

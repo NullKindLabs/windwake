@@ -121,6 +121,8 @@ import OpenfallCore
   @ObservationIgnored private var liveTracker = SpeechIncrementalTracker()
   @ObservationIgnored private var liveUtteranceID: UUID?
   @ObservationIgnored private var pendingPartial: SpeechPartialAudio?
+  @ObservationIgnored private var latestPartialRevision = 0
+  @ObservationIgnored private var latestPartialUtteranceID: UUID?
   @ObservationIgnored private var partialWorkerTask: Task<Void, Never>?
   @ObservationIgnored private var partialWorkerToken: UUID?
   @ObservationIgnored private var partialEpoch = 0
@@ -196,6 +198,8 @@ import OpenfallCore
     liveTracker = SpeechIncrementalTracker(config: incrementalConfig)
     liveUtteranceID = nil
     pendingPartial = nil
+    latestPartialRevision = 0
+    latestPartialUtteranceID = nil
     joinedAudio.reset()
     partialEpoch += 1
     clearPartialDisplay()
@@ -385,6 +389,11 @@ import OpenfallCore
 
   private func handleSpeechStarted(utteranceID: UUID) {
     clearPartialDisplay()
+    if liveUtteranceID != utteranceID {
+      cancelPartialPipeline()
+      latestPartialRevision = 0
+      latestPartialUtteranceID = utteranceID
+    }
     liveUtteranceID = utteranceID
     liveTracker.beginUtterance(id: utteranceID)
   }
@@ -393,7 +402,19 @@ import OpenfallCore
     if liveUtteranceID != audio.utteranceID {
       liveUtteranceID = audio.utteranceID
       liveTracker.beginUtterance(id: audio.utteranceID)
+      latestPartialRevision = 0
+      latestPartialUtteranceID = audio.utteranceID
+      pendingPartial = nil
     }
+    if latestPartialUtteranceID != audio.utteranceID {
+      latestPartialUtteranceID = audio.utteranceID
+      latestPartialRevision = 0
+    }
+    guard audio.revision > latestPartialRevision else {
+      SpeechWorkerMetrics.shared.recordPartialCoalesced()
+      return
+    }
+    latestPartialRevision = audio.revision
     // Bounded queue: only the newest rolling window matters; stale in-flight work is discarded.
     pendingPartial = audio
     startPartialWorkerIfNeeded()
@@ -402,16 +423,22 @@ import OpenfallCore
   private func handleSpeechEnded(_ phrase: [Float]) {
     let utteranceID = liveUtteranceID ?? UUID()
     let trackerSnapshot = liveTracker
+    let hadPartialWork = partialWorkerTask != nil || pendingPartial != nil
     liveTracker.reset()
     liveUtteranceID = nil
     finalPipelineActive = true
     cancelPartialPipeline()
+    if hadPartialWork {
+      SpeechWorkerMetrics.shared.recordFinalPrioritized()
+    }
     waiting.append(PendingPhrase(audio: phrase, utteranceID: utteranceID, tracker: trackerSnapshot))
     startFinalPipelineIfNeeded()
   }
 
   private func handleSpeechDropped() {
     liveUtteranceID = nil
+    latestPartialRevision = 0
+    latestPartialUtteranceID = nil
     liveTracker.reset()
     cancelPartialPipeline()
     clearPartialDisplay()
@@ -463,8 +490,35 @@ import OpenfallCore
     while let audio = next {
       guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
       guard liveUtteranceID == audio.utteranceID else { break }
+
+      // A newer window already queued makes this one obsolete; decode only the newest window.
+      if pendingSupersedes(audio) {
+        let newest = pendingPartial
+        pendingPartial = nil
+        SpeechWorkerMetrics.shared.recordPartialCoalesced()
+        next = newest
+        continue
+      }
+      if audio.revision < latestPartialRevision {
+        let newest = pendingPartial
+        pendingPartial = nil
+        SpeechWorkerMetrics.shared.recordPartialCoalesced()
+        next = newest
+        continue
+      }
+
       let result = await transcribePartialAudio(audio, sessionID: sessionID, epoch: epoch)
       guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
+
+      // If a newer window arrived while decoding, drop the now-obsolete result and move directly
+      // to the newest pending window instead of flickering stale text or wasting tracker work.
+      if pendingSupersedes(audio) || audio.revision < latestPartialRevision {
+        let newest = pendingPartial
+        pendingPartial = nil
+        SpeechWorkerMetrics.shared.recordPartialCoalesced()
+        next = newest
+        continue
+      }
       if let result {
         ingestPartialResult(result, for: audio)
       }
@@ -472,6 +526,12 @@ import OpenfallCore
       next = pendingPartial
       pendingPartial = nil
     }
+  }
+
+  private func pendingSupersedes(_ audio: SpeechPartialAudio) -> Bool {
+    guard let pending = pendingPartial else { return false }
+    if pending.utteranceID != audio.utteranceID { return true }
+    return pending.revision > audio.revision
   }
 
   private func ingestPartialResult(
@@ -577,6 +637,8 @@ import OpenfallCore
     isTranscribing = false
     finalPipelineActive = false
     liveUtteranceID = nil
+    latestPartialRevision = 0
+    latestPartialUtteranceID = nil
     liveTracker.reset(clearHistory: true)
     cancelPartialPipeline()
     clearPartialDisplay()
