@@ -184,6 +184,11 @@ public struct KeptOrder: Codable, Equatable, Sendable {
       if weeks.contains(next) { isWeekly = true }
       if dayNumber(next) != nil { allowed.formUnion(named) }
     }
+    // "On weekday mornings" is not every morning: days that are named hold everything to them.
+    var bounds = named
+    if !Set(said).isDisjoint(with: ["weekday", "weekdays", "workday", "workdays", "werktag", "werktags"]) { bounds.formUnion(2...6) }
+    if !Set(said).isDisjoint(with: ["weekend", "weekends", "wochenende"]) { bounds.formUnion([1, 7]) }
+    if !bounds.isEmpty { allowed.formIntersection(bounds) }
     if isWeekly, days.count == 1, named.isEmpty || days.isSubset(of: named) { return true }
     return !days.isEmpty && days.isSubset(of: allowed)
   }

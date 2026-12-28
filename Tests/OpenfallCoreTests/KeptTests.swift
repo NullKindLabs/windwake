@@ -138,6 +138,9 @@ import Foundation
     expect(!again("day", "open Mail and check every order") && !again("day", "open Mail weekly") && !again("day", "every monday open Mail"))
     expect(again("friday", "open Mail weekly") && again("weekday", "every weekday at 9 open Mail") && again("monday, thursday", "every monday and thursday open Mail"))
     expect(again("weekday", "every morning open Mail") && again("day", "jeden Morgen open Mail") && again("monday", "open Mail on Mondays"))
+    expect(!again("day", "open Mail on weekday mornings") && again("weekday", "open Mail on weekday mornings"))
+    expect(!again("day", "open Mail on Monday mornings") && again("monday", "open Mail on Monday mornings"))
+    expect(again("weekend", "every morning on weekends open Mail") && !again("day", "every morning on weekends open Mail"))
     expect(again("day", "todos los días open Mail") && !again("day", "every other day open Mail"))
     func soonFrom(_ goal: String) -> Bool { timed("2099-01-01 09:00").isFrom(goal) }
     expect(soonFrom("at five open Mail") && soonFrom("open Mail in 20 minutes") && soonFrom("open Mail at 17:30") && !soonFrom("open Mail"))
