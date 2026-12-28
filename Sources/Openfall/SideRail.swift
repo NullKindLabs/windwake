@@ -321,7 +321,7 @@ private struct RailQuestion: View {
 
   private func allows(_ loop: AgentLoop) -> String {
     loop.approvalOffer?.approval.kind == .typing
-      ? "Covers the rest of this form too, but no other site." : "Performs only this step, once."
+      ? "Covers text of this kind on this site until the task is done." : "Performs only this step, once."
   }
 
   private func decide(_ loop: AgentLoop, _ act: () -> Void) {
@@ -386,9 +386,10 @@ private struct RailQuestion: View {
   }
 
   @ViewBuilder private func paused(_ loop: AgentLoop) -> some View {
-    Text("Paused")
+    Text(loop.asksToGoOn ? loop.pausedReason ?? "Paused" : "Paused")
       .font(Look.yours(15, .semibold))
       .foregroundStyle(Look.ink)
+      .fixedSize(horizontal: false, vertical: true)
     Text(loop.goal)
       .font(Look.ours(12.5))
       .foregroundStyle(Look.quiet)
@@ -455,7 +456,7 @@ private struct RailDetails: View {
   private func now(_ loop: AgentLoop) -> String {
     if loop.isPaused {
       return loop.isUserInControl
-        ? "You have the Mac. I go on when you are done and back here." : loop.pausedReason ?? "Paused."
+        ? "You have the Mac. I go on when you are done." : loop.pausedReason ?? "Paused."
     }
     if case .running = loop.log.last?.outcome { return "Doing it now…" }
     let status = FailureDiagnostics.sanitize(bar.observationStatus, maxLength: 120)

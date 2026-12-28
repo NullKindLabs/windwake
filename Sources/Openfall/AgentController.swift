@@ -206,6 +206,9 @@ import SwiftUI
         guard returning != wentElsewhere else { continue }
         guard await self.world.isWhereTaskWas() else {
           wentElsewhere = returning
+          if self.loop.activeTaskID == task {
+            self.loop.askToGoOn("You are somewhere else now. Go on from here?")
+          }
           continue
         }
         guard !Task.isCancelled, self.loop.isPaused, self.loop.isUserInControl, self.loop.activeTaskID == task,

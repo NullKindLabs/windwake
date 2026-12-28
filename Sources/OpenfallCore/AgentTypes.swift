@@ -53,10 +53,14 @@ public struct ScreenState: Equatable, Sendable {
   public let hidden: Set<Int>
   /// There was more than could be read, so what is missing here may still exist.
   public let isPartial: Bool
+  /// Lines of the browser itself, such as the titles of other tabs. The page does not know them.
+  public let browserLines: Set<Int>
   public init(
     app: String, window: String, isBrowser: Bool = false, lines: [ScreenLine],
-    inView: Range<Int>? = nil, hidden: Set<Int> = [], isPartial: Bool = false
+    inView: Range<Int>? = nil, hidden: Set<Int> = [], isPartial: Bool = false,
+    browserLines: Set<Int> = []
   ) {
+    self.browserLines = browserLines
     self.inView = inView
     self.hidden = hidden
     self.isPartial = isPartial
@@ -126,9 +130,19 @@ public struct ScreenState: Equatable, Sendable {
       .joined(separator: " | ") + " "
   }
 
+  /// The same for what the page itself shows, and so knows.
+  var pageWords: String {
+    let own = lines.indices.filter { index in
+      if case .control(let control) = lines[index], control.isBrowserUI { return false }
+      return !browserLines.contains(index)
+    }
+    return " " + own.map { AgentPolicy.words(Self.folded(Self.content(lines[$0]))).joined(separator: " ") }
+      .joined(separator: " | ") + " "
+  }
+
   /// A window title without its count of unread messages.
   var topic: String { Self.topic(window) }
-  static func topic(_ window: String) -> String {
+  public static func topic(_ window: String) -> String {
     window.replacing(/^\s*[\(\[]\d+\+?[\)\]]\s*/, with: "")
   }
 

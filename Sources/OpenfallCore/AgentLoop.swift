@@ -1077,12 +1077,22 @@ public enum AgentPrompt {
   /// Paused because the user used the Mac, not because the user asked for a pause.
   public var isUserInControl: Bool { userHasControl }
 
+  /// The user stopped somewhere else than where the task was, so it does not go on by itself but asks.
+  public private(set) var asksToGoOn = false
+  public func askToGoOn(_ reason: String) {
+    guard isPaused, userHasControl, !asksToGoOn else { return }
+    pausedReason = reason
+    asksToGoOn = true
+    notifySessionChange()
+  }
+
   /// Tells an open confirmation that the screen may no longer be the one it was shown for.
   public func noteUserInput() {
     if case .confirming = state { userActedWhileConfirming = true }
   }
 
   private func endUserControl() {
+    asksToGoOn = false
     guard userHasControl else { return }
     userHasControl = false
     world.setUserHasControl(false)
@@ -1582,6 +1592,8 @@ public enum AgentPrompt {
     var moved: String?
     // What was looked for last, for the list of what is further away on a page.
     var lookedFor = ""
+    // The end of the page, where a search downwards found nothing.
+    var lookedToEnd: ScreenState?
     func show(_ screen: ScreenState) -> String {
       screen.rendered(lookingFor: context.effectiveGoal + " " + lookedFor)
     }
@@ -1757,6 +1769,9 @@ public enum AgentPrompt {
       func look(for text: String) async throws -> StepOutcome {
         let began = clock.now
         var here = screen
+        // Everything below was looked through already, so what is left is above.
+        let goesUp = lookedToEnd.map { $0 == here } ?? false
+        let (way, other) = goesUp ? ("up", "below") : ("down", "above")
         var screens = 0
         while true {
           if let line = here.find(text) {
@@ -1768,11 +1783,11 @@ public enum AgentPrompt {
               note: "found “\(name)”" + (wasHidden || screens > 0 ? " and brought it into view" : ", it is in view"),
               didWork: true)
           }
-          let looked = screens == 0 ? "" : ", \(screens) screens further down"
+          let looked = screens == 0 ? "" : ", \(screens) screens further \(way)"
           guard screens < 20, clock.now - began < .seconds(12) else {
-            return StepOutcome(moved: true, note: "not found so far\(looked); there may be more below", didWork: false)
+            return StepOutcome(moved: true, note: "not found so far\(looked); there may be more \(goesUp ? "above" : "below")", didWork: false)
           }
-          try await world.perform(.scroll("down"), on: here)
+          try await world.perform(.scroll(way), on: here)
           let didMove = world.takeOutcome()?.moved ?? true
           guard isCurrent(run) else { throw CancellationError() }
           guard !isPaused, !hasPendingCorrection() else {
@@ -1790,9 +1805,11 @@ public enum AgentPrompt {
               here = next
               continue
             }
+            lookedToEnd = goesUp ? nil : next
             return StepOutcome(
               moved: screens > 0,
-              note: "not found\(looked); the main part does not scroll further. It may have another name, be above, or be in another part, tab or menu",
+              note: "not found\(looked); the main part does not scroll further. It may have another name, be \(other)"
+                + (goesUp ? "" : " (find looks upwards next)") + ", or be in another part, tab or menu",
               didWork: false)
           }
           here = next

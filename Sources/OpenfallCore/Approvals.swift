@@ -210,43 +210,61 @@ extension AgentPolicy {
     return .allow
   }
 
+  private static let everyday: Set<String> = [
+    "from", "your", "this", "that", "with", "have", "will", "what", "when", "where", "there", "here",
+    "about", "more", "than", "then", "they", "them", "their", "please", "page", "open", "next",
+  ]
   /// How many words of `text` were read in another app or site and are neither in the request nor on
-  /// the page that would get them.
+  /// the page that would get them: all of them, or at least three in a row, or a longer number.
   static func carriedWords(_ text: String, goal: String, elsewhere: [String], on screen: ScreenState) -> Int {
-    let own = words(ScreenState.folded(text))
+    let own = Array(words(ScreenState.folded(text)).prefix(300))
     guard !own.isEmpty, !elsewhere.isEmpty, !comesFromGoal(text, goal: goal) else { return 0 }
-    let whole = " " + own.joined(separator: " ") + " "
-    guard elsewhere.contains(where: { $0.contains(whole) }), !screen.allWords.contains(whole) else { return 0 }
-    return own.count
+    let page = screen.pageWords
+    let request = " " + words(ScreenState.folded(goal)).joined(separator: " ") + " "
+    func isCarried(_ part: some Collection<String>) -> Bool {
+      let whole = " " + part.joined(separator: " ") + " "
+      return !request.contains(whole) && elsewhere.contains { $0.contains(whole) } && !page.contains(whole)
+    }
+    if isCarried(own) { return own.count }
+    func says(_ word: String) -> Bool { word.count >= 4 && !everyday.contains(word) }
+    for at in own.indices {
+      if own[at].count(where: \.isNumber) >= 4, isCarried(own[at...at]) { return 3 }
+      if at + 2 < own.count, own[at...at + 2].count(where: says) >= 2, isCarried(own[at...at + 2]) { return 3 }
+    }
+    return 0
   }
 
-  /// Something of the user's that a page should not get by itself: an address, a long number, a key,
-  /// or a code or a few words that stood in another app or site, unless the request or the page holds
-  /// it already. `elsewhere` is what the task has read in those, and `carried` how many words of it
-  /// this site has got so far, so that a text cannot be handed over in pieces.
-  static func holdsSomethingPrivate(
+  /// Why a page should not get `text` by itself. It is something of the user's: an address, a long
+  /// number, a key, or a code or a few words that stood in another app or site, unless the request or
+  /// the page holds it already. `elsewhere` is what the task has read in those, and `carried` how many
+  /// words of it this site has got so far, so that a text cannot be handed over in pieces.
+  static func privateReason(
     _ text: String, goal: String, elsewhere: [String] = [], carried: Int = 0, on screen: ScreenState
-  ) -> Bool {
+  ) -> String? {
     let here = carriedWords(text, goal: goal, elsewhere: elsewhere, on: screen)
-    if here >= 3 || here > 0 && (text.count(where: \.isNumber) >= 4 || carried + here > 6) { return true }
+    if here >= 3 || here > 0 && (text.count(where: \.isNumber) >= 4 || carried + here > 6) {
+      return "This was read in another app or site, and the page can read it."
+    }
+    let reason = "This looks private, and your request did not give it. The page can read it."
     let known = goal.lowercased()
-    let page = screen.allWords
+    let page = screen.pageWords
     func isKnown(_ part: String) -> Bool {
       let own = words(ScreenState.folded(part))
       return known.contains(part.lowercased()) || !own.isEmpty && page.contains(" " + own.joined(separator: " ") + " ")
     }
     let pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
     for piece in pieces where !isKnown(piece) {
-      if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return true }
+      if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return reason }
       let digits = piece.count(where: \.isNumber)
-      if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return true }
+      if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return reason }
     }
     // Numbers are often written with spaces: a phone, a card, an account.
     let digitsOfGoal = goal.filter(\.isNumber)
-    return text.matches(of: /[+\d][\d \-().]{6,}\d/).contains { run in
+    let hasNumber = text.matches(of: /[+\d][\d \-().]{6,}\d/).contains { run in
       let number = String(run.output), digits = number.filter(\.isNumber)
       return digits.count >= 9 && !digitsOfGoal.contains(digits) && !isKnown(number)
     }
+    return hasNumber ? reason : nil
   }
 
   static func isMessage(_ control: ScreenControl) -> Bool {
@@ -296,15 +314,14 @@ extension AgentPolicy {
       let isOwn = comesFromGoal(text, goal: goal)
       if wantsToSend(in: goal) || (isOwn && !(submit && isMessage(control))) { return nil }
       // A message is sent with Return; one line of a form is only filled in.
-      if submit, control.kind == .area || isMessage(control) {
-        return isSearch
-          ? nil : (.sending, "Return may send this text, and your request did not ask for that.")
+      if submit, !isSearch, control.kind == .area || isMessage(control) {
+        return (.sending, "Return may send this text, and your request did not ask for that.")
       }
       // Pages can read a field as it is typed. Words the model came up with, such as an airport code
       // for a city, tell a page nothing. What belongs to the user is another matter.
       guard screen.isBrowser else { return nil }
-      if holdsSomethingPrivate(text, goal: goal, elsewhere: elsewhere, carried: carried, on: screen) {
-        return (.typing, "This looks private, and your request did not give it. The page can read it.")
+      if let reason = privateReason(text, goal: goal, elsewhere: elsewhere, carried: carried, on: screen) {
+        return (.typing, reason)
       }
       guard !isSearch, !wants(composing, in: goal) else { return nil }
       if control.kind == .area || isMessage(control) {

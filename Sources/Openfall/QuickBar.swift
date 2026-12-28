@@ -878,7 +878,7 @@ import SwiftUI
     if isConfirming || isAsking || isVisualConsentPending { return .needsYou }
     if isTaskActive {
       guard let task, task.isPaused else { return .working }
-      return task.isUserInControl ? .muted : .needsYou
+      return task.isUserInControl && !task.asksToGoOn ? .muted : .needsYou
     }
     if showsNotice { return .stopped }
     if mic.isTranscribing || isStarting || message == "Opening…" { return .working }
@@ -898,7 +898,8 @@ import SwiftUI
     let isWorking = isTaskActive
     var facts = RailDrawer.Facts()
     facts.asksUser = isConfirming || isAsking || isVisualConsentPending
-    facts.isPaused = isWorking && task?.isPaused == true && task?.isUserInControl == false
+    facts.isPaused = isWorking && task?.isPaused == true
+      && (task?.isUserInControl == false || task?.asksToGoOn == true)
     facts.hasKeyboard = isPanelKey
     // What was just said is only shown; the task starts by itself.
     let isOnlyShown = isStarting && !isPanelKey && text == voiceDraftText

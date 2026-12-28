@@ -389,7 +389,8 @@ enum ScreenReader {
         app: app, window: title, isBrowser: browser, lines: lines,
         inView: seen.first.map { $0..<(seen.last! + 1) },
         hidden: Set(marks.indices.filter { marks[$0].isPage && !marks[$0].isVisible }),
-        isPartial: isPartial),
+        isPartial: isPartial,
+        browserLines: browser ? Set(marks.indices.filter { !marks[$0].isPage }) : []),
       elements: elements, places: marks.map(\.ref), pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
       address: address, isBusy: isBusy, pageText: pageText)
   }
@@ -557,18 +558,26 @@ enum ScreenReader {
   /// The window and, in a browser, the site the task last read are still what is in front. The user may
   /// have gone to read something else in the same app.
   func isWhereTaskWas() async -> Bool {
+    // Nothing was read yet, so nothing can have changed.
     guard let app = current, let last, last.pid == app.processIdentifier else { return true }
     let pid = app.processIdentifier
     guard last.state.isBrowser else {
-      guard let seenWindow, let now = ScreenReader.window(of: pid) else { return true }
-      return CFEqual(seenWindow, now)
+      switch (seenWindow, ScreenReader.window(of: pid)) {
+      case (nil, nil): return true
+      case (let seen?, let now?): return CFEqual(seen, now)
+      default: return false
+      }
     }
     let name = last.state.app
     let now = await Task.detached(priority: .userInitiated) {
       ScreenReader.read(pid: pid, app: name, browser: true, tabs: false)
     }.value
-    if let was = last.address?.host(), let host = now.address?.host() { return was == host }
-    return now.state.window == last.state.window
+    // Another tab of the same site has another address, and mostly another title. A page that only
+    // counts its mails anew, or notes something behind the address, is still the same.
+    func page(_ url: URL?) -> String? { url.map { ($0.host() ?? "") + $0.path() } }
+    guard let was = page(last.address), let there = page(now.address), was == there else { return false }
+    return last.address?.fragment() == now.address?.fragment()
+      || ScreenState.topic(last.state.window) == ScreenState.topic(now.state.window)
   }
   private var seenWindow: AXUIElement?
 
@@ -1558,10 +1567,30 @@ enum ScreenReader {
 
   /// One key in the app in front, or a media key of the Mac, asked for in so many words.
   static func press(_ command: QuickCommand, in front: NSRunningApplication?) async throws {
-    if let wanted = command.wants, SwitchState.isAlready(wanted, in: front) {
-      if command == .play { throw Problem("Something is playing already. Say “play or pause” to press the key anyway.") }
-      return
+    if let wanted = command.wants {
+      guard let isAlready = SwitchState.isAlready(wanted, in: front) else {
+        throw Problem("Your Mac does not say whether that is on, so I left it as it is.")
+      }
+      if isAlready {
+        if command == .play { throw Problem("Something is playing already. Say “play or pause” to press the key anyway.") }
+        return
+      }
     }
+    let playing = command == .pause ? SwitchState.playing() : nil
+    try await send(command, to: front)
+    // The key goes to one player, and what was heard may have been another app: then it has just
+    // started something, and is pressed once more.
+    if let playing {
+      for _ in 0..<8 {
+        try? await Task.sleep(for: .milliseconds(100))
+        guard let now = SwitchState.playing(), !now.isSubset(of: playing) else { continue }
+        try await send(command, to: front)
+        throw Problem("What is playing does not listen to the pause key.")
+      }
+    }
+  }
+
+  private static func send(_ command: QuickCommand, to front: NSRunningApplication?) async throws {
     switch command.press {
     case .media(let key):
       for state in [0xA, 0xB] {

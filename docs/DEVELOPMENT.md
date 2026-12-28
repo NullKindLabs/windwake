@@ -141,9 +141,9 @@ Run `swift run Openfall --check-sequence` in a debug build to preview `open Safa
 
 **Fewer questions.** Typing in a page asks only for messages, comments and other long text fields, or when the text holds something private that neither the request nor the page has: an address, a key, a long number, or three words and more read in another app or site, also when they come in pieces. One yes holds for the rest of the form on that site. Return asks only when it would send a draft. Paying, sending, deleting, resetting, running and installing ask as before, and web pages cannot talk their way around it: the check is in code.
 
-**No dead ends.** A question can be answered with *You decide*. When you touch the mouse or keyboard the task waits, and `TakeoverReturn` lets it go on after 1.2 s of quiet (3.5 s after clicks or typing) if its app is still in front with the same window or site.
+**No dead ends.** A question can be answered with *You decide*. When you touch the mouse or keyboard the task waits, and `TakeoverReturn` lets it go on after 1.2 s of quiet (3.5 s after clicks or typing) if its app is still in front with the same window or page; anywhere else it asks once whether to go on from there.
 
-**At once.** `QuickCommand` knows exact phrases such as "undo", "new tab" or "volume down" and presses the key without a model. Apps on the blocked list are refused. Keys that switch something both ways ("mute", "pause", full screen) are pressed only when it is not already as wanted (`SwitchState`). Whisper starts on a phrase 0.2 s into the pause (`EarlyFinal`); its text is used only if nothing but quiet followed.
+**At once.** `QuickCommand` knows exact phrases such as "undo", "new tab" or "volume down" and presses the key without a model. Apps on the blocked list are refused. Keys that switch something both ways ("mute", "pause", full screen) are pressed only when it is known not to be as wanted already (`SwitchState`). "Find" that reached the end of a page looks upwards the next time. Whisper starts on a phrase 0.2 s into the pause (`EarlyFinal`); its text is used only if nothing but quiet followed.
 
 **Idle.** Views that own controllers are built inside their window, never in the `Scene` body: there they were made again on every pass, which called for the next pass, about 100 times a second.
 

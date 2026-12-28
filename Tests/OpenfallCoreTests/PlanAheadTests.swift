@@ -352,14 +352,16 @@ private actor Shaky {
 
   func keepsWhatIsPrivate() {
     func asks(
-      _ text: String, in label: String = "Name", page: String = "", carried: Int = 0, goal: String = "find a trip"
+      _ text: String, in label: String = "Name", page: String = "", carried: Int = 0, goal: String = "find a trip",
+      tab: String = "", kind: ScreenControl.Kind = .field, submit: Bool = false
     ) -> Bool {
       let screen = ScreenState(
         app: "A", window: "w", isBrowser: true,
-        lines: [.text(page), .control(ScreenControl(id: 1, kind: .field, label: label, isSearch: label == "Search"))])
-      let mail = ScreenState(app: "Mail", window: "", lines: [.text("About Project Blue Heron, call Sam in Lisbon")])
+        lines: [.text(page), .control(ScreenControl(id: 1, kind: kind, label: label, isSearch: label == "Search")), .text(tab)],
+        browserLines: [2])
+      let mail = ScreenState(app: "Mail", window: "", lines: [.text("About Project Blue Heron, call Sam in Lisbon. Code 48213, from your account page")])
       let verdict = AgentPolicy.decide(
-        .type(id: 1, text: text, submit: false), on: screen, goal: goal, granted: ["A"], approvals: Approvals(),
+        .type(id: 1, text: text, submit: submit), on: screen, goal: goal, granted: ["A"], approvals: Approvals(),
         elsewhere: [mail.allWords], carried: carried)
       return if case .confirm = verdict { true } else { false }
     }
@@ -367,6 +369,11 @@ private actor Shaky {
     expect(asks("sam@example.com", in: "Search"), "a search field reads along too")
     expect(!asks("Project Blue Heron", goal: "find a trip for project blue heron"))
     expect(!asks("Project Blue Heron", page: "News of Project Blue Heron"), "the page has it already")
+    expect(asks("Project Blue Heron flights", in: "Search") && asks("my 48213 trip"), "inside other words too")
+    expect(!asks("trips from your account page"), "everyday words are nobody's secret")
+    expect(asks("Project Blue Heron", tab: "Project Blue Heron"), "the page does not see the other tabs")
+    expect(asks("Project Blue Heron", in: "Search", kind: .area, submit: true))
+    expect(!asks("cheap trips", in: "Search", kind: .area, submit: true))
     expect(!asks("Lisbon") && asks("Lisbon", carried: 6), "a word is a word; many of them are a text")
     expect(!asks("LIS") && !asks("cheap flights with a window seat", in: "Search"))
   }
