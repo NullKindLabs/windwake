@@ -133,6 +133,8 @@ private actor Shaky {
     // Without a proof there is no end, and one step can bring its end too.
     expect(try AgentPrompt.parsePlan(#"{"do":"click","id":1,"finish":{"say":"Done"}}"#).finish == nil)
     expect(try AgentPrompt.parsePlan(#"{"do":"click","id":1,"finish":{"say":"Done","see":"x"}}"#).finish != nil)
+    expect(try AgentPrompt.parsePlan(#"{"do":"click","id":1,"finish":{"say":"Done","see":["x"," ","y"]}}"#).finish == PlannedFinish(say: "Done", see: "x", "y"))
+    expect(try AgentPrompt.parsePlan(#"{"do":"click","id":1,"finish":{"say":"Done","see":7}}"#).finish == nil)
     expect(throws: Problem.self) { _ = try AgentPrompt.parsePlan(#"{"do":"type","name":"To"}"#) }
   }
 
@@ -277,6 +279,17 @@ private actor Shaky {
     }
     expect(!reached([.text("Kappa")]), "it was there before")
     expect(reached([.text("14 Kappa jobs")]))
+    // As SCREEN shows it: short lines together. All must be there, and one must be new.
+    expect(reached([.text("Job number 18"), .text("Kappa")], see: "Job number 18 | Kappa"))
+    expect(!reached([.text("Kappa"), .text("Job number 2")], see: "Kappa | Job number 18"))
+    expect(!reached([.text("Kappa"), .text("Orion")], see: "Kappa | Orion", before: [.text("Kappa"), .text("Orion")]))
+    expect(reached([.text("Opened job 143")], see: "Opened 143") && !reached([.text("Opened job 1434")], see: "Opened 143"))
+    expect(!reached([.text("Opened the list of all the jobs, 143 of them")], see: "Opened 143"), "too far apart")
+    expect(!reached([.text("Not opened: job 143")], see: "Opened 143"))
+    expect(!reached([.text("Opened 7 of 143")], see: "Opened 143"), "another number is another thing")
+    let far = (1...12).map { ScreenLine.text("Row \($0)") }
+    expect(!reached([.text("Order 9")] + far + [.text("Paid")], see: "Order 9 | Paid"), "the state of another row")
+    expect(reached([.text("Order 9"), .text("Blue lamp"), .text("Paid")] + far, see: "Order 9 | Paid"))
     for (line, see) in [("Message not sent", "sent"), ("Kappa isn’t selected", "selected"), ("Your draft was never saved", "saved")] {
       expect(!reached([.text(line)], see: see), line)
     }

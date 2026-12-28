@@ -92,17 +92,18 @@ enum ScreenReader {
     func text(_ node: AXUIElement) -> String {
       guard left > 0 else { return "" }
       left -= 1
-      let role = string(attribute(node, kAXRoleAttribute))
-      if isSecure(role: role, subrole: string(attribute(node, kAXSubroleAttribute))) { return "" }
+      // The value comes after the check that this is no password field.
+      let known = attributes(
+        node, [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute])
+      let role = string(known[0])
+      if isSecure(role: role, subrole: string(known[1])) { return "" }
       if role == "AXStaticText" || kind(role) == .field {
         let value = string(attribute(node, kAXValueAttribute))
         if !value.isEmpty { return value }
       }
-      let name = label(
-        title: string(attribute(node, kAXTitleAttribute)),
-        detail: string(attribute(node, kAXDescriptionAttribute)), placeholder: "")
+      let name = label(title: string(known[2]), detail: string(known[3]), placeholder: "")
       if !name.isEmpty { return name }
-      return ((attribute(node, kAXChildrenAttribute) as? [AXUIElement]) ?? []).map(text)
+      return ((known[4] as? [AXUIElement]) ?? []).map(text)
         .filter { !$0.isEmpty }.joined(separator: " ")
     }
     return text(element)
@@ -152,6 +153,21 @@ enum ScreenReader {
     var value: CFTypeRef?
     return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
   }
+  /// Several at once: every question to an app is a trip to it and back. One it does not know is nil.
+  static func attributes(_ element: AXUIElement, _ keys: [String]) -> [Any?] {
+    var raw: CFArray?
+    guard
+      AXUIElementCopyMultipleAttributeValues(
+        element, keys as CFArray, AXCopyMultipleAttributeOptions(), &raw) == .success,
+      let values = raw as? [Any], values.count == keys.count
+    else { return keys.map { attribute(element, $0) } }
+    return values.map { value in
+      // An error stands where a value is missing.
+      let ref = value as CFTypeRef
+      return CFGetTypeID(ref) == AXValueGetTypeID() && AXValueGetType(ref as! AXValue) == .axError || value is NSNull
+        ? nil : value
+    }
+  }
   static func element(_ value: CFTypeRef?) -> AXUIElement? {
     guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
     return (value as! AXUIElement)
@@ -180,9 +196,9 @@ enum ScreenReader {
           lines: [.text("(no window is open or exposed to Accessibility)")]),
         elements: [:], pid: pid, hasPage: false)
     }
-    let title = string(attribute(window, kAXTitleAttribute))
-    let bounds = frame(
-      attribute(window, kAXPositionAttribute), attribute(window, kAXSizeAttribute))
+    let about = attributes(window, [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+    let title = string(about[0])
+    let bounds = frame(about[1], about[2])
     let deadline = ContinuousClock.now + .seconds(3)
     var visited = 0
     var lastText = ""
@@ -212,6 +228,15 @@ enum ScreenReader {
       let (controls, places) = (kept.map { lines[$0] }, kept.map { marks[$0] })
       lines.replaceSubrange(start..., with: controls)
       marks.replaceSubrange(start..., with: places)
+    }
+
+    /// Without a name of its own, a box that holds nothing, very much, or only one control is no item.
+    func couldBeItem(label: String, inner: String, after slot: Int) -> Bool {
+      guard label.isEmpty else { return true }
+      let name = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !name.isEmpty, name.count <= 400 else { return false }
+      let nested = lines[slot...].compactMap { if case .control(let control) = $0 { control.label } else { nil } }
+      return nested.count <= 6 && nested != [name]
     }
 
     func walk(_ node: AXUIElement, depth: Int, inPage: Bool) -> String {
@@ -334,14 +359,17 @@ enum ScreenReader {
         // A file in a list is a field with its name in it.
         return isText && label.isEmpty ? String(value.prefix(maxItemLabel)) : label
       }
+      let slot = lines.count
+      let inner = children.map { walk($0, depth: depth + 1, inPage: page) }.filter { !$0.isEmpty }
+        .joined(separator: " ")
       let isRow = !page && Self.isRow(role)
+      // Whether it can be pressed is one more question to the app, and most boxes hold nothing or far
+      // too much to be one thing to press. So it comes last, and only where the answer matters.
       if kind == nil, enabled, isVisible || page, !(browser && !page), !neverItems.contains(role),
-        isRow || isPressable(node)
+        couldBeItem(label: label, inner: inner, after: slot), isRow || isPressable(node)
       {
-        let slot = lines.count
-        put(.text(""), node, page: page, visible: isVisible)
-        let inner = children.map { walk($0, depth: depth + 1, inPage: page) }.filter { !$0.isEmpty }
-          .joined(separator: " ")
+        lines.insert(.text(""), at: slot)
+        marks.insert(Mark(ref: AXRef(element: node), isPage: page, isVisible: isVisible), at: slot)
         let name = (label.isEmpty ? inner : label).trimmingCharacters(in: .whitespacesAndNewlines)
         let nested = lines[(slot + 1)...].compactMap {
           if case .control(let control) = $0 { control.label } else { nil }
@@ -365,16 +393,11 @@ enum ScreenReader {
         lastText = name
         return name
       }
-      var inner: [String] = []
-      for child in children {
-        let text = walk(child, depth: depth + 1, inPage: page)
-        if !text.isEmpty { inner.append(text) }
-      }
       // An image or a group that is only described by its label.
       if inner.isEmpty, children.isEmpty, !label.isEmpty, isVisible || page {
         add(label, node, page: page, visible: isVisible)
       }
-      return inner.isEmpty ? label : inner.joined(separator: " ")
+      return inner.isEmpty ? label : inner
     }
     _ = walk(window, depth: 0, inPage: false)
     if lines.isEmpty && elements.isEmpty {
@@ -971,11 +994,17 @@ enum ScreenReader {
     var elementPid: pid_t = 0
     guard AXUIElementGetPid(element, &elementPid) == .success, elementPid == app.processIdentifier
     else { throw Problem("That control changed since the screen was read.") }
-    let role = ScreenReader.string(ScreenReader.attribute(element, kAXRoleAttribute))
+    let about = ScreenReader.attributes(
+      element,
+      [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXPlaceholderValueAttribute,
+      ])
+    let role = ScreenReader.string(about[0])
     guard !role.isEmpty else {
       throw Problem("That control is gone.")
     }
-    let subrole = ScreenReader.string(ScreenReader.attribute(element, kAXSubroleAttribute))
+    let subrole = ScreenReader.string(about[1])
     guard !ScreenReader.isSecure(role: role, subrole: subrole) else {
       throw Problem("Password fields are off limits.")
     }
@@ -984,13 +1013,12 @@ enum ScreenReader {
     guard kind == shown.kind || (isItem && shown.kind == .item) else {
       throw Problem("That control changed since the screen was read.")
     }
-    guard (ScreenReader.attribute(element, kAXEnabledAttribute) as? Bool) ?? true else {
+    guard (about[2] as? Bool) ?? true else {
       throw Problem("That control is no longer available.")
     }
     let now = ScreenReader.label(
-      title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
-      detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
-      placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
+      title: ScreenReader.string(about[3]), detail: ScreenReader.string(about[4]),
+      placeholder: ScreenReader.string(about[5]))
     guard now.isEmpty || now == shown.label || (isItem && now.hasPrefix(shown.label)) else {
       throw Problem("That control changed since the screen was read.")
     }
@@ -1044,7 +1072,12 @@ enum ScreenReader {
     var point = middle()
     if point.map({ !isAt($0, element, app) }) ?? true {
       AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
-      try await Task.sleep(for: .milliseconds(200))
+      // Until it is there and stays there.
+      _ = try await Self.wait(.milliseconds(200)) {
+        let now = middle()
+        defer { point = now }
+        return now != nil && now == point && isAt(now!, element, app)
+      }
       point = middle()
     }
     guard let point else { throw Problem("That control cannot be clicked.") }
@@ -1125,9 +1158,8 @@ enum ScreenReader {
   }
 
   private static func frame(of element: AXUIElement) -> CGRect? {
-    ScreenReader.frame(
-      ScreenReader.attribute(element, kAXPositionAttribute),
-      ScreenReader.attribute(element, kAXSizeAttribute))
+    let place = ScreenReader.attributes(element, [kAXPositionAttribute, kAXSizeAttribute])
+    return ScreenReader.frame(place[0], place[1])
   }
 
   private func requireOwner(of point: CGPoint, _ app: NSRunningApplication) throws {
@@ -1362,23 +1394,23 @@ enum ScreenReader {
     if let all = AXValueCreate(.cfRange, &range) {
       AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, all)
     }
-    for _ in 0..<5 {
-      try await Task.sleep(for: .milliseconds(30))
+    let isSelected = try await Self.wait(.milliseconds(150)) {
       var now = CFRange()
-      if let raw = ScreenReader.attribute(element, kAXSelectedTextRangeAttribute),
-        CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetValue(raw as! AXValue, .cfRange, &now),
-        now.location == 0, now.length >= length
-      {
-        return
-      }
+      guard let raw = ScreenReader.attribute(element, kAXSelectedTextRangeAttribute),
+        CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetValue(raw as! AXValue, .cfRange, &now)
+      else { return false }
+      return now.location == 0 && now.length >= length
     }
+    if isSelected { return }
     guard old.count <= 200 else { throw Problem("The text in that field could not be replaced.") }
     try post(124, .maskCommand, to: app)
     for _ in 0..<old.count {
       try post(51, [], to: app)
       try await Task.sleep(for: .milliseconds(5))
     }
-    try await Task.sleep(for: .milliseconds(80))
+    _ = try await Self.wait(.milliseconds(80)) {
+      ScreenReader.string(ScreenReader.attribute(element, kAXValueAttribute)).isEmpty
+    }
   }
 
   /// Key events carry about 20 UTF-16 units; characters are never split.
@@ -1420,7 +1452,9 @@ enum ScreenReader {
       guard let anchor else { throw Problem("Control \(id) is gone.") }
       if Self.frame(of: anchor).map({ $0.width < 2 || $0.height < 2 }) ?? true {
         AXUIElementPerformAction(anchor, "AXScrollToVisible" as CFString)
-        try await Task.sleep(for: .milliseconds(150))
+        _ = try await Self.wait(.milliseconds(150)) {
+          Self.frame(of: anchor).map { $0.width >= 2 && $0.height >= 2 } ?? false
+        }
       }
       // The smallest box around it that is large enough to be what scrolls.
       part = Self.chain(anchor, 14).lazy.compactMap(Self.frame(of:)).map { $0.intersection(bounds) }

@@ -1746,6 +1746,27 @@ import SwiftUI
     }
   }
 
+  /// A request of nothing but plain steps, such as "open Notes and then go to Wikipedia", needs no
+  /// model, however it was given. Anything else in it, and all of it goes to a task.
+  private func runPlainSteps(of request: String) -> Bool {
+    let start = sceneNow
+    let steps = SpokenSteps(request, names: spokenNames, scene: start)
+    guard steps.rest == nil, !steps.items.isEmpty, !steps.isRevised, !steps.isOpenEnded,
+      steps.items.count <= 8
+    else { return false }
+    let id = UUID()
+    turns[id] = LiveTurn(scene: start, isClear: true, isWhole: true)
+    text = ""
+    voiceDraftText = nil
+    wasSpoken = false
+    releaseKeyboard()
+    runSteps(steps.items.map(\.step), of: id)
+    remember(steps.scene)
+    forgetTurnWhenDone(id)
+    listenAgain()
+    return true
+  }
+
   private func settleTurn(_ id: UUID) -> LiveTurn? {
     settledTurns.append(id)
     if settledTurns.count > 32 { settledTurns.removeFirst() }
@@ -3345,6 +3366,7 @@ import SwiftUI
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
     let route = route(request)
+    if case .agent = route, runPlainSteps(of: request) { return }
     let routeLabel = Self.routeLabel(for: route, origin: currentAgentOrigin)
     let started = ContinuousClock.now
     runStartedAt = started

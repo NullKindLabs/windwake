@@ -1,0 +1,31 @@
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -7092,6 +7092,9 @@
+             return -2;
+         }
+     }
++
++    // Windwake: finding the language encodes the first window. The very same window is not encoded again.
++    bool has_first_window = false;
+ 
+     // auto-detect language if not specified
+     if (params.language == nullptr || strlen(params.language) == 0 || strcmp(params.language, "auto") == 0 || params.detect_language) {
+@@ -7111,6 +7114,7 @@
+         }
+         state->lang_id = lang_id;
+         params.language = whisper_lang_str(lang_id);
++        has_first_window = state->exp_n_audio_ctx == params.audio_ctx;
+ 
+         WHISPER_LOG_INFO("%s: auto-detected language: %s (p = %f)\n", __func__, params.language, probs[whisper_lang_id(params.language)]);
+         if (params.detect_language) {
+@@ -7318,7 +7322,9 @@
+         }
+ 
+         // encode audio features starting at offset seek
+-        if (!whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
++        const bool is_encoded = has_first_window && seek == 0;
++        has_first_window = false;
++        if (!is_encoded && !whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
+             WHISPER_LOG_ERROR("%s: failed to encode\n", __func__);
+             return -6;
+         }

@@ -185,14 +185,16 @@ public enum AgentPrompt {
     Several steps in one reply. Every reply costs the user seconds, so give all the steps you can foresee, at most 8:
     {"steps":[{"do":"type","id":3,"text":"Sam"},{"do":"click","id":4},{"do":"click","name":"Canada","kind":"item"},{"do":"click","id":9}]}
     - "id" is for what is in SCREEN now. "name" instead of "id", for click and type, is for what only appears after an earlier step, such as an entry of a menu or list, a suggestion, or a field of the page being opened. Give the words you expect on it; the step waits until it is there. If it never comes, the rest is skipped and you see the new screen.
-    - "open", "search" and "url" may only come first.
+    - "open", "search" and "url" may only come first, and steps on the page they open can follow by "name":
+    {"steps":[{"do":"url","text":"https://example.com"},{"do":"type","name":"Search","text":"blue lamp","submit":true}]}
+    - "type" puts the cursor into the field by itself: never click the field before it. "submit":true is quicker than pressing enter after it.
     - Look one page ahead at most. Whatever sends, pays, books, deletes, saves or agrees must be on the SCREEN you see now; never give it by "name".
     - Do not guess wildly: stop the list where you cannot say what will be there.
 
-    Ending without another reply: when these steps complete the GOAL, add "finish" with what to tell the user and words that will then be new on screen and prove it, such as the new title, value or count:
-    {"do":"click","id":12,"finish":{"say":"Only the open orders are shown now.","see":"Open orders"}}
-    {"steps":[...],"finish":{"say":"...","see":"..."}}
-    Not when the user asked for information: read the screen, then "answer". If the words do not appear you simply get the next screen.
+    Ending without another reply: always when the last of these steps should complete the GOAL and the user did not ask for information. It saves them seconds. Add "finish": "say" is what to tell the user; "see" is up to 3 short texts, each of which alone proves it by being NEW on screen: a title, value, state, count, or the first entry of the changed list.
+    {"do":"click","id":12,"finish":{"say":"Only the open orders are shown now.","see":["Open orders selected","Order 7 | Open"]}}
+    {"steps":[...],"finish":{"say":"...","see":["..."]}}
+    What SCREEN shows already proves nothing. If none of the texts appears you simply get the next screen, so nothing is lost. When the user asked for information: read the screen, then "answer".
 
     Rules:
     - Ids change after every step. Use only ids shown in SCREEN now.
@@ -262,7 +264,16 @@ public enum AgentPrompt {
     let note: String?
   }
 
-  struct Finish: Decodable { let say, see: String? }
+  struct Finish: Decodable {
+    let say: String?
+    let see: [String]
+    enum CodingKeys: CodingKey { case say, see }
+    init(from decoder: any Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      say = try? values.decodeIfPresent(String.self, forKey: .say)
+      see = (try? values.decode([String].self, forKey: .see)) ?? (try? values.decode(String.self, forKey: .see)).map { [$0] } ?? []
+    }
+  }
 
   struct Reply: Decodable {
     let `do`: String
@@ -315,10 +326,10 @@ public enum AgentPrompt {
   }
 
   private static func finish(_ finish: Finish?) -> PlannedFinish? {
-    guard let say = finish?.say?.trimmingCharacters(in: .whitespacesAndNewlines), !say.isEmpty,
-      let see = finish?.see?.trimmingCharacters(in: .whitespacesAndNewlines), !see.isEmpty
-    else { return nil }
-    return PlannedFinish(say: String(say.prefix(1_000)), see: String(see.prefix(200)))
+    guard let say = finish?.say?.trimmingCharacters(in: .whitespacesAndNewlines), !say.isEmpty else { return nil }
+    let see = (finish?.see ?? []).prefix(4)
+      .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)) }.filter { !$0.isEmpty }
+    return see.isEmpty ? nil : PlannedFinish(say: String(say.prefix(1_000)), see: see)
   }
 
   private static func item(_ reply: Reply) throws -> AgentPlan.Item {
@@ -1699,6 +1710,8 @@ public enum AgentPrompt {
       }
       var screen = try await world.observe()
       var screenText = show(screen)
+      /// What looking for a text read last, when nothing was done to the screen since.
+      var lookedAt: ScreenState?
       guard isCurrent(run) else { return }
       if opening != nil, log[0].outcome == .done, screen.isBrowser {
         activeGranted.insert(screen.app)
@@ -1717,7 +1730,7 @@ public enum AgentPrompt {
           if PlanAhead.isReached(ending, from: before, to: screen, goal: context.effectiveGoal) { return true }
           guard clock.now - began < Self.finishPatience else {
             context.appendHistory(
-              "The steps were done, but \"\(ScreenState.clean(ending.see, 60))\" is not on screen. Check SCREEN: answer if the goal is reached, else go on")
+              "The steps were done, but \"\(ScreenState.clean(ending.see.joined(separator: " / "), 90))\" is not on screen. Check SCREEN: answer if the goal is reached, else go on")
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
             return false
           }
@@ -1769,6 +1782,7 @@ public enum AgentPrompt {
       func look(for text: String) async throws -> StepOutcome {
         let began = clock.now
         var here = screen
+        lookedAt = nil
         // Everything below was looked through already, so what is left is above.
         let goesUp = lookedToEnd.map { $0 == here } ?? false
         let (way, other) = goesUp ? ("up", "below") : ("down", "above")
@@ -1777,7 +1791,7 @@ public enum AgentPrompt {
           if let line = here.find(text) {
             let name = ScreenState.clean(ScreenState.content(here.lines[line]), 80)
             let wasHidden = here.hidden.contains(line)
-            if wasHidden { try await world.reveal(line: line, on: here) }
+            if wasHidden { try await world.reveal(line: line, on: here) } else { lookedAt = here }
             return StepOutcome(
               moved: screens > 0 || wasHidden,
               note: "found “\(name)”" + (wasHidden || screens > 0 ? " and brought it into view" : ", it is in view"),
@@ -1808,6 +1822,7 @@ public enum AgentPrompt {
               continue
             }
             lookedToEnd = goesUp ? nil : next
+            lookedAt = next
             return StepOutcome(
               moved: screens > 0,
               note: "not found\(looked); the main part does not scroll further. It may have another name, be \(other)"
@@ -2076,7 +2091,7 @@ public enum AgentPrompt {
             let goalRevisionAtPrompt = goalRevision
             let hearingNote =
               isHearing
-              ? "The user is still speaking, so GOAL may go on. Do the next step of what it says so far."
+              ? "The user is still speaking, so GOAL may go on. Give every step you can foresee of what it says so far."
               : nil
             let promptUser = context.buildUserPrompt(
               screen: visible,
@@ -2532,7 +2547,10 @@ public enum AgentPrompt {
           planGeneration &+= 1
         }
         let lookBegan = clock.now
-        let next = try await world.observe()
+        // Looking for something has just read it.
+        let fresh = isPaused || needsReobserve || wasTakenOver || problem != nil ? nil : lookedAt
+        lookedAt = nil
+        let next = if let fresh { fresh } else { try await world.observe() }
         guard isCurrent(run) else { return }
         let looked = seconds(since: lookBegan)
         timings.append(String(format: "act %.1f look %.1f", acted, looked))

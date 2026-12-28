@@ -28,6 +28,8 @@ import Speech
   private var warming: Task<Void, Never>?
   private var epoch = 0
   private var isMissing = false
+  /// Whether the recognizer being made is still wanted when it is ready.
+  private var isWanted = false
 
   /// The phrase being followed right now.
   var utteranceID: UUID? { current?.id }
@@ -37,13 +39,17 @@ import Speech
 
   /// Gets the next phrase's recognizer ready, so that its first word is not late.
   func warm() {
-    guard isOn, !isMissing, spare == nil, warming == nil else { return }
+    guard isOn, !isMissing else { return }
+    isWanted = true
+    guard spare == nil, warming == nil else { return }
     let words = Array(vocabulary().prefix(400))
     warming = Task { [weak self] in
       let session = await Session.make(vocabulary: words)
       guard let self else { return }
       self.warming = nil
-      if let session { self.spare = session } else { self.isMissing = true }
+      guard let session else { return self.isMissing = true }
+      // The microphone may have been turned off meanwhile.
+      if self.isWanted { self.spare = session } else { session.cancel() }
     }
   }
 
@@ -87,6 +93,7 @@ import Speech
   /// The microphone is off: gives the memory back.
   func rest() {
     cancel()
+    isWanted = false
     spare?.cancel()
     spare = nil
   }

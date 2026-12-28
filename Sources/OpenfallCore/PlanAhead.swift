@@ -26,12 +26,15 @@ public struct LaterStep: Equatable, Sendable {
   }
 }
 
-/// How the task ends once the steps it comes with have worked: what is said, and the words on the
-/// screen that show it. Without those words on screen, nothing is said and the model looks again.
+/// How the task ends once the steps it comes with have worked: what is said, and the texts of which
+/// each one alone shows it on the screen. Without any of them, nothing is said and the model looks again.
 public struct PlannedFinish: Equatable, Sendable {
   public let say: String
-  public let see: String
-  public init(say: String, see: String) {
+  public let see: [String]
+  public init(say: String, see: String...) {
+    self.init(say: say, see: see)
+  }
+  public init(say: String, see: [String]) {
     self.say = say
     self.see = see
   }
@@ -228,20 +231,48 @@ enum PlanAhead {
     }
     guard !hasTrouble else { return false }
     let sends = AgentPolicy.wantsToSend(in: goal)
-    // "Not sent" holds the word "sent" too.
-    let allowed = Set(plainWords(finish.see))
-    func says(_ text: String) -> Bool {
-      ScreenState.says(text, finish.see)
-        && Set(plainWords(text)).intersection(denials).isSubset(of: allowed)
+    let isNewTitle = ScreenState.folded(now.window) != ScreenState.folded(before.window)
+    let new = Set(fresh)
+    let shown = now.lines.indices.filter { index in
+      if now.hidden.contains(index) || now.browserLines.contains(index) && !new.contains(index) { return false }
+      guard case .control(let control) = now.lines[index] else { return true }
+      // What still stands in a field has not been sent.
+      if sends, control.acceptsText { return false }
+      return !control.isBrowserUI || control.isAddressBar
     }
-    let title = ScreenState.folded(now.window) != ScreenState.folded(before.window) && says(now.window)
-    return title
-      || fresh.contains { index in
-        // What still stands in a field has not been sent.
-        if sends, case .control(let control) = now.lines[index], control.acceptsText { return false }
-        if case .control(let control) = now.lines[index], control.isBrowserUI, !control.isAddressBar { return false }
-        return says(ScreenState.content(now.lines[index]))
+    return finish.see.contains { see in
+      // SCREEN puts short lines on one, with | between them. All must be there, and one must be new.
+      let pieces = see.split(separator: "|").map { String($0) }.filter { !AgentPolicy.words($0).isEmpty }
+      guard !pieces.isEmpty else { return false }
+      var hasNew = false
+      var spots: [[Int]] = []
+      let areAllThere = pieces.allSatisfy { piece in
+        // "Not sent" holds the word "sent" too.
+        let allowed = Set(plainWords(piece))
+        func says(_ text: String) -> Bool {
+          ScreenState.tells(text, piece) && Set(plainWords(text)).intersection(denials).isSubset(of: allowed)
+        }
+        if isNewTitle, says(now.window) || shown.contains(where: { new.contains($0) && says(ScreenState.content(now.lines[$0])) }) {
+          hasNew = true
+          return true
+        }
+        let places = shown.filter { says(ScreenState.content(now.lines[$0])) }
+        hasNew = hasNew || places.contains(where: new.contains)
+        if !places.isEmpty { spots.append(places) }
+        return !places.isEmpty
       }
+      return areAllThere && hasNew && isTogether(spots)
+    }
+  }
+}
+
+extension PlanAhead {
+  /// Whether one piece of each kind stands close to the others: the state of one row does not prove
+  /// anything about another.
+  static func isTogether(_ spots: [[Int]]) -> Bool {
+    guard let first = spots.first, spots.count > 1 else { return true }
+    let reach = spots.count + 3
+    return first.contains { at in spots.dropFirst().allSatisfy { $0.contains { abs($0 - at) <= reach } } }
   }
 }
 
@@ -270,6 +301,22 @@ extension ScreenState {
       return found.count == 1 ? .one(found[0].control.id) : .several
     }
     return .none
+  }
+
+  /// `says`, or two words and more in their order with at most two others between them: "Opened 143"
+  /// for "Opened job 143". A number between them speaks of something else: "Opened 7 of 143".
+  static func tells(_ text: String, _ part: String) -> Bool {
+    if says(text, part) { return true }
+    let (all, wanted) = (AgentPolicy.words(folded(text)), AgentPolicy.words(folded(part)))
+    guard wanted.count >= 2 else { return false }
+    for start in all.indices where all[start] == wanted[0] {
+      var next = 1
+      for word in all[(start + 1)...].prefix(wanted.count + 1) where next < wanted.count {
+        if word == wanted[next] { next += 1 } else if word.contains(where: \.isNumber) { break }
+      }
+      if next == wanted.count { return true }
+    }
+    return false
   }
 
   /// All the words of `part`, in their order.

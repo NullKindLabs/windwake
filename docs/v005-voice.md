@@ -72,6 +72,10 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   The copy takes as much disk as the model (about 1.1 GB for Large v3) and is only written when 10 GB
   stay free. The helper compares both ends of every tensor and the total size with the model; if
   anything differs, or there is no copy, it loads the model as before.
+- **One pass over the sound:** whisper.cpp encoded the first 30 seconds twice when it had to find the
+  language: once for that, once for the text. `scripts/patches/whisper-encode-once.patch` keeps the first
+  result, which is the same down to the last bit. Large v3 on an M4 Pro: about 0.5 seconds less for every
+  sentence (1.5 s → 0.9 s), with the same text and language in 14 of 14 recordings in five languages.
 - **Safe partial/final dedup:** Already-emitted clauses are not emitted again on repeated partials
   or when the final transcript matches them (`SpeechFinalUpdate.duplicateSuppressed`, empty
   `stableClauses`). Prefix extensions on final emit only `uncommittedTail`. Identical final
