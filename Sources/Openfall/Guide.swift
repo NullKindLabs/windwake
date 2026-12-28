@@ -35,7 +35,7 @@ import OpenfallCore
   private var hasPressed = false
   /// A ring that is hidden asks for nothing, so nothing done there counts.
   private var isShown = false
-  /// What they type goes into the field that is shown.
+  /// What they type goes into the field that is shown. Only the app itself knows that, not a click.
   private var isInField = false
   private var typed = 0
   private var misses = 0
@@ -142,7 +142,6 @@ import OpenfallCore
       hasPressed = isOnIt
       // They went on to the next thing after typing.
       if takesText, typed > 0, isShown, !isOnIt { return finish(.done) }
-      if isOnIt { isInField = true }
     case .leftMouseUp:
       // A menu can also be opened, and its command chosen, in one long press.
       let isChosen = isOnIt && place?.isLast == true && (hasPressed || isMenu)

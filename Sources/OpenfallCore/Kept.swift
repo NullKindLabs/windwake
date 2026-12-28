@@ -113,7 +113,7 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     case .lesson:
       // "Show me the report" wants no eyes on the user, whatever the lesson is called.
       let whole = " " + said.joined(separator: " ") + " "
-      guard Self.watching.contains(where: { whole.contains(" \($0) ") }), !Self.ownLearning.contains(where: { whole.contains(" \($0) ") })
+      guard Self.watching.contains(where: { whole.contains(" \($0) ") }), Self.refusing.isDisjoint(with: said), !Self.ownLearning.contains(where: { whole.contains(" \($0) ") })
       else { return false }
     case .time(_, let every?):
       guard Self.repeats(every.days, in: said) else { return false }
@@ -219,6 +219,10 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     "mirame", "mira como", "mira lo que", "aprende esto", "aprende eso", "te enseno", "te muestro", "observame",
     "mujhe dekho", "dekho main", "isko sikho", "yeh sikho", "ye sikho", "yeh seekho", "ye seekho", "sikhata hoon", "sikhati hoon",
     "मुझे देखो", "यह सीखो", "ये सीखो", "सिखाता हूँ", "सिखाती हूँ",
+  ]
+  private static let refusing: Set<String> = [
+    "not", "don", "dont", "never", "stop", "without", "no", "cannot", "nicht", "nie", "kein", "keine", "ohne", "pas", "jamais", "sans", "nunca", "sin",
+    "mat", "nahi", "nahin", "मत", "नहीं",
   ]
   private static let ownLearning = ["me learn", "i learn", "want to learn", "like to learn", "need to learn", "to me learn"]
   private static let making: Set<String> = [

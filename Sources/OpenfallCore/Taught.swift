@@ -191,7 +191,10 @@ public struct Lesson: Equatable, Sendable {
       text.count <= 40 && !isPrivate(text)
         && text.split { !$0.isLetter && !$0.isNumber }.allSatisfy { $0.count < 16 || $0.allSatisfy(\.isLetter) }
     }
-    let secret = ["token", "key", "auth", "code", "session", "sid", "sig", "pass", "secret", "state", "nonce", "ticket"]
+    let secret = [
+      "token", "key", "auth", "code", "session", "sid", "sig", "pass", "secret", "state", "nonce", "ticket",
+      "invit", "reset", "verif", "confirm", "magic", "activat", "otp", "jwt", "hash", "cred", "join",
+    ]
     let kept = (parts.queryItems ?? []).filter { item in
       let name = item.name.lowercased()
       return isPlain(item.value ?? "") && !secret.contains { name.contains($0) } && !name.hasPrefix("utm_")
@@ -215,6 +218,8 @@ public struct Lesson: Equatable, Sendable {
       way.append(piece)
     }
     parts.path = way.joined(separator: "/")
+    // On such a page anything beside the path may be the key as well.
+    if isKey || isMaybeKey { (parts.queryItems, parts.fragment) = (nil, nil) }
     if let fragment = parts.fragment, !isPlain(fragment) || fragment.contains("=") { parts.fragment = nil }
     parts.user = nil
     parts.password = nil

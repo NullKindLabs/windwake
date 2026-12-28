@@ -268,9 +268,9 @@ import UserNotifications
     var failures = 0
     while !Task.isCancelled {
       guard Date().timeIntervalSince(watch.began) < WindowWatch.longest else {
-        return say("I stopped watching \(watch.app) after eight hours. I did not see that \(watch.sight).")
+        return await sayWhenBack("I stopped watching \(watch.app) after eight hours. I did not see that \(watch.sight).")
       }
-      guard !app.isTerminated else { return say("\(watch.app) was closed, so I stopped watching it.") }
+      guard !app.isTerminated else { return await sayWhenBack("\(watch.app) was closed, so I stopped watching it.") }
       // Behind the lock screen a window tells nothing, and nobody is there to hear it.
       if Desktop.isLocked {
         try? await Task.sleep(for: .seconds(5), tolerance: .seconds(2))
@@ -285,7 +285,7 @@ import UserNotifications
       // A minimized window can say nothing for a while. A closed one never says anything again.
       if read.isGone {
         failures += 1
-        if failures > 5 { return say("The window in \(watch.app) is gone, so I stopped watching it.") }
+        if failures > 5 { return await sayWhenBack("The window in \(watch.app) is gone, so I stopped watching it.") }
       }
       let title = ScreenReader.string(ScreenReader.attribute(watch.window.element, kAXTitleAttribute))
       if !read.isGone, pace.shouldAsk(about: read.state.rendered, at: .now) {
@@ -293,19 +293,18 @@ import UserNotifications
           let raw = try await ask(WindowWatch.system, WindowWatch.question(watch.sight, screen: read.state))
           guard !Task.isCancelled else { return }
           failures = 0
-          while Desktop.isLocked, !Task.isCancelled { try? await Task.sleep(for: .seconds(3), tolerance: .seconds(1)) }
-          guard !Task.isCancelled else { return }
           if let answer = WindowWatch.answer(raw) {
-            say(answer)
+            await sayWhenBack(answer)
+            guard !Task.isCancelled else { return }
             if let then = watch.then { runWhenQuiet(then, id: watch.id, app: app, seen: (watch.window, title)) }
             return
           }
         } catch let limit as SpendingLimitReached {
-          return say("I stopped watching \(watch.app). \(limit.localizedDescription)")
+          return await sayWhenBack("I stopped watching \(watch.app). \(limit.localizedDescription)")
         } catch {
           failures += 1
           pace = WindowWatch()
-          if failures > 5 { return say("I stopped watching \(watch.app): \(error.localizedDescription)") }
+          if failures > 5 { return await sayWhenBack("I stopped watching \(watch.app): \(error.localizedDescription)") }
           try? await Task.sleep(for: .seconds(10 * failures))
         }
       }
@@ -314,6 +313,12 @@ import UserNotifications
   }
 
   // MARK: Telling
+
+  /// What was seen in a window does not appear on the lock screen.
+  private func sayWhenBack(_ text: String) async {
+    while Desktop.isLocked, !Task.isCancelled { try? await Task.sleep(for: .seconds(3), tolerance: .seconds(1)) }
+    if !Task.isCancelled { say(text) }
+  }
 
   private func say(_ text: String) {
     tell(text)
