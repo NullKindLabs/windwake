@@ -93,6 +93,8 @@ Real macOS 26 screenshots of **Windwake** (Airflow dark UI and Highwind Ice icon
   <img src="assets/github/strip.png" alt="The strip at the edge of the screen: listening, working, asking and done" width="741">
 </picture>
 
+<sub>The strip while it listens, works, asks and is done, drawn by the app itself (`Openfall --home-pictures FOLDER`).</sub>
+
 <details>
 <summary>Legacy Openfall v0.0.2 screenshots (pre-rename reference only)</summary>
 
