@@ -53,3 +53,30 @@ public enum PointerPath {
     return line.count <= 34 ? line : line.prefix(33).trimmingCharacters(in: .whitespaces) + "…"
   }
 }
+
+/// Where a ring and its words go, in the coordinates of one screen that count from the bottom.
+public enum MarkPlace {
+  static let gap = 11.0
+
+  /// The ring around a control: a little larger, but never beyond the screen.
+  public static func ring(around rect: CGRect, in area: CGRect) -> CGRect {
+    rect.insetBy(dx: -6, dy: -5).intersection(area.insetBy(dx: 3, dy: 3))
+  }
+
+  /// The words stand where there is room: below the ring, above it, beside it, or inside its lower end
+  /// when it fills the screen. They never cover what is to be clicked if there is any other place.
+  public static func label(_ size: CGSize, at ring: CGRect, in area: CGRect) -> CGRect {
+    let free = area.insetBy(dx: 8, dy: 8)
+    func fitted(_ x: CGFloat, _ y: CGFloat) -> CGRect {
+      CGRect(
+        x: min(max(x, free.minX), max(free.minX, free.maxX - size.width)),
+        y: min(max(y, free.minY), max(free.minY, free.maxY - size.height)), width: size.width, height: size.height)
+    }
+    let x = ring.midX - size.width / 2, y = ring.midY - size.height / 2
+    let places = [
+      fitted(x, ring.minY - gap - size.height), fitted(x, ring.maxY + gap), fitted(ring.maxX + gap, y),
+      fitted(ring.minX - gap - size.width, y),
+    ]
+    return places.first { !$0.insetBy(dx: -2, dy: -2).intersects(ring) } ?? fitted(x, ring.minY + gap)
+  }
+}

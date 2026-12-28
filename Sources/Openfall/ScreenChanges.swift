@@ -10,6 +10,8 @@ import ApplicationServices
   /// Changes heard so far.
   private(set) var count = 0
   private var last = ContinuousClock.now
+  /// Told about each one, while somebody wants to know.
+  var onChange: (() -> Void)?
   private var observer: AXObserver?
 
   private static let names = [
@@ -51,6 +53,7 @@ import ApplicationServices
   private func heard() {
     count += 1
     last = .now
+    onChange?()
   }
 
   /// Returns once nothing has changed for `rest`, or at `end` for a screen that never rests.

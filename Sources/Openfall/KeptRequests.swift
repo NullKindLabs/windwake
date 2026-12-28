@@ -33,6 +33,7 @@ import UserNotifications
   @ObservationIgnored var lastRequest: () -> String? = { nil }
 
   @ObservationIgnored var startInBackground: (String) throws -> String = { _ in throw Problem("Not possible now.") }
+  @ObservationIgnored var startLesson: (String) throws -> String = { _ in throw Problem("Not possible now.") }
   @ObservationIgnored var makeTool: (String, String) throws -> String = { _, _ in throw Problem("Not possible now.") }
 
   @ObservationIgnored private let file: URL?
@@ -92,9 +93,13 @@ import UserNotifications
       if order.request == nil { order.request = lastRequest() }
       let item = try list.add(order)
       save()
+      if let steps = order.taught {
+        return "I know “\(name)” now, in \(steps.count) step\(steps.count == 1 ? "" : "s"). Say it and I do it. You can look at the steps in Settings → Saved."
+      }
       return "Saved. Say “\(name)” and I will: \(item.order.request ?? "")"
     case .background: return try startInBackground(order.request ?? "")
     case .tool(let name): return try makeTool(name, order.request ?? name)
+    case .lesson(let name): return try startLesson(name)
     case .time:
       let item = try list.add(order)
       save()
@@ -118,11 +123,30 @@ import UserNotifications
   func runNow(_ item: KeptRequest) {
     if item.wasMissed { list.remove(item.id) }
     save()
+    if item.order.taught != nil, case .name(let name) = item.order.start { return run(name, nil) }
     if let request = item.order.request { run(request, nil) }
   }
 
   /// The request a saved name stands for.
-  func request(named text: String) -> String? { list.named(text)?.order.request }
+  func request(named text: String) -> String? {
+    guard let order = list.named(text)?.order else { return nil }
+    if order.taught != nil, case .name(let name) = order.start { return name }
+    return order.request
+  }
+  /// What the user showed for that name.
+  func taught(_ text: String) -> [TaughtStep]? { list.named(text)?.order.taught }
+
+  /// Takes one step out of what was shown. Without any left it is gone.
+  func removeStep(_ index: Int, of id: UUID) {
+    list.update(id) {
+      guard var steps = $0.order.taught, steps.indices.contains(index) else { return }
+      steps.remove(at: index)
+      $0.order.taught = steps
+      $0.order.request = Lesson.sentence(steps)
+    }
+    if list.items.first(where: { $0.id == id })?.order.taught?.isEmpty == true { return remove(id) }
+    save()
+  }
 
   // MARK: Times
 
@@ -165,7 +189,7 @@ import UserNotifications
         let end = ContinuousClock.now + .seconds(KeptList.grace)
         var hasTold = false
         while !Task.isCancelled, let self {
-          if !self.isBusy(), Self.secondsWithoutInput >= 4 {
+          if !self.isBusy(), Self.secondsWithoutInput >= 4, !Desktop.isLocked {
             if let app, !app.isTerminated {
               DesktopWorld.bringForward(app)
               for _ in 0..<40 where !app.isActive { try? await Task.sleep(for: .milliseconds(25)) }
@@ -182,7 +206,7 @@ import UserNotifications
             return self.run(request, app)
           }
           guard ContinuousClock.now < end else {
-            return self.say("I did not get to this, because the Mac was in use: \(request)")
+            return self.say("I did not get to this, because the Mac was in use or locked: \(request)")
           }
           if !hasTold {
             hasTold = true
@@ -268,6 +292,8 @@ import UserNotifications
             if let then = watch.then { runWhenQuiet(then, id: watch.id, app: app, seen: (watch.window, title)) }
             return
           }
+        } catch let limit as SpendingLimitReached {
+          return say("I stopped watching \(watch.app). \(limit.localizedDescription)")
         } catch {
           failures += 1
           pace = WindowWatch()

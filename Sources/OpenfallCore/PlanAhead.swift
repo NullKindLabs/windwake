@@ -6,6 +6,7 @@ public struct LaterStep: Equatable, Sendable {
   public enum Act: Equatable, Sendable {
     case click, open
     case type(text: String, submit: Bool)
+    case show(text: String, waits: Bool)
   }
   public let act: Act
   public let name: String
@@ -22,6 +23,7 @@ public struct LaterStep: Equatable, Sendable {
     case .click: "Click \(name)"
     case .open: "Open \(name)"
     case .type(let text, _): "Type “\(ScreenState.clean(text, 60))” in \(name)"
+    case .show(let text, _): "Show “\(ScreenState.clean(text, 60))” at \(name)"
     }
   }
 }
@@ -45,6 +47,15 @@ public struct AgentPlan: Equatable, Sendable {
   public enum Item: Equatable, Sendable {
     case now(AgentStep)
     case later(LaterStep)
+    /// Changes nothing and waits for nobody.
+    var pointsOut: Bool {
+      switch self {
+      case .now(let step): return step.isShow && !step.waitsForUser
+      case .later(let step):
+        if case .show(_, false) = step.act { return true }
+        return false
+      }
+    }
   }
   public let items: [Item]
   public let finish: PlannedFinish?
@@ -55,6 +66,14 @@ public struct AgentPlan: Equatable, Sendable {
 struct PlannedStep {
   let item: AgentPlan.Item
   let shown: ScreenState
+  var isShow: Bool {
+    switch item {
+    case .now(let step): return step.isShow
+    case .later(let step):
+      if case .show = step.act { return true }
+      return false
+    }
+  }
   var summary: String {
     switch item {
     case .now(let step): step.summary(on: shown)
@@ -76,10 +95,12 @@ enum PlanAhead {
     case drop(String)
   }
 
-  static func resolve(_ planned: PlannedStep, on screen: ScreenState) -> Found {
-    let isSeen = screen.hasSameControls(as: planned.shown)
+  /// A step that is `taught` was done by the user themselves before, so nobody has to look first. What
+  /// is serious is still asked about, by the rules every step goes through.
+  static func resolve(_ planned: PlannedStep, on screen: ScreenState, isTaught: Bool = false) -> Found {
+    let isSeen = isTaught || screen.hasSameControls(as: planned.shown)
     switch planned.item {
-    case .later(let step): return find(step, on: screen, isSeen: isSeen)
+    case .later(let step): return find(step, on: screen, isSeen: isSeen, isTaught: isTaught)
     case .now(let step):
       if isSeen { return .step(step) }
       return carry(step, from: planned.shown, to: screen)
@@ -106,6 +127,14 @@ enum PlanAhead {
       return .step(make(now))
     }
     switch step {
+    // Pointing at something does nothing to it.
+    case .show(let id, let text, let waits):
+      return screen.counterpart(of: id, on: shown).map { .step(.show(id: $0, text: text, waits: waits)) }
+        ?? .drop("it is not there any more")
+    // An answer only follows what was pointed out.
+    case .showMenu, .answer: return .step(step)
+    // The menu bar belongs to the app and not to a page in it. A command that is hard to undo is looked at first.
+    case .menu(let path): return AgentPolicy.isRisky(path.last ?? "") ? .drop("the screen has to be looked at first") : .step(step)
     case .click(let id): return same(id) { .click($0) }
     case .openItem(let id): return same(id) { .openItem($0) }
     case .type(let id, let text, let submit): return same(id) { .type(id: $0, text: text, submit: submit) }
@@ -126,18 +155,20 @@ enum PlanAhead {
     }
   }
 
-  private static func find(_ step: LaterStep, on screen: ScreenState, isSeen: Bool) -> Found {
+  private static func find(_ step: LaterStep, on screen: ScreenState, isSeen: Bool, isTaught: Bool) -> Found {
     let types = if case .type = step.act { true } else { false }
-    switch screen.named(step.name, kind: step.kind, forTyping: types) {
+    let shows = if case .show = step.act { true } else { false }
+    switch screen.named(step.name, kind: step.kind, forTyping: types, isLoose: isTaught) {
     case .none:
       // Some pages make plain text work like a button.
-      if !types, !AgentPolicy.isRisky(step.name), screen.line(named: step.name) != nil {
+      if !types, !shows, !AgentPolicy.isRisky(step.name), screen.line(named: step.name) != nil {
         return .step(.clickText(step.name))
       }
       return .missing
     case .several: return .drop("several things are called “\(ScreenState.clean(step.name, 60))”")
     case .one(let id):
       guard let control = screen.control(id) else { return .missing }
+      if case .show(let text, let waits) = step.act { return .step(.show(id: id, text: text, waits: waits)) }
       if control.isSecure { return .drop("password fields are off limits") }
       if !types, !control.acceptsText, AgentPolicy.isRisky(control.label), !isSeen {
         return .drop("the screen has to be looked at first")
@@ -145,6 +176,7 @@ enum PlanAhead {
       switch step.act {
       case .click: return .step(.click(id))
       case .open: return .step(.openItem(id))
+      case .show: return .missing
       case .type(let text, let submit):
         // Return in a field nobody has seen could send something.
         let isSearch = control.isSearch || control.isAddressBar
@@ -307,11 +339,24 @@ extension PlanAhead {
 }
 
 extension ScreenState {
+  /// Which of the names of a menu is meant: "Export…" is the "Export" somebody asks for, and one that
+  /// two of them begin with is neither.
+  public static func match(_ wanted: String, in names: [String]) -> Int? {
+    func plain(_ text: String) -> [String] { AgentPolicy.words(folded(text)) }
+    let wanted = plain(wanted), all = names.map(plain)
+    guard !wanted.isEmpty else { return nil }
+    if let same = all.firstIndex(of: wanted) { return same }
+    let near = all.indices.filter { !all[$0].isEmpty && all[$0].starts(with: wanted) }
+    return near.count == 1 ? near[0] : nil
+  }
+
   enum Named: Equatable { case none, several, one(Int) }
 
   /// The control called `name`: the same words first, then the one that begins with them, such as
   /// "Varanasi (VNS), India" for "Varanasi". What is in view comes before what is not.
-  func named(_ name: String, kind: ScreenControl.Kind?, forTyping types: Bool) -> Named {
+  ///
+  /// With `isLoose` numbers in it may differ: "Inbox 12" is still the "Inbox 9" of yesterday.
+  func named(_ name: String, kind: ScreenControl.Kind?, forTyping types: Bool, isLoose: Bool = false) -> Named {
     let wanted = AgentPolicy.words(Self.folded(name))
     guard !wanted.isEmpty else { return .none }
     var all: [(control: ScreenControl, words: [String], isHidden: Bool)] = []
@@ -319,7 +364,10 @@ extension ScreenState {
       guard case .control(let control) = line, !control.isBrowserUI, !types || control.acceptsText else { continue }
       all.append((control, AgentPolicy.words(Self.folded(control.label)), hidden.contains(index)))
     }
-    for fits in [{ $0 == wanted }, { $0.starts(with: wanted) }] as [([String]) -> Bool] {
+    let plain = wanted.filter { !$0.contains(where: \.isNumber) }
+    var ways = [{ $0 == wanted }, { $0.starts(with: wanted) }] as [([String]) -> Bool]
+    if isLoose, !plain.isEmpty { ways.append { $0.filter { !$0.contains(where: \.isNumber) } == plain } }
+    for fits in ways {
       var found = all.filter { fits($0.words) }
       guard !found.isEmpty else { continue }
       for narrow in [{ $0.control.kind == kind }, { !$0.isHidden }]
@@ -364,7 +412,7 @@ extension AgentStep {
   func shouldChangeScreen(_ screen: ScreenState) -> Bool {
     switch self {
     case .click(let id): screen.control(id)?.acceptsText != true
-    case .openItem, .clickText, .press(.enter): true
+    case .openItem, .clickText, .menu, .press(.enter): true
     default: false
     }
   }

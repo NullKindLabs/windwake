@@ -60,6 +60,9 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - Speech transcription runs locally and independently of reasoning and desktop observation
 - **“In the background, find the cheapest flight to Lisbon”** works on a page of its own while you go on. It asks before anything serious, and **Show** gives you the page to look or sign in
 - **“At 5 remind me to call Sam”**, **“every weekday at 9 open my mail”**, **“tell me when the download is done”**, **“save that as morning setup”** (Settings → Saved)
+- **“What is this?”** or **“translate this”** with the pointer on something: Windwake knows what you mean. A short ring shows what it took
+- **“Show me how to export this”** draws a ring around each thing to click, one after the other. You do it, and it goes on by itself
+- **“Watch me and learn this as weekly report”**: do it once, say “done”, and from then on “weekly report” does it, mostly without a model
 - **“Make me a tip calculator”** writes a small app of your own. It runs sealed off: no network, no files, nothing but its own notes
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
 
@@ -81,12 +84,17 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - Paying always asks while *Ask before something serious* is on; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
 - A message that Windwake wrote itself is shown in full before it goes out
 - Password fields (`AXSecureTextField`), password managers, terminals and System Settings are **off limits**
+- A limit for each day in dollars (Settings → AI, $5 at first). It is checked before a request is sent, and Windwake asks before it goes on
 - Policy rules live in `AgentPolicy`, not in the model prompt
 - Untrusted page text is separated inside `SCREEN … (end of SCREEN)`
 
 </td>
 </tr>
 </table>
+
+### For coding agents
+
+Claude Code, Codex and other MCP programs on your Mac can use your apps through Windwake, when you turn it on in **Settings → Permissions → Coding agents**. The page has the command to copy. Each program asks you first, then before each app, and always before anything serious; you see every step and `Esc` ends it. More in [docs/coding-agents.md](docs/coding-agents.md).
 
 ## Screenshots
 
@@ -177,6 +185,10 @@ Screen Recording is never requested in the default **Accessibility** mode.
 - **Never sent without explicit authorization:** password field values (`AXSecureTextField`), contents of ungranted apps, contents of blocked apps (terminals, password managers, System Settings, Keychain Access, Windwake itself), raw audio, or recorded replay video. Video files are **never** uploaded.
 - **Opt-in screen capture (`Accessibility`, `Screenshot`, `Live`, `Adaptive`):** Accessibility stays the default with zero Screen Recording prompt and zero image payloads. In Screenshot, Live, or Adaptive mode, ScreenCaptureKit captures only your chosen window/app/display with mandatory exclusions, bounded local change detection, **no audio**, and immediate teardown on Stop/Esc/end/error. Still frames leave this Mac **only** after explicit remote visual consent and only when the selected provider model explicitly advertises vision support in its catalog. Optional MP4 replay recording is off by default and stored privately on this Mac (`0700`/`0600`) for local replay only.
 - **Background tasks have a browser of their own.** It has its own cookies, separate from Safari and your other browsers, and is signed in only where you signed in through **Show**. The page text goes to your AI provider as in any other task; passwords never do.
+- **Pointing** reads the one thing under the pointer, and text you have selected, only when your request says “this” or a word like it. That goes to your AI provider with the request; never from a blocked app or a password field.
+- **What you teach by doing** stays on this Mac: the names of what you clicked, the menu commands, the pages you went to and the text you left in fields. No single keys, no passwords, codes or card numbers, and nothing at all from blocked apps. A sign shows for as long as you are watched, and you can take out any step in Settings → Saved. When a saved way no longer fits, its steps go to your AI provider to find the new one.
+- **Coding agents** you let in get the text of the apps you allow, and send it to their own provider. It is off by default, only programs of your own user account on this Mac can ask, and nothing listens on the network.
+- **What was spent** is worked out and kept on this Mac.
 - **Watching a window** sends its text to your AI provider when it changed, less and less often (once a minute in the end), for up to eight hours or until you end it.
 - **Saved requests and mini apps stay on this Mac**, readable for you alone. A mini app cannot reach the network, your files or other apps.
 - **No telemetry or Windwake account.**
@@ -193,6 +205,7 @@ Text on a web page or inside an app can contain prompt injections meant to misle
 | `⌘,` | Open Settings |
 | `⌘W` | Close the strip, or hide the window |
 | Say “stop” | Stop the running task |
+| Say “next” or “done” | Go on, while you are shown how to do something |
 | Say “never mind” | Drop the request |
 | Say “close” | Close the strip |
 | Say “undo”, “new tab”, “scroll down”, “volume up”… | Do just that, at once |

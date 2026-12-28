@@ -20,6 +20,11 @@ import OpenfallCore
     }
     return try InstalledApps.revalidatedURL(for: entry)
   }
+  /// Behind a locked screen no app can come to the front.
+  static var isLocked: Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+  }
+
   static func running(_ name: String) -> NSRunningApplication? {
     NSRunningApplication.runningApplications(withBundleIdentifier: apps[name] ?? "").first
   }

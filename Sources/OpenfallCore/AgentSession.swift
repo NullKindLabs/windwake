@@ -201,6 +201,9 @@ struct AgentBoundedContext: Sendable {
     self = AgentBoundedContext(baseGoal: baseGoal, budget: budget)
   }
 
+  /// The goal is another program's, so none of its words may stand for the user's.
+  mutating func trustNoWords() { policyUserWords = "" }
+
   /// The whole request, once more of it has been heard than the task began with.
   mutating func replaceGoal(_ goal: String) {
     baseGoal = Self.truncate(goal, limit: budget.maxGoalCharacters)
@@ -299,6 +302,7 @@ struct AgentBoundedContext: Sendable {
     screen: ScreenState,
     renderedScreen: String,
     sites: [KnownSite],
+    pointed: String? = nil,
     transientObservationNote: String? = nil
   ) -> String {
     var turnHistory = history
@@ -328,7 +332,8 @@ struct AgentBoundedContext: Sendable {
         screen: screen,
         text: body,
         sites: turnSites,
-        directives: turnDirectives
+        directives: turnDirectives,
+        pointed: pointed
       )
     }
 

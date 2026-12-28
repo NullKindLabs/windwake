@@ -35,6 +35,10 @@ enum KeyStore {
   let providers = ProviderController()
   let kept = KeptRequests(file: KeptRequests.defaultFile)
   let background = BackgroundTasks()
+  let recorder = Recorder()
+  let door = AgentDoor()
+  /// What the user means by "this".
+  @ObservationIgnored let finger = Finger()
   let miniApps = MiniApps(folder: KeptRequests.defaultFile.deletingLastPathComponent().appending(path: "mini-apps"))
   /// The request being started is about the app in front, without naming it.
   @ObservationIgnored private var isAboutFrontApp = false
@@ -132,6 +136,23 @@ enum KeyStore {
     }
   }
 
+  /// What was used today, and what it may cost. Kept only on this Mac.
+  private(set) var spent = SpendingDay()
+  /// US dollars a day; nil for no limit.
+  var dailyLimit: Double? {
+    didSet {
+      UserDefaults.standard.set(dailyLimit ?? 0, forKey: "dailyLimit")
+      Spending.shared.setLimit(dailyLimit, plansCount: limitsPlans)
+    }
+  }
+  /// What a plan covers counts for the limit too.
+  var limitsPlans: Bool {
+    didSet {
+      UserDefaults.standard.set(limitsPlans, forKey: "limitsPlans")
+      Spending.shared.setLimit(dailyLimit, plansCount: limitsPlans)
+    }
+  }
+
   private(set) var canControl = AXIsProcessTrusted()
   private(set) var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
 
@@ -143,6 +164,9 @@ enum KeyStore {
       serious: defaults.object(forKey: "asksSerious") as? Bool ?? true,
       standing: defaults.data(forKey: "standingApprovals")
         .flatMap { try? JSONDecoder().decode(Set<StandingApproval>.self, from: $0) } ?? [])
+    let limit = defaults.object(forKey: "dailyLimit") as? Double ?? 5
+    dailyLimit = limit > 0 ? limit : nil
+    limitsPlans = defaults.bool(forKey: "limitsPlans")
     // The initial permission properties above already sampled TCC once at launch.
     lastPermissionCheck = ContinuousClock.now
   }
@@ -171,6 +195,15 @@ enum KeyStore {
   func start() {
     guard !hasStarted else { return }
     hasStarted = true
+    let saved = UserDefaults.standard.data(forKey: "spendingDay").flatMap { try? JSONDecoder().decode(SpendingDay.self, from: $0) }
+    Spending.shared.setLimit(dailyLimit, plansCount: limitsPlans)
+    Spending.shared.begin(with: saved) { day in
+      if let data = try? JSONEncoder().encode(day) { UserDefaults.standard.set(data, forKey: "spendingDay") }
+      Task { @MainActor [weak self] in self?.spent = day }
+    }
+    spent = Spending.shared.day
+    agent.loop.goOnToday = { Spending.shared.goOnToday() }
+    background.goOnToday = { Spending.shared.goOnToday() }
     providers.onTokensUsed = { [weak self] used in self?.tokens += used }
     providers.onDisconnectAccount = { [weak self] account in
       self?.capture.revokeConsent(for: account)
@@ -203,7 +236,15 @@ enum KeyStore {
       self?.bar.observationStatus = status
     }
     bar.sites = { [visited] in visited.book }
-    bar.onOpen = { [visited] in visited.refresh() }
+    bar.onOpen = { [visited, finger] in
+      visited.refresh()
+      finger.begin()
+    }
+    bar.onWords = { [finger] in finger.heard($0) }
+    agent.loop.pointed = { [weak self] in
+      guard let self else { return nil }
+      return await finger.read(agent.loop.goal)
+    }
     bar.isAgentActive = { [agent] in agent.loop.state.isActive }
     bar.answerAgent = { [agent] in agent.loop.answer($0) }
     bar.stopAgent = { [agent] in agent.stop("Stopped by voice.") }
@@ -372,7 +413,26 @@ enum KeyStore {
       return true
     }
     startKept()
+    startDoor()
     bar.activate()
+  }
+
+  /// Coding agents, when the user lets them in.
+  private func startDoor() {
+    door.loop = { [weak self] in self?.agent.loop }
+    door.stop = { [weak self] in self?.agent.stop($0) }
+    door.start = { [weak self] goal, guest, isKnown, brain in
+      guard let self else { return "Windwake is closing." }
+      guard !Desktop.isLocked else { return "The screen is locked, so no app can be used. Try again once the user is back." }
+      guard !bar.isTakingWords, !bar.isStarting, !recorder.isOn else { return "The user is talking to Windwake. Try again in a minute." }
+      agent.loop.onForeignAllowed = { [weak self] in self?.door.allowed(guest) }
+      if let problem = agent.start(goal: goal, from: guest, isKnown: isKnown, brain: brain) { return problem }
+      lastRunOrigin = .localCommand
+      record("\(guest.name): \(goal)", .running, "", origin: .localCommand)
+      bar.showForeign()
+      return nil
+    }
+    door.begin()
   }
 
   /// Saved names, times and watched windows. What they start goes through the bar like anything else.
@@ -428,6 +488,18 @@ enum KeyStore {
       return true
     }
     bar.savedRequest = { [kept] in kept.request(named: $0) }
+    bar.isTaught = { [kept] in kept.taught($0) != nil }
+    bar.recorder = recorder
+    recorder.tell = { [weak self] in self?.bar.tell($0) }
+    recorder.save = { [kept] in
+      try kept.keep(KeptOrder(start: .name($0), request: Lesson.sentence($1), taught: $1), in: nil)
+    }
+    recorder.onChange = { [weak self] in self?.bar.watchingChanged() }
+    kept.startLesson = { [weak self] name in
+      guard let self else { throw Problem("Windwake is closing.") }
+      try recorder.start(name, in: agent.watchedApp)
+      return "I am watching. Do it once, then say “done”."
+    }
     bar.kept = kept
     kept.start()
   }
@@ -439,13 +511,17 @@ enum KeyStore {
       return providers.startBlockerMessage() ?? "Configure an AI provider and model in Settings → AI."
     }
     let origin = TaskOrigin.remoteProvider(selection.provider.shortName)
+    finger.taskBegins()
+    // What the pointer is on may lie beside the app in front.
+    let pointed = Pointed.isMeant(by: request) ? finger.found?.pointed : nil
+    let front = pointed?.place != nil && pointed.map { Desktop.running($0.app) != nil } == true ? pointed?.app : front
     let problem = agent.start(
       goal: request, target: front ?? "", selection: selection,
       credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
       // What was opened for this request a moment ago is what the rest of it is about.
       usesTarget: front != nil && (BarRoute.meansFrontApp(request) || !already.isEmpty || isAboutFrontApp),
       sites: visited.book,
-      isHearing: isHearing, already: already)
+      isHearing: isHearing, already: already, taught: kept.taught(request) ?? [])
     if problem == nil {
       lastRunOrigin = origin
       record(request, .running, "", origin: origin)
@@ -630,6 +706,7 @@ enum KeyStore {
   func clearActivity() { activity.removeAll { $0.outcome != .running } }
 
   private func changed(_ state: AgentLoop.State) {
+    door.changed(state)
     bar.agentChanged(state)
     if !state.isActive {
       tokens += agent.loop.tokens - countedTokens

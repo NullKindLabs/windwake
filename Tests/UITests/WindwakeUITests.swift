@@ -126,6 +126,11 @@ import Foundation
       && drawer { $0.hasBackgroundNews = true; $0.isFinished = true } == .answer
       && drawer { $0.hasBackgroundNews = true; $0.hasDraft = true } == .compose, "but after what is in front")
     check(drawer { $0.isFinished = true; $0.hasDraft = true } == .compose, "a draft is never hidden")
+    check(drawer { $0.isWorking = true; $0.isShown = true } == .turn, "what the user is to do is said")
+    check(drawer { $0.isWorking = true; $0.isShown = true; $0.hasKeyboard = true } == .details
+      && drawer { $0.isWorking = true; $0.isShown = true; $0.asksUser = true } == .question, "but typing and questions go first")
+    check(drawer { $0.isWatching = true; $0.hasDraft = true } == .lesson && drawer { $0.isWatching = true; $0.isFinished = true } == .lesson,
+      "being watched is always to be seen")
     check(RailDrawer.readingSeconds("Done.")! < 5 && RailDrawer.readingSeconds("a long answer ") != nil
       && RailDrawer.readingSeconds(String(repeating: "word ", count: 60)) == nil, "long answers wait")
 

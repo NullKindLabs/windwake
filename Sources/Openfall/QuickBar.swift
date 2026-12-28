@@ -641,12 +641,19 @@ import SwiftUI
     if listens, isVoiceReady { listen() }
   }
 
+  /// Hears the words so far, spoken or typed.
+  @ObservationIgnored var onWords: (String) -> Void = { _ in }
+
   /// Names the user gave to requests of their own.
   @ObservationIgnored var savedRequest: (String) -> String? = { _ in nil }
   /// What is kept for later, to show what is being watched.
   @ObservationIgnored weak var kept: KeptRequests?
 
   @ObservationIgnored weak var background: BackgroundTasks?
+  @ObservationIgnored weak var recorder: Recorder?
+  /// The name of something the user has shown.
+  @ObservationIgnored var isTaught: (String) -> Bool = { _ in false }
+  private var isWatching: Bool { recorder?.isOn == true }
   @ObservationIgnored var openMiniApp: (String) -> Bool = { _ in false }
 
   /// What needs neither the task nor the Mac: something for the background, or a mini app.
@@ -660,6 +667,16 @@ import SwiftUI
       hasFailedAtOnce = !isTaskActive
     }
     return true
+  }
+
+  /// The strip and its drawer stay for as long as the user is watched.
+  func watchingChanged() {
+    if isWatching { if !isOpen { open(takesKeyboard: false) } } else if isOpen { foldWhenRead() }
+  }
+
+  /// Another program begins to use the Mac: the strip shows it, without the microphone or the keyboard.
+  func showForeign() {
+    if !isOpen { open(listens: false, takesKeyboard: false) }
   }
 
   func showBackground() {
@@ -923,7 +940,7 @@ import SwiftUI
   @ObservationIgnored private var forgetting: Task<Void, Never>?
 
   var railSignal: RailSignal {
-    if isConfirming || isAsking || isVisualConsentPending { return .needsYou }
+    if isConfirming || isAsking || isVisualConsentPending || isWatching || task?.isShowing == true { return .needsYou }
     if isTaskActive {
       guard let task, task.isPaused else { return .working }
       return task.isUserInControl && !task.asksToGoOn ? .muted : .needsYou
@@ -963,6 +980,8 @@ import SwiftUI
     facts.isLookedAt = isLookedAt || !busyNotice.isEmpty || !pendingBusyInstructions.isEmpty
     facts.hearsWords = !heardWords.isEmpty
     facts.hasBackgroundNews = background?.hasNews == true
+    facts.isShown = isWorking && task?.isShowing == true
+    facts.isWatching = isWatching
     return .resolve(facts)
   }
 
@@ -1484,6 +1503,7 @@ import SwiftUI
     }
     // Never overwrite a user's manually typed draft.
     if !text.isEmpty && !wasSpoken { return }
+    onWords(trimmed)
     let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)
       ? .partialOnly
       : safety
@@ -1701,7 +1721,7 @@ import SwiftUI
 
   /// Nothing else is going on that the words could be meant for.
   private var followsSpeech: Bool {
-    !isPatient && early == nil && !isTaskActive && acceptsVoiceSafeClauses && text.isEmpty
+    !isPatient && early == nil && !isTaskActive && !isWatching && acceptsVoiceSafeClauses && text.isEmpty
       && voiceDraftText == nil && !hasPendingVoiceTurnOrSpelling && pendingBusyInstructions.isEmpty
   }
 
@@ -2533,11 +2553,31 @@ import SwiftUI
       }
     }
     clearPartialTranscript()
+    onWords(spoken)
     let command = WakePhrase.command(in: spoken)
+    if let recorder, recorder.isOn {
+      // Whoever shows something may talk while they do. Only its end is meant for Windwake.
+      clearActiveVoiceTurn()
+      if SpokenRequest.isTakenBack(command ?? spoken) { return recorder.cancel() }
+      if SpokenRequest.isDone(command ?? spoken) || SpokenRequest.isStopCommand(command ?? spoken) { recorder.finish() }
+      return
+    }
+    if isTaskActive, let task, task.isShowing, SpokenRequest.isDone(command ?? spoken) {
+      clearActiveVoiceTurn()
+      return task.showNext()
+    }
     if isOpen, SpokenRequest.closesBar(spoken, isAnswer: hasQuestion)
       || SpokenRequest.closesBar(command ?? "", isAnswer: hasQuestion)
     {
       return close()
+    }
+    if isTaskActive, task?.isForeign == true, !isConfirming, !isAsking, isListening || command != nil,
+      SpokenRequest.judge(command ?? spoken) != .nothing
+    {
+      // The user goes before any program. "Stop" and "pause" are for the task itself.
+      if case .local = VoiceDirectiveIntent.classify(command ?? spoken, isFinal: true) {} else {
+        stopActiveTask(reason: "Stopped for a request of yours.")
+      }
     }
     if early != nil {
       let ended = VoiceDirectiveIntent.classify(command ?? spoken, isFinal: true)
@@ -3372,6 +3412,7 @@ import SwiftUI
   func typed(_ value: String) {
     guard value != text else { return }
     text = value
+    onWords(value)
     message = isTaskActive ? workingMessage : ""
     voiceUnavailableNotice = false
     lastUnavailableMessage = ""
@@ -3385,6 +3426,8 @@ import SwiftUI
   }
 
   func submit() {
+    // The user goes before any program.
+    if isTaskActive, task?.isForeign == true, !text.isEmpty { stopActiveTask(reason: "Stopped for a request of yours.") }
     let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
     // While a task works, words are for the task.
     let request = isTaskActive ? said : savedRequest(said) ?? said
@@ -3432,8 +3475,8 @@ import SwiftUI
     if isSpokenRequest { showWords(request) }
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
-    let route = route(request)
-    if case .agent = route, runPlainSteps(of: request) { return }
+    let route = isTaught(request) ? .agent : route(request)
+    if case .agent = route, !isTaught(request), runPlainSteps(of: request) { return }
     let routeLabel = Self.routeLabel(for: route, origin: currentAgentOrigin)
     let started = ContinuousClock.now
     runStartedAt = started

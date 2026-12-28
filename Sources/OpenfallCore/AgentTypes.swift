@@ -482,11 +482,40 @@ public enum AgentStep: Equatable, Sendable {
   case ask(String)
   /// Something for later: under a name, at a time, or once something is to be seen.
   case keep(KeptOrder)
+  /// A command of the menu bar, from the menu down. The menus stay closed.
+  case menu([String])
+  /// Draws a ring and `text` at a control, for the user to do it. With `waits` the task goes on once
+  /// they have.
+  case show(id: Int, text: String, waits: Bool)
+  /// The same for a command of the menu bar, from the menu down.
+  case showMenu([String], text: String)
 
   /// May come after another step of the same reply, without a new decision.
   var canFollow: Bool {
     switch self {
-    case .click, .clickText, .openItem, .type, .press, .scroll, .find, .keep: true
+    case .click, .clickText, .openItem, .menu, .type, .press, .scroll, .find, .keep, .show, .showMenu: true
+    default: false
+    }
+  }
+  /// Only points at things.
+  public var isShow: Bool {
+    switch self {
+    case .show, .showMenu: true
+    default: false
+    }
+  }
+  /// The user is to do something before the task goes on.
+  var waitsForUser: Bool {
+    switch self {
+    case .show(_, _, let waits): waits
+    case .showMenu: true
+    default: false
+    }
+  }
+  /// Uses the app instead of the user.
+  var usesApp: Bool {
+    switch self {
+    case .click, .clickText, .openItem, .menu, .type, .press: true
     default: false
     }
   }
@@ -495,6 +524,7 @@ public enum AgentStep: Equatable, Sendable {
     switch self {
     case .click(let id), .openItem(let id), .type(let id, _, _): id
     case .scroll(_, let id): id
+    case .show(let id, _, _): id
     default: nil
     }
   }
@@ -521,6 +551,8 @@ public enum AgentStep: Equatable, Sendable {
       return AgentPolicy.isRisky(control.label)
     case .clickText(let text):
       return AgentPolicy.isRisky(text)
+    case .menu(let path):
+      return AgentPolicy.isRisky(path.last ?? "")
     default:
       return false
     }
@@ -530,9 +562,13 @@ public enum AgentStep: Equatable, Sendable {
   func judged(on screen: ScreenState) -> (step: AgentStep, screen: ScreenState) {
     switch self {
     case .openItem(let id): return (.click(id), screen)
-    case .clickText(let text):
+    case .clickText, .menu:
       let id = (screen.controls.map(\.id).max() ?? 0) + 1
-      let control = ScreenControl(id: id, kind: .item, label: text)
+      let control: ScreenControl = switch self {
+      case .menu(let path): ScreenControl(id: id, kind: .menu, label: path.last ?? "")
+      case .clickText(let text): ScreenControl(id: id, kind: .item, label: text)
+      default: ScreenControl(id: id, kind: .item, label: "")
+      }
       return (
         .click(id),
         ScreenState(
@@ -551,7 +587,7 @@ public enum AgentStep: Equatable, Sendable {
   /// True when the step acts on what is in front, so an approval holds only for that screen.
   var actsOnScreen: Bool {
     switch self {
-    case .click, .clickText, .openItem, .type, .press, .scroll, .find: true
+    case .click, .clickText, .openItem, .menu, .type, .press, .scroll, .find: true
     default: false
     }
   }
@@ -595,6 +631,9 @@ public enum AgentStep: Equatable, Sendable {
     case .keep(let order):
       let what = order.request.map { ": \(ScreenState.clean($0, 200))" } ?? ""
       return (!order.isLater ? "" : order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
+    case .show(_, let text, let waits): return (waits ? "You: " : "Point out: ") + ScreenState.clean(text, 120)
+    case .menu(let path): return "Choose “\(ScreenState.clean(path.joined(separator: " → "), 100))”"
+    case .showMenu(let path, _): return "You: choose “\(ScreenState.clean(path.joined(separator: " → "), 100))” in the menu bar"
     }
   }
 }
@@ -637,9 +676,12 @@ public struct FieldMoved: Error, LocalizedError {
   /// While the user has control nothing may be clicked, typed or brought to the front, and a step
   /// that is under way must end.
   func setUserHasControl(_ hasControl: Bool)
+  /// Ends the wait of a step that shows something: the user says that it is done, or wants something else.
+  func endShow(isDone: Bool)
 }
 
 extension AgentWorld {
+  public func endShow(isDone: Bool) {}
   public func setUserHasControl(_ hasControl: Bool) {}
   public func installedApps() -> [String] { [] }
   public func takeOutcome() -> StepOutcome? { nil }
@@ -662,6 +704,8 @@ public protocol AgentBrain: Sendable {
   func prepare() async
   /// The same brain, asked to think longer: the last step did not work.
   func thinkingHarder() -> any AgentBrain
+  /// It answers when it likes, as another program does, and must never be asked twice.
+  var takesItsTime: Bool { get }
   /// Reports coarse wait stages while replying when the brain supports them.
   func reply(
     system: String,
@@ -670,6 +714,7 @@ public protocol AgentBrain: Sendable {
   ) async throws -> (String, tokens: Int)
 }
 extension AgentBrain {
+  public var takesItsTime: Bool { false }
   public func prepare() async {}
   public func thinkingHarder() -> any AgentBrain { self }
   public func reply(

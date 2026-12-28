@@ -159,7 +159,7 @@ Run `swift run Openfall --check-sequence` in a debug build to preview `open Safa
 
 **The bar is the task.** Steps, questions and the answer show in the bar you asked from; the card in the corner is only for tasks started elsewhere. Your words are set in New York, Openfall's in San Francisco, and color means state only (`Look.swift`). Settings are the standard window, ⌘,.
 
-`Tests/OpenfallCoreTests/SpeedTests.swift` compares the new page text and word matching with the old code on random input. `Openfall --home-pictures FOLDER` draws the window, the settings and the bar in every state, light and dark.
+`Tests/OpenfallCoreTests/SpeedTests.swift` compares the new page text and word matching with the old code on random input. `Openfall --home-pictures FOLDER` draws the window, the settings and the bar in every state, light and dark, and `--marks-picture FILE` the rings that show the user where to click. `--door-check` lets a made-up coding agent use a made-up app through the real small program and socket, and prints what a call costs.
 
 ### Home window, popups off and a DMG in 0.18
 

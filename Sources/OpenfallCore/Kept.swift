@@ -56,23 +56,28 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     case background
     /// A small tool with that name, to be written now.
     case tool(String)
+    /// The user shows how it is done, from now on.
+    case lesson(String)
   }
   public var start: Start
   /// What to do then. Nil: for a name what was asked for last, for the others only to tell the user.
   public var request: String?
   /// The user only wants to be told.
   public var isReminder: Bool
+  /// What the user showed, for a name that was taught by doing it.
+  public var taught: [TaughtStep]?
 
-  public init(start: Start, request: String?, isReminder: Bool = false) {
+  public init(start: Start, request: String?, isReminder: Bool = false, taught: [TaughtStep]? = nil) {
     self.start = start
     self.request = request
     self.isReminder = isReminder
+    self.taught = taught
   }
 
   /// It is kept, and not begun at once.
   public var isLater: Bool {
     switch start {
-    case .background, .tool: false
+    case .background, .tool, .lesson: false
     default: true
     }
   }
@@ -81,7 +86,7 @@ public struct KeptOrder: Codable, Equatable, Sendable {
   public var words: String {
     var parts = [request ?? ""]
     switch start {
-    case .name(let name): parts.append(name)
+    case .name(let name), .lesson(let name): parts.append(name)
     case .sight(let sight): parts.append(sight)
     case .time, .background, .tool: break
     }
@@ -213,6 +218,7 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     case .sight(let sight): return "When \(sight)"
     case .background: return "In the background"
     case .tool(let name): return "Make “\(name)”"
+    case .lesson(let name): return "Watch you do “\(name)”"
     case .time(let date, let every):
       let time = date.formatted(date: .omitted, time: .shortened)
       if let every { return "\(every.title) at \(time)" }

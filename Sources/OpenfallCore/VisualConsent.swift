@@ -2410,6 +2410,19 @@ public enum VisualRequestBuilder {
     effort: String? = "low",
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
+    // A picture is a good thousand tokens of its own.
+    try await Spending.shared.metered(selection, sent: system.utf8.count + user.utf8.count + 6_000) {
+      let (text, tokens, use) = try await send(
+        system: system, user: user, visualFrame: visualFrame, credential: credential, selection: selection,
+        sessionID: sessionID, effort: effort, transport: transport)
+      return ((text, tokens), use)
+    }
+  }
+
+  private static func send(
+    system: String, user: String, visualFrame: AuthorizedVisualFrame, credential: ProviderCredential,
+    selection: ModelSelection, sessionID: UUID, effort: String?, transport: any HTTPTransport
+  ) async throws -> (String, tokens: Int, TokenUse?) {
     let token = try credential.bearerToken()
     switch selection.model.transport {
     case .chatCompletions:
@@ -2437,7 +2450,7 @@ public enum VisualRequestBuilder {
       guard let content = reply.choices.first?.message.content else {
         throw Problem("Empty response.")
       }
-      return (content, reply.usage?.total_tokens ?? 0)
+      return (content, reply.usage?.total_tokens ?? 0, reply.usage?.use)
     case .responses:
       let request = try responsesRequest(
         instructions: system,
@@ -2459,7 +2472,7 @@ public enum VisualRequestBuilder {
         if ReasoningEffort.value(effort, for: selection.modelID) != nil,
           ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
         {
-          return try await complete(
+          return try await send(
             system: system, user: user, visualFrame: visualFrame, credential: credential,
             selection: selection, sessionID: sessionID, effort: nil, transport: transport)
         }
@@ -2475,12 +2488,12 @@ public enum VisualRequestBuilder {
       for try await line in lines {
         try Task.checkCancellation()
         if let completed = try parser.feed(line: line) {
-          return (completed.text, completed.tokens ?? 0)
+          return (completed.text, completed.tokens ?? 0, parser.lastUsage?.use)
         }
       }
       try Task.checkCancellation()
       let final = try parser.finish()
-      return (final.text, final.tokens ?? 0)
+      return (final.text, final.tokens ?? 0, parser.lastUsage?.use)
     }
   }
 }

@@ -374,6 +374,9 @@ extension AgentPolicy {
         .map { $0.trimmingCharacters(in: .punctuationCharacters.union(.symbols)) }
       // What a control does is said at its start; a long name is a title.
       let said = Set(label.count > 4 ? Array(label.prefix(3)) : label)
+      if control.kind == .menu, label.first == "paste", screen.isBrowser, !words(goal).contains("paste") {
+        return (.typing, "This puts what you copied last onto the page.")
+      }
       if control.kind == .link {
         // A link opens a page. Few do more, and they say so.
         guard label.count <= 4 else { return nil }

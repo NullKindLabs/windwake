@@ -79,6 +79,8 @@ private struct RailDrawerView: View {
         if let tasks = bar.background { BackgroundLines(tasks: tasks) }
         if bar.isPanelKey { ComposeLine(bar: bar, isMain: true) }
       case .question: RailQuestion(bar: bar)
+      case .turn: RailTurn(bar: bar)
+      case .lesson: if let recorder = bar.recorder { RailLesson(recorder: recorder) }
       case .details: RailDetails(bar: bar)
       case .answer: RailAnswer(bar: bar)
       case .stopped: RailStopped(bar: bar)
@@ -381,7 +383,7 @@ private struct RailQuestion: View {
 
   @ViewBuilder private func approval(_ loop: AgentLoop, _ step: String, _ reason: String) -> some View {
     let app = loop.approvalOffer?.approval.app
-    let why = (app.map { "In \($0). " } ?? "") + ApprovalDetails.parse(step: step, reason: reason).reason
+    let why = (loop.isForeign && !step.contains(loop.foreignName) ? "\(loop.foreignName) asks. " : "") + (app.map { "In \($0). " } ?? "") + ApprovalDetails.parse(step: step, reason: reason).reason
     VStack(alignment: .leading, spacing: 5) {
       LongText(text: step + "?", font: Look.yours(15, .semibold), limit: 150)
       if let message = loop.approvalMessage, !step.contains(message) {
@@ -527,6 +529,75 @@ private struct RailQuestion: View {
   }
 }
 
+// MARK: The user's turn
+
+/// The ring says what to do. Here is only how to go on without it.
+private struct RailTurn: View {
+  let bar: QuickBar
+  var body: some View {
+    if let loop = bar.task {
+      let step: String = if case .running = loop.log.last?.outcome { loop.log.last?.text ?? "" } else { "" }
+      Text(step.isEmpty ? "Your turn" : step.hasPrefix("You: ") ? String(step.dropFirst(5)) : step)
+        .font(Look.yours(15, .semibold))
+        .foregroundStyle(Look.ink)
+        .lineLimit(3)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityLabel("Your turn: \(step)")
+      Text("I go on by myself once you did it.")
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+      HStack(spacing: 12) {
+        Button("Next") { loop.showNext() }
+          .buttonStyle(WordButton(isMain: true))
+          .help("Go on, also when you did it another way. Or say “next”.")
+        Spacer(minLength: 0)
+        Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }
+          .buttonStyle(PlainWord())
+          .accessibilityLabel("Stop task")
+      }
+    }
+  }
+}
+
+/// Stands there for as long as the user is watched.
+private struct RailLesson: View {
+  let recorder: Recorder
+  var body: some View {
+    let steps = recorder.lesson.steps
+    HStack(spacing: 7) {
+      Image(systemName: "eye.fill").font(Look.ours(11.5, .semibold)).foregroundStyle(Look.falls)
+      Text("Watching: \(recorder.name)")
+        .font(Look.yours(14.5, .semibold))
+        .foregroundStyle(Look.ink)
+        .lineLimit(2)
+    }
+    .accessibilityElement(children: .combine)
+    if steps.isEmpty {
+      Text("Do it once, as always. I keep what you click and what you write, but no passwords.")
+        .font(Look.ours(12))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+    } else {
+      VStack(alignment: .leading, spacing: 4) {
+        ForEach(Array(steps.enumerated().suffix(4)), id: \.offset) { index, step in
+          Text("\(index + 1). \(step.title)")
+            .font(Look.ours(12))
+            .foregroundStyle(index == steps.count - 1 ? Look.ink : Look.quiet)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+      }
+    }
+    HStack(spacing: 12) {
+      Button("Done") { recorder.finish() }
+        .buttonStyle(WordButton(isMain: true))
+        .help("Keep it under this name. Or say “done”.")
+      Spacer(minLength: 0)
+      Button("Cancel") { recorder.cancel() }.buttonStyle(PlainWord()).accessibilityLabel("Stop watching and keep nothing")
+    }
+  }
+}
+
 // MARK: Work
 
 private struct RailDetails: View {
@@ -534,6 +605,10 @@ private struct RailDetails: View {
 
   var body: some View {
     if let loop = bar.task {
+      if loop.isForeign {
+        Label(loop.foreignName + " uses your Mac", systemImage: "terminal")
+          .font(Look.ours(11.5)).foregroundStyle(Look.quiet).lineLimit(1)
+      }
       Text(loop.goal)
         .font(Look.yours(14, .medium))
         .foregroundStyle(Look.ink)

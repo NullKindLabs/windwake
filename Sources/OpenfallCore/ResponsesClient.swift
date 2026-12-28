@@ -48,6 +48,28 @@ public struct ResponsesTokenUsage: Equatable, Sendable {
   }
 }
 
+extension ResponsesTokenUsage {
+  /// As it is priced; nil when it does not say what was sent.
+  var use: TokenUse? {
+    inputTokens.map { TokenUse(input: $0, cached: cachedInputTokens ?? 0, output: outputTokens ?? max(0, (totalTokens ?? $0) - $0)) }
+  }
+}
+
+/// How a stream ended, for one that threw.
+private final class LastDiagnostics: @unchecked Sendable {
+  private let lock = NSLock()
+  private var last: ResponsesStreamDiagnostics?
+  var value: ResponsesStreamDiagnostics? {
+    get { lock.withLock { last } }
+    set { lock.withLock { last = newValue } }
+  }
+  /// An answer that began was paid for, however it ended.
+  func wasted(sent: Int) -> TokenUse? {
+    guard let value, value.eventCount > 0 else { return nil }
+    return value.usage?.use ?? .estimate(sent: sent, received: value.bytesReceived / 4)
+  }
+}
+
 /// Bounds applied across the HTTP transport and SSE parser for Responses streaming.
 public struct ResponsesStreamLimits: Equatable, Sendable {
   public static let defaultMaxEventNameBytes = 128
@@ -1085,6 +1107,32 @@ public enum ResponsesClient {
     limits: ResponsesStreamLimits = .default,
     onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)? = nil
   ) async throws -> ResponsesStreamResult {
+    let sent = instructions.utf8.count + user.utf8.count
+    let last = LastDiagnostics()
+    return try await Spending.shared.metered(selection, sent: sent, wasted: { last.wasted(sent: sent) }) {
+      let result = try await stream(
+        instructions: instructions, user: user, credential: credential, selection: selection, effort: effort,
+        cacheKey: cacheKey, isFast: isFast, transport: transport, limits: limits,
+        onDiagnostics: {
+          last.value = $0
+          onDiagnostics?($0)
+        })
+      return (result, result.diagnostics.usage?.use)
+    }
+  }
+
+  private static func stream(
+    instructions: String,
+    user: String,
+    credential: ProviderCredential,
+    selection: ModelSelection,
+    effort: String?,
+    cacheKey: String?,
+    isFast: Bool,
+    transport: any HTTPTransport,
+    limits: ResponsesStreamLimits,
+    onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)?
+  ) async throws -> ResponsesStreamResult {
     let clock = ContinuousClock()
     let startedAt = clock.now
     let collector = TransportDiagnosticsCollector()
@@ -1177,7 +1225,7 @@ public enum ResponsesClient {
         if ReasoningEffort.value(effort, for: selection.modelID) != nil,
           ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
         {
-          return try await completeWithDiagnostics(
+          return try await stream(
             instructions: instructions, user: user, credential: credential, selection: selection,
             effort: nil, cacheKey: cacheKey, isFast: isFast, transport: transport, limits: limits,
             onDiagnostics: onDiagnostics)
@@ -1186,7 +1234,7 @@ public enum ResponsesClient {
           $0.isUsable(for: selection.modelID) && ($0 == .tier ? isFast : cacheKey != nil)
         }
         if SpeedField.noteRefusal(status: http.statusCode, body: errorBody, of: selection.modelID, used: used) {
-          return try await completeWithDiagnostics(
+          return try await stream(
             instructions: instructions, user: user, credential: credential, selection: selection,
             effort: effort, cacheKey: cacheKey, isFast: isFast, transport: transport, limits: limits,
             onDiagnostics: onDiagnostics)

@@ -303,7 +303,19 @@ public enum Planner {
       struct Message: Decodable { let content: String }
       let message: Message
     }
-    struct Usage: Decodable { let total_tokens: Int }
+    struct Usage: Decodable {
+      struct Details: Decodable { let cached_tokens: Int? }
+      let total_tokens: Int
+      let prompt_tokens, completion_tokens, prompt_cache_hit_tokens: Int?
+      let prompt_tokens_details: Details?
+      /// Nil when it only says how much it was in all.
+      var use: TokenUse? {
+        guard let prompt_tokens else { return nil }
+        return TokenUse(
+          input: prompt_tokens, cached: prompt_tokens_details?.cached_tokens ?? prompt_cache_hit_tokens ?? 0,
+          output: completion_tokens ?? max(0, total_tokens - prompt_tokens))
+      }
+    }
     let choices: [Choice]
     let usage: Usage?
   }
@@ -419,22 +431,28 @@ public enum Planner {
   }
   private static func fetch(
     _ request: URLRequest,
-    provider: Provider,
-    modelID: String,
+    _ selection: ModelSelection,
     secrets: [String],
     transport: any HTTPTransport
   ) async throws -> Data {
-    let (data, http) = try await transport.data(for: request)
-    guard http.statusCode == 200 else {
-      throw ProviderHTTPErrorClassifier.error(
-        statusCode: http.statusCode,
-        data: data,
-        provider: provider,
-        modelID: modelID,
-        secrets: secrets
-      )
+    try await Spending.shared.metered(selection, sent: request.httpBody?.count ?? 0) {
+      let (data, http) = try await transport.data(for: request)
+      guard http.statusCode == 200 else {
+        throw ProviderHTTPErrorClassifier.error(
+          statusCode: http.statusCode,
+          data: data,
+          provider: selection.provider,
+          modelID: selection.modelID,
+          secrets: secrets
+        )
+      }
+      return (data, use(in: data))
     }
-    return data
+  }
+  /// Read by itself: an answer that turns out to be useless was paid for all the same.
+  static func use(in data: Data) -> TokenUse? {
+    struct Only: Decodable { let usage: Reply.Usage? }
+    return (try? JSONDecoder().decode(Only.self, from: data))?.usage?.use
   }
   static func rawPlan(
     _ context: Context,
@@ -447,7 +465,7 @@ public enum Planner {
     let req = try request(
       context, credential: credential, selection: selection, sessionID: sessionID)
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     let reply = try JSONDecoder().decode(Reply.self, from: data)
     guard let content = reply.choices.first?.message.content else {
@@ -490,7 +508,7 @@ public enum Planner {
     )
     if isLong { req.timeoutInterval = 300 }
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     let reply = try JSONDecoder().decode(Reply.self, from: data)
     guard let content = reply.choices.first?.message.content else { throw Problem("Empty response.") }
@@ -518,7 +536,7 @@ public enum Planner {
     let req = try request(
       context, credential: credential, selection: selection, sessionID: sessionID)
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     return try decode(data, context: context)
   }
@@ -549,7 +567,7 @@ public enum Planner {
     let req = try suggestRequest(
       context, credential: credential, selection: selection, sessionID: sessionID)
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     return try decodeSuggestion(data, context: context)
   }

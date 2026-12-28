@@ -53,6 +53,7 @@ import SwiftUI
     capture.onConsentResolved = { [weak self] requestID, approved in
       _ = self?.loop.resolveVisualConsent(id: requestID, approved: approved)
     }
+    world.onIdleGuide = { [weak self] in self?.stop("I stopped, because nothing happened for five minutes.") }
     world.onStatus = { [weak self] status in
       guard let self, self.observationStatus != status else { return }
       self.observationStatus = status
@@ -100,7 +101,7 @@ import SwiftUI
     goal: String, target: String, selection: ModelSelection,
     credentialProvider: @escaping @Sendable () async throws -> ProviderCredential,
     fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook(),
-    isHearing: Bool = false, already: [String] = []
+    isHearing: Bool = false, already: [String] = [], taught: [TaughtStep] = []
   ) -> String? {
     guard AXIsProcessTrusted() else {
       _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -110,6 +111,7 @@ import SwiftUI
     guard !loop.state.isActive else { return "A task is running. Stop it first." }
     var named = AgentPolicy.appsNamed(in: goal, installed: Array(Desktop.apps.keys))
     if usesTarget, !AgentPolicy.isBlocked(app: target) { named.append(target) }
+    named += Lesson.apps(in: taught)
     self.fromBar = fromBar
     startApp = Desktop.running(target)
     self.activeSelection = selection
@@ -131,12 +133,40 @@ import SwiftUI
       // Other sites only distract once the right one is open.
       // What the bar already opened is not opened again.
       sites: match.best.map { [$0] } ?? match.close, opening: already.isEmpty ? match.best : nil,
-      isHearing: isHearing, already: already)
+      isHearing: isHearing, already: already, taught: taught)
     capture.beginTask(
       taskID: loop.activeTaskID,
       targetAppName: usesTarget || named.contains(target) ? target : named.first,
       allowedApps: Set(named)
     )
+    watchUser()
+    // A request from the bar is followed in the bar.
+    if !fromBar { float() }
+    return nil
+  }
+
+  /// Starts a task whose steps another program of this Mac gives. It is followed in the bar, too.
+  func start(
+    goal: String, from guest: AgentDoor.Guest, isKnown: Bool, brain: any AgentBrain
+  ) -> String? {
+    guard AXIsProcessTrusted() else { return "The user has to turn on Accessibility for Windwake first." }
+    guard !loop.state.isActive else { return "The user is using Windwake now. Try again in a minute." }
+    fromBar = true
+    startApp = nil
+    activeSelection = nil
+    origin = nil
+    // Pictures of the screen are for the provider that the user chose, and for nobody else.
+    loop.captureHook = nil
+    world.begin(with: "", allowed: false)
+    loop.start(
+      goal: goal, granted: Array(guest.apps), brain: brain, from: guest.name, isKnownProgram: isKnown,
+      mayBrowse: guest.mayBrowse)
+    watchUser()
+    return nil
+  }
+
+  /// Hears when the user uses the Mac, for as long as a task runs.
+  private func watchUser() {
     if let monitor { NSEvent.removeMonitor(monitor) }
     takeover.begin(at: ProcessInfo.processInfo.systemUptime)
     // Global monitors do not hear events sent to Windwake itself, so its own card and bar can be
@@ -160,9 +190,6 @@ import SwiftUI
       // Monitors are called on the main thread; waiting for a task here would let one more click out.
       MainActor.assumeIsolated { self?.userDid(input, isOwn: isOwn, at: time) }
     }
-    // A request from the bar is followed in the bar.
-    if !fromBar { float() }
-    return nil
   }
 
   /// More of a request that is still being said, for the task that began with its first words.
@@ -186,6 +213,8 @@ import SwiftUI
       loop.noteUserInput()
     }
     if !isOwn { returning?.note(input, at: time) }
+    // The user is asked to use the Mac then.
+    if loop.isShowing { return }
     guard takeover.register(input, isOwn: isOwn, at: time) else { return }
     if loop.yieldToUser() { goOnWhenQuiet(after: input, at: time) }
   }
@@ -372,6 +401,7 @@ import SwiftUI
       endActiveVisualSession(reason: "Task ended.")
     }
     capture.emergencyStop(reason: "Task ended.")
+    loop.captureHook = capture
     world.end()
     activeSelection = nil
     if let monitor { NSEvent.removeMonitor(monitor) }

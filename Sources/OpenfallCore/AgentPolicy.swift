@@ -95,6 +95,8 @@ public enum AgentPolicy {
   ) -> Verdict {
     switch step {
     case .answer, .ask, .wait, .keep: return .allow
+    case .show, .showMenu:
+      return isBlocked(app: screen.app) ? .refuse("\(screen.app) is off limits to the agent.") : .allow
     case .open(let app):
       return isBlocked(app: app) ? .refuse("\(app) is off limits to the agent.") : .allow
     case .search(let query):

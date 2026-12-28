@@ -573,7 +573,7 @@ public enum BarRoute: Equatable, Sendable {
   /// "this page", "here": the user means the app in front.
   public static func meansFrontApp(_ input: String) -> Bool {
     input.lowercased().contains(
-      /\b(this|here|current|these)\b/)
+      /\b(this|here|current|these)\b/) || Pointed.isMeant(by: input)
   }
 }
 
@@ -697,6 +697,18 @@ public enum SpokenRequest: Equatable, Sendable {
   }
 
   /// True when a phrase said after a pause calls the whole request off.
+  /// The user has done their part: "done", "next", "okay, got it".
+  public static func isDone(_ text: String) -> Bool {
+    let small: Set<String> = ["ok", "okay", "so", "and", "alright", "right", "now", "i", "am", "m", "it", "that", "s", "is", "please", "thanks", "all"]
+    let words = text.lowercased().split { !$0.isLetter }.map(String.init)
+    let said = words.filter { !small.contains($0) }.joined(separator: " ")
+    if said.isEmpty { return words.contains { ["ok", "okay", "alright"].contains($0) } && words.count <= 3 }
+    return [
+      "done", "next", "next step", "go on", "continue", "got", "did", "ready", "finished", "yes", "yes done", "weiter",
+      "fertig", "gemacht", "suivant", "fini", "fait", "siguiente", "listo", "hecho", "हो गया", "अगला", "आगे",
+    ].contains(said)
+  }
+
   public static func isTakenBack(_ text: String) -> Bool {
     let words = text.lowercased().split { !$0.isLetter }.joined(separator: " ")
     return ["cancel", "cancel that", "never mind", "nevermind", "forget it"].contains {

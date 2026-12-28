@@ -137,6 +137,17 @@ import QuartzCore
       arrow.contentsScale = screen.backingScaleFactor
       return arrow
     }
+    let panel = Self.overlay(on: screen)
+    let arrow = PointerLayer(scale: screen.backingScaleFactor)
+    panel.contentView?.layer?.addSublayer(arrow)
+    panel.orderFrontRegardless()
+    self.panel = panel
+    self.arrow = arrow
+    return arrow
+  }
+
+  /// A window over everything on `screen` that only shows: it takes no click and no focus.
+  static func overlay(on screen: NSScreen) -> NSPanel {
     let panel = NSPanel(
       contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
@@ -157,14 +168,9 @@ import QuartzCore
     let view = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
     view.wantsLayer = true
     view.setAccessibilityElement(false)
-    let arrow = PointerLayer(scale: screen.backingScaleFactor)
-    view.layer?.addSublayer(arrow)
     panel.contentView = view
     panel.setFrame(screen.frame, display: false)
-    panel.orderFrontRegardless()
-    self.panel = panel
-    self.arrow = arrow
-    return arrow
+    return panel
   }
 }
 

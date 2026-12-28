@@ -1,7 +1,15 @@
 import OpenfallCore
 import SwiftUI
 
-@main struct Openfall: App {
+@main enum Start {
+  static func main() {
+    // What a coding agent starts is no app: no window, no keychain and next to no memory.
+    if CommandLine.arguments.dropFirst().first == "--mcp" { AgentBridge.run() }
+    Openfall.main()
+  }
+}
+
+struct Openfall: App {
   @NSApplicationDelegateAdaptor private var delegate: AppDelegate
   @State private var model: AppModel
   @State private var appearance = AppearanceStore.shared
@@ -21,8 +29,10 @@ import SwiftUI
           Task {
             await WebSmoke.runIfAsked()
             await EarlySmoke.runIfAsked()
+            await DoorSmoke.runIfAsked()
             await LiveSmoke.runIfAsked()
             AgentPointer.savePictureIfAsked()
+            Marks.savePictureIfAsked()
             await HomeSmoke.runIfAsked(model)
           }
         }

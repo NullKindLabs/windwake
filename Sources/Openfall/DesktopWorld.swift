@@ -111,7 +111,7 @@ enum ScreenReader {
     return text(element)
   }
 
-  fileprivate static func kind(_ role: String) -> ScreenControl.Kind? {
+  static func kind(_ role: String) -> ScreenControl.Kind? {
     switch role {
     case "AXButton", "AXDisclosureTriangle": .button
     case "AXLink": .link
@@ -177,8 +177,9 @@ enum ScreenReader {
   static func window(of pid: pid_t) -> AXUIElement? {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, axTimeout)
-    return element(attribute(app, kAXFocusedWindowAttribute))
-      ?? element(attribute(app, kAXMainWindowAttribute))
+    // While the screen is locked an app names itself as its window, without an end.
+    let window = element(attribute(app, kAXFocusedWindowAttribute)) ?? element(attribute(app, kAXMainWindowAttribute))
+    return window.flatMap { CFEqual($0, app) ? nil : $0 }
   }
 
   /// Walks the front window depth first, which is reading order, keeping what is in view.
@@ -552,6 +553,7 @@ enum ScreenReader {
 
   func end() {
     pointer?.finish()
+    guide?.finish(.left)
     last = nil
     fallbackSearchValues = [:]
     listen(to: nil)
@@ -872,14 +874,17 @@ enum ScreenReader {
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    if step.isShow { return try await show(step, on: screen) }
     try requireControl()
+    // What was pointed out must not lie over what is clicked now.
+    if Marks.shared.isVisible { Marks.shared.remove() }
     switch step {
-    case .click, .clickText, .openItem, .search, .url, .press, .type(_, _, true): before = last?.state
+    case .click, .clickText, .openItem, .menu, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
     }
     patience =
       switch step {
-      case .click, .clickText, .openItem: .milliseconds(650)
+      case .click, .clickText, .openItem, .menu: .milliseconds(650)
       case .press(let key) where key != .enter: .milliseconds(350)
       default: .milliseconds(900)
       }
@@ -936,6 +941,7 @@ enum ScreenReader {
       }
       try await clickWithMouse(element, in: app, times: 2)
     case .clickText(let text): try await click(text, on: screen)
+    case .menu(let path): try await choose(path, on: screen)
     case .find: break
     case .type(let id, let text, let submit):
       if last?.searchFallbackID == id {
@@ -954,7 +960,7 @@ enum ScreenReader {
     case .scroll(let direction, let id):
       let app = try await front(screen)
       try await scroll(direction, at: id, in: app)
-    case .answer, .ask, .keep: break
+    case .answer, .ask, .keep, .show, .showMenu: break
     }
   }
 
@@ -1151,6 +1157,109 @@ enum ScreenReader {
     try await clickWithMouse(element, in: app)
   }
 
+  // MARK: The menu bar
+
+  private func menu(_ path: [String], of app: NSRunningApplication) async throws -> MenuBar.Path {
+    let (pid, name) = (app.processIdentifier, name(of: app))
+    return try await Task.detached(priority: .userInitiated) { try MenuBar.find(path, pid: pid, app: name) }.value
+  }
+
+  private func choose(_ path: [String], on screen: ScreenState) async throws {
+    let app = try await front(screen)
+    let found = try await menu(path, of: app)
+    guard let item = found.items.last?.element else { return }
+    guard !MenuBar.opensMenu(item) else {
+      throw Problem("“\(ScreenState.clean(found.names.last ?? "", 60))” is a menu. Name the command in it too.")
+    }
+    guard MenuBar.isEnabled(item) else {
+      throw Problem("“\(ScreenState.clean(found.names.joined(separator: " > "), 100))” is greyed out now.")
+    }
+    try requireControl()
+    guard app.isActive else { throw Problem("\(screen.app) is not in front any more.") }
+    pointer?.point(at: found.items.first.flatMap { Self.frame(of: $0.element) }, doing: "Choose \(found.names.last ?? "")", presses: true)
+    let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+    // An app that opens a question at once answers only when that is closed.
+    guard result == .success || result == .cannotComplete else { throw Problem("That command could not be chosen.") }
+  }
+
+  // MARK: Showing instead of doing
+
+  private var guide: Guide?
+  /// The user did nothing for so long that the task has no use any more.
+  var onIdleGuide: (() -> Void)?
+
+  func endShow(isDone: Bool) { guide?.finish(isDone ? .next : .left) }
+
+  private func show(_ step: AgentStep, on screen: ScreenState) async throws {
+    outcome = nil
+    before = nil
+    isUntouched = false
+    lastClick = nil
+    let app = try await front(screen)
+    let (text, waits): (String, Bool)
+    let takesText: Bool
+    let look: @Sendable () -> Guide.Place?
+    switch step {
+    case .show(let id, let words, let isWaiting):
+      guard let element = last?.elements[id]?.element, let control = screen.control(id) else {
+        throw Problem("That control is gone.")
+      }
+      (text, waits, takesText) = (words, isWaiting, control.acceptsText)
+      AXUIElementSetMessagingTimeout(element, axTimeout)
+      let ref = AXRef(element: element)
+      let window = ScreenReader.window(of: app.processIdentifier).map { AXRef(element: $0) }
+      look = {
+        guard let rect = Self.frame(of: ref.element), rect.width > 1, rect.height > 1 else { return nil }
+        // Scrolled out of its window it is still there, but not to be seen.
+        guard let frame = window.flatMap({ Self.frame(of: $0.element) }) else { return Guide.Place(rect: rect) }
+        let seen = rect.intersection(frame)
+        return seen.isNull || seen.width < 2 || seen.height < 2 ? nil : Guide.Place(rect: seen)
+      }
+      if await Task.detached(operation: look).value == nil {
+        AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+        _ = try await Self.wait(.milliseconds(500)) { look() != nil }
+      }
+    case .showMenu(let path, let words):
+      let found = try await menu(path, of: app)
+      (text, waits, takesText) = (words, true, false)
+      look = { MenuBar.shown(found).map { Guide.Place(rect: $0.rect, isLast: $0.isLast) } }
+    default: return
+    }
+    guard let place = await Task.detached(operation: look).value else { throw Problem("That is not to be seen now.") }
+    try Task.checkCancellation()
+    pointer?.remove()
+    guard waits else {
+      guard Marks.shared.show(at: place.rect, saying: text, keepsOthers: true) else { throw Problem("That is not to be seen now.") }
+      Marks.shared.leave(after: .seconds(25))
+      outcome = StepOutcome(note: "shown to the user", didWork: true)
+      return
+    }
+    let guide = Guide(app: app, text: text, takesText: takesText, look: look)
+    self.guide = guide
+    before = last?.state
+    listen(to: app)
+    changes?.onChange = { [weak guide] in guide?.screenChanged() }
+    let end = await guide.wait(from: place)
+    changes?.onChange = nil
+    self.guide = nil
+    try Task.checkCancellation()
+    patience = end == .done ? .milliseconds(900) : .milliseconds(200)
+    switch end {
+    case .done: outcome = StepOutcome(note: "the user did it", didWork: true)
+    case .next: outcome = StepOutcome(note: "the user says that it is done", didWork: true)
+    case .gone: outcome = StepOutcome(note: "it went away before the user did it; show what fits the screen now", didWork: false)
+    case .left: outcome = StepOutcome(note: "the user said something else instead", didWork: true)
+    case .idle: onIdleGuide?()
+    }
+    // What they did may have led to another app.
+    guard end == .done || end == .next else { return }
+    try await Task.sleep(for: .milliseconds(150))
+    if let front = NSWorkspace.shared.frontmostApplication, front != app, front != .current, front.activationPolicy == .regular {
+      current = front
+      before = nil
+    }
+  }
+
   func reveal(line: Int, on screen: ScreenState) async throws {
     let app = try await front(screen)
     try requireControl()
@@ -1165,7 +1274,7 @@ enum ScreenReader {
     pointer?.point(at: Self.frame(of: element), doing: "Found in \(name(of: app))")
   }
 
-  private static func frame(of element: AXUIElement) -> CGRect? {
+  nonisolated private static func frame(of element: AXUIElement) -> CGRect? {
     let place = ScreenReader.attributes(element, [kAXPositionAttribute, kAXSizeAttribute])
     return ScreenReader.frame(place[0], place[1])
   }

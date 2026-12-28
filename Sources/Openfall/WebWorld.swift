@@ -244,6 +244,7 @@ import WebKit
       outcome = StepOutcome(moved: moved, note: moved ? nil : "nothing moved: this part is at its end that way or does not scroll")
     case .wait: try await Task.sleep(for: .seconds(1))
     case .open: throw Problem("Apps are out of reach here. Use url or search.")
+    case .menu, .show, .showMenu: throw Problem("This page has no menu bar and nobody looks at it. Do it with click, type or url.")
     case .find, .answer, .ask, .keep: break
     }
   }

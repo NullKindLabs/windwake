@@ -10,7 +10,8 @@
     /// A check that needs none of the user's own data.
     static let isAsked = CommandLine.arguments.contains {
       $0 == "--home-pictures" || $0 == "--early-speech" || $0 == "--hear-wav"
-        || $0 == "--pointer-picture" || $0 == "--web-check"
+        || $0 == "--pointer-picture" || $0 == "--marks-picture" || $0 == "--web-check"
+        || $0 == "--door-check"
     }
 
     static func runIfAsked(_ model: AppModel) async {
@@ -50,6 +51,15 @@
             SettingsView(model: model), SettingsView.size, folder,
             "settings-\(page.rawValue.lowercased())-\(name)")
         }
+        // Two pages are longer than the window, and one says more once it is on.
+        setenv("WINDWAKE_CHECK_SOCKET", NSTemporaryDirectory() + "ww-\(getpid()).sock", 1)
+        model.door.isOpen = true
+        for page in [SettingsPage.ai, .permissions] {
+          model.settingsPage = page
+          await draw(SettingsView(model: model), CGSize(width: SettingsView.size.width, height: 1000), folder, "settings-\(page.rawValue.lowercased())-whole-\(name)")
+        }
+        model.door.isOpen = false
+        UserDefaults.standard.removeObject(forKey: AgentWay.settingKey)
         await drawTask(folder, name)
       }
       // Assert icon template properties and semantic mappings.
@@ -282,6 +292,85 @@
       await shot("background")
       for item in tasks.items { tasks.end(item) }
       bar.close()
+
+      // The user is shown what to do.
+      let shown = AgentLoop(world: ShownWorld())
+      bar.task = shown
+      bar.isAgentActive = { shown.state.isActive }
+      shown.onChange = { bar.agentChanged($0) }
+      shown.start(goal: "Show me how to make a report", granted: ["Mail"], brain: ShowBrain())
+      bar.open(listens: false, takesKeyboard: false)
+      for _ in 0..<200 where !shown.isShowing { try? await Task.sleep(for: .milliseconds(20)) }
+      require(shown.isShowing, "a step that is shown should wait for the user")
+      await shot("turn")
+      shown.stop("Stopped by user.")
+      bar.close()
+
+      // Another program works, and wants something serious.
+      let foreign = AgentLoop(world: DemoWorld())
+      foreign.approvals = { Approvals() }
+      bar.task = foreign
+      bar.isAgentActive = { foreign.state.isActive }
+      foreign.onChange = { bar.agentChanged($0) }
+      foreign.start(goal: "tidy up the inbox", granted: [], brain: DemoBrain(), from: "Claude Code")
+      bar.open(listens: false, takesKeyboard: false)
+      for _ in 0..<200 { if case .confirming = foreign.state { break }; try? await Task.sleep(for: .milliseconds(20)) }
+      await shot("program")
+      foreign.stop("Stopped by user.")
+      bar.close()
+
+      // The day's limit is reached.
+      let broke = AgentLoop(world: DemoWorld())
+      broke.goOnToday = {}
+      bar.task = broke
+      bar.isAgentActive = { broke.state.isActive }
+      broke.onChange = { bar.agentChanged($0) }
+      broke.start(goal: "Look after my mail", granted: ["Mail"], brain: LimitBrain())
+      bar.open(listens: false, takesKeyboard: false)
+      for _ in 0..<200 { if case .confirming = broke.state { break }; try? await Task.sleep(for: .milliseconds(20)) }
+      await shot("limit")
+      broke.stop("Stopped by user.")
+      bar.close()
+
+      // Windwake watches.
+      let recorder = Recorder()
+      bar.recorder = recorder
+      bar.open(listens: false, takesKeyboard: false)
+      recorder.pretend("Weekly report", Lesson())
+      bar.watchingChanged()
+      await shot("lesson-begin")
+      var lesson = Lesson()
+      lesson.went(to: "Numbers")
+      lesson.chose(["File", "New from Template…"])
+      lesson.clicked("Weekly report", kind: .item, isDouble: true)
+      lesson.typed("Sales of this week", before: "", in: "Title", kind: .field, submit: false)
+      lesson.clicked("Share with the whole team in the shared folder", kind: .button)
+      recorder.pretend("Weekly report", lesson)
+      await shot("lesson")
+      recorder.endPretending()
+      bar.watchingChanged()
+      bar.close()
+    }
+
+    @MainActor private final class ShownWorld: AgentWorld {
+      private var waiting: CheckedContinuation<Void, Never>?
+      func resolveApp(_ name: String) -> String? { name }
+      func observe() async throws -> ScreenState {
+        ScreenState(app: "Mail", window: "Inbox", lines: [.control(ScreenControl(id: 1, kind: .button, label: "New report"))])
+      }
+      func perform(_ step: AgentStep, on screen: ScreenState) async throws { await withCheckedContinuation { waiting = $0 } }
+      func endShow(isDone: Bool) {
+        waiting?.resume()
+        waiting = nil
+      }
+    }
+    private final class ShowBrain: AgentBrain, @unchecked Sendable {
+      func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+        (#"{"do":"show","id":1,"text":"Click New report at the top"}"#, 1)
+      }
+    }
+    private final class LimitBrain: AgentBrain, @unchecked Sendable {
+      func reply(system: String, user: String) async throws -> (String, tokens: Int) { throw SpendingLimitReached(spent: 5.02, limit: 5) }
     }
 
     private final class BesideDemoBrain: AgentBrain, @unchecked Sendable {

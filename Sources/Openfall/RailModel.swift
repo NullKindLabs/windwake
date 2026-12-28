@@ -30,6 +30,10 @@ enum RailDrawer: Equatable, Sendable {
   case heard
   /// Something only the user can decide or tell.
   case question
+  /// The user is shown what to do, and does it.
+  case turn
+  /// Windwake watches how the user does something.
+  case lesson
   /// What is being done, for a user who looks.
   case details
   case answer
@@ -52,10 +56,14 @@ enum RailDrawer: Equatable, Sendable {
     var isLookedAt = false
     var hearsWords = false
     var hasBackgroundNews = false
+    var isShown = false
+    var isWatching = false
   }
 
   static func resolve(_ facts: Facts) -> RailDrawer {
     if facts.asksUser || facts.isPaused { return .question }
+    if facts.isWatching { return .lesson }
+    if facts.isShown, !facts.hasKeyboard, !facts.hasDraft { return .turn }
     if facts.isWorking {
       if facts.hasKeyboard || facts.hasDraft || facts.isLookedAt { return .details }
       return facts.hearsWords ? .heard : .none

@@ -66,9 +66,11 @@ struct SettingsForm: View {
       case .general: general
       case .voice: voice
       case .ai: ai
-      case .permissions: permissions
+      case .permissions:
+        permissions
+        DoorSection(door: model.door)
       case .screen: screen
-      case .saved: SavedPage(kept: model.kept, miniApps: model.miniApps)
+      case .saved: SavedPage(kept: model.kept, miniApps: model.miniApps, recorder: model.recorder)
       }
     }
     .formStyle(.grouped)
@@ -215,6 +217,44 @@ struct SettingsForm: View {
       }
       LabeledContent("Tokens this session", value: model.tokens.formatted())
     }
+
+    Section {
+      LabeledContent {
+        Text(Spending.money(model.spent.paid)).monospacedDigit()
+      } label: {
+        Text("Used today")
+        Text(todayDetail)
+      }
+      Picker(selection: $model.dailyLimit) {
+        Text("No limit").tag(Double?.none)
+        ForEach(limits, id: \.self) { Text("$\($0.formatted())").tag(Double?.some($0)) }
+      } label: {
+        Text("Stop at, each day")
+        Text("Windwake then asks before it uses more. Nothing is sent until you say so.")
+      }
+      toggle(
+        "Count what a plan covers too",
+        "ChatGPT and OpenCode Go cost you nothing extra. Turn this on to save their allowance.", $model.limitsPlans)
+    } header: {
+      Text("Spending")
+    } footer: {
+      Text("Worked out on this Mac from the tokens of each reply and list prices. The bill of your provider is what counts.")
+        .foregroundStyle(.secondary)
+    }
+  }
+
+  private var limits: [Double] {
+    let usual: [Double] = [1, 2, 5, 10, 20, 50, 100]
+    guard let own = model.dailyLimit, !usual.contains(own) else { return usual }
+    return (usual + [own]).sorted()
+  }
+  private var todayDetail: String {
+    let day = model.spent
+    var parts = ["\(day.replies.formatted()) repl\(day.replies == 1 ? "y" : "ies"), \(day.tokens.formatted()) tokens"]
+    if day.planned > 0 { parts.append("your plan covered about \(Spending.money(day.planned))") }
+    if day.extra > 0 { parts.append("\(Spending.money(day.extra)) more allowed for today") }
+    if day.isGuess { parts.append("one price is not known, so this is a careful guess") }
+    return parts.joined(separator: " · ")
   }
 
   private var providerSummary: String {
@@ -322,12 +362,90 @@ private struct Status: View {
   }
 }
 
+/// Lets coding agents in, and says how to tell them.
+private struct DoorSection: View {
+  @Bindable var door: AgentDoor
+  @State private var copied = ""
+
+  private var program: String { Bundle.main.executablePath ?? "/Applications/Windwake.app/Contents/MacOS/Openfall" }
+  private var ways: [(name: String, text: String)] {
+    [
+      ("Claude Code", "claude mcp add --scope user windwake -- \"\(program)\" --mcp"),
+      ("Codex", "codex mcp add windwake -- \"\(program)\" --mcp"),
+      ("Others", "{\"mcpServers\":{\"windwake\":{\"command\":\"\(program)\",\"args\":[\"--mcp\"]}}}"),
+    ]
+  }
+
+  var body: some View {
+    Section {
+      Toggle(isOn: $door.isOpen) {
+        Text("Let coding agents use this Mac")
+        Text("Such as Claude Code or Codex. You see every step, and Esc ends it.")
+      }
+      .onAppear { door.forgetGone() }
+      if door.isOpen {
+        if !door.problem.isEmpty { Status(isGood: false, text: door.problem) }
+        ForEach(ways, id: \.name) { way in
+          LabeledContent {
+            Button(copied == way.name ? "Copied" : "Copy") {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(way.text, forType: .string)
+              copied = way.name
+            }
+            .controlSize(.small)
+            .accessibilityLabel("Copy the setup for \(way.name)")
+          } label: {
+            Text(way.name)
+            Text(way.text).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+          }
+        }
+        ForEach(door.guests) { guest in
+          LabeledContent {
+            Button("End") { door.dismiss(guest) }.controlSize(.small)
+          } label: {
+            Text(guest.name)
+            Text(guest.apps.isEmpty && !guest.mayBrowse ? "Allowed until it closes" : "May use " + (guest.apps.sorted() + (guest.mayBrowse ? ["the browser"] : [])).joined(separator: ", ") + " until it closes")
+          }
+        }
+      }
+    } header: {
+      Text("Coding agents")
+    } footer: {
+      if door.isOpen {
+        Text("Run the command for yours once. Each new one asks you first, then before each app, and always before anything serious. What it sees goes to its own AI provider.")
+          .foregroundStyle(.secondary)
+      }
+    }
+  }
+}
+
 /// Everything Windwake keeps for later, to look at and to end.
 private struct SavedPage: View {
   let kept: KeptRequests
   let miniApps: MiniApps
+  let recorder: Recorder
+  @State private var newName = ""
+  @State private var problem = ""
 
   var body: some View {
+    Section {
+      LabeledContent {
+        HStack(spacing: 8) {
+          if recorder.isOn {
+            Button("Done") { recorder.finish() }
+            Button("Cancel") { recorder.cancel() }
+          } else {
+            TextField("Name", text: $newName, prompt: Text("Weekly report"))
+              .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 150).onSubmit(record)
+            Button("Show it", action: record).disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+          }
+        }
+        .controlSize(.small)
+      } label: {
+        Text(recorder.isOn ? "Watching: \(recorder.name)" : "Teach by doing")
+        Text(problem.isEmpty ? "Give it a name and do it once. Then say the name and Windwake does it." : problem)
+      }
+    }
     if !kept.watches.isEmpty {
       Section("Watching now") {
         ForEach(kept.watches) { watch in
@@ -363,12 +481,26 @@ private struct SavedPage: View {
           Text("“Tell me when the download is done”")
           Text("“In the background, find the cheapest flight to Lisbon”")
           Text("“Make me a tip calculator”")
+          Text("“Watch me and learn this as weekly report”")
         }
         .foregroundStyle(.secondary)
       }
     } else {
       Section {
         ForEach(kept.list.items) { item in
+          if let steps = item.order.taught {
+            DisclosureGroup {
+              ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                LabeledContent {
+                  Button("Remove") { kept.removeStep(index, of: item.id) }.controlSize(.small)
+                } label: {
+                  Text("\(index + 1). \(step.title)")
+                }
+              }
+            } label: {
+              Text("What you showed: \(steps.count) step\(steps.count == 1 ? "" : "s")").foregroundStyle(.secondary)
+            }
+          }
           LabeledContent {
             HStack(spacing: 8) {
               if !item.order.isReminder {
@@ -392,5 +524,14 @@ private struct SavedPage: View {
           .foregroundStyle(.secondary)
       }
     }
+  }
+
+  private func record() {
+    let name = newName.trimmingCharacters(in: .whitespaces)
+    guard !name.isEmpty else { return }
+    do {
+      try recorder.start(name, in: nil)
+      (newName, problem) = ("", "")
+    } catch { problem = error.localizedDescription }
   }
 }

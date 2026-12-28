@@ -61,6 +61,7 @@ import OpenfallCore
   @ObservationIgnored var brain: () -> (any AgentBrain)? = { nil }
   @ObservationIgnored var approvals: () -> Approvals = { .all }
   @ObservationIgnored var onStandingApproval: (StandingApproval) -> Void = { _ in }
+  @ObservationIgnored var goOnToday: () -> Void = {}
   /// It is over, or waits for the user.
   @ObservationIgnored var onNews: (Item) -> Void = { _ in }
   @ObservationIgnored var onEmpty: () -> Void = {}
@@ -76,6 +77,7 @@ import OpenfallCore
     guard let loop = item.loop else { return "" }
     loop.approvals = { [weak self] in self?.approvals() ?? .all }
     loop.onStandingApproval = { [weak self] in self?.onStandingApproval($0) }
+    loop.goOnToday = { [weak self] in self?.goOnToday() }
     loop.onChange = { [weak self, weak item] _ in
       guard let self, let item else { return }
       // It is paused while the user has the page, and they know.
