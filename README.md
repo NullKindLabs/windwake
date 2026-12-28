@@ -110,7 +110,7 @@ Real macOS 26 screenshots of **Windwake** (Airflow dark UI and Highwind Ice icon
 
 1. Download **`Windwake-0.0.1-arm64.dmg`** (or the matching release version) from [Releases](https://github.com/NullKindLabs/openfall/releases/latest).
 2. Open it and drag **Windwake** into **Applications**.
-3. Open Windwake. Unsigned/local builds are **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
+3. Open Windwake. Builds are **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
 4. Grant **Accessibility** access for tasks, and **Microphone** access only if you want voice.
 5. Configure your AI provider in Settings (see [Provider setup](#provider-setup)).
 
@@ -209,7 +209,7 @@ scripts/build-app.sh         # .build/Windwake.app (executable: Contents/MacOS/O
 scripts/build-dmg.sh         # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
-Set `VERSION` for a specific build (for example, `VERSION=0.0.2 scripts/build-app.sh && VERSION=0.0.2 scripts/build-dmg.sh`) and `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt`. `.github/workflows/ci.yml` runs the static privacy audit on Linux and the offline checks + DMG build on an Apple silicon `macos-26` runner. Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish `Windwake-<version>-arm64.dmg` and `SHA256SUMS.txt` (manual `workflow_dispatch` builds `0.0.1-dev` without publishing).
+Set `VERSION` for a specific build (for example, `VERSION=0.0.2 scripts/build-app.sh && VERSION=0.0.2 scripts/build-dmg.sh`) and `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt`. `.github/workflows/ci.yml` runs the static privacy audit on Linux and the offline checks + DMG build on an Apple silicon `macos-26` runner. Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish `Windwake-<version>-arm64.dmg` and `SHA256SUMS.txt` (manual `workflow_dispatch` builds `0.0.1-dev` without publishing). Release builds are signed with the project's free self-signed certificate, so permissions and the saved login survive updates; pull-request builds are ad hoc.
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development checks, privacy architecture, upgrade identity details, and the macOS release gate.
 
