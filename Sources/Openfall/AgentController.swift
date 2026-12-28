@@ -8,11 +8,15 @@ import SwiftUI
   @ObservationIgnored let capture = ScreenCaptureController()
   @ObservationIgnored let loop: AgentLoop
   @ObservationIgnored private var monitor: Any?
+  @ObservationIgnored private var takeover = UserTakeoverDetector()
+  @ObservationIgnored private var isWaitingForUser = false
   @ObservationIgnored private var fromBar = false
   /// Where the task was started, to come back to.
   @ObservationIgnored private weak var origin: NSWindow?
   /// Told about every change, after this controller.
   @ObservationIgnored var onChange: ((AgentLoop.State) -> Void)?
+  /// Told about session-level changes (steering, pause/resume, plan discard, dedupe, state).
+  @ObservationIgnored var onSessionChange: ((AgentSessionSnapshot) -> Void)?
   /// Told about truthful observation status updates from `DesktopWorld.onStatus`.
   @ObservationIgnored var onObservationStatus: ((String) -> Void)?
   /// Live observation status emitted by `DesktopWorld.onStatus` (empty when idle).
@@ -22,11 +26,19 @@ import SwiftUI
   /// Currently active run's immutable model selection and account, for disconnect cancellation.
   @ObservationIgnored private(set) var activeSelection: ModelSelection?
   var activeAccount: ProviderAccountRef? { activeSelection?.account }
+  /// Coherent read-only snapshot of the underlying agent session for QuickBar/AppModel wiring.
+  var sessionSnapshot: AgentSessionSnapshot { loop.sessionSnapshot }
+  /// Real interactive session UUID (distinct from `loop.activeTaskID`).
+  var activeSessionID: UUID? { loop.activeSessionID }
+  var isActive: Bool { loop.state.isActive }
+  var isPaused: Bool { loop.isPaused }
 
   init() {
     loop = AgentLoop(world: world)
     loop.captureHook = capture
+    world.pointer = .shared
     loop.onChange = { [weak self] in self?.changed($0) }
+    loop.onSessionChange = { [weak self] in self?.onSessionChange?($0) }
     capture.onConsentDismissed = { [weak self] requestID in
       _ = self?.loop.resolveVisualConsent(id: requestID, approved: false)
     }
@@ -40,15 +52,35 @@ import SwiftUI
     }
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-    ) { [world, capture] _ in
+    ) { [weak self, world, capture] _ in
       MainActor.assumeIsolated {
+        self?.endActiveVisualSession(reason: "Windwake is quitting.")
         capture.emergencyStop(reason: "Windwake is quitting.")
         world.restore()
       }
     }
   }
+
+  /// Ends the active interactive visual session. Idempotent; stale ids are ignored by capture.
+  func endActiveVisualSession(reason: String = "Session ended.") {
+    if let sessionID = activeSessionID {
+      capture.endVisualSession(id: sessionID)
+      loop.endSession(id: sessionID, reason: reason)
+    } else if let captureSessionID = capture.activeSessionID {
+      capture.endVisualSession(id: captureSessionID)
+    }
+  }
+
+  /// Expires all visual consent bound to the previous provider/account/model selection.
+  func handleProviderSelectionChange(to selection: ModelSelection?) {
+    _ = capture.handleProviderSelectionChange(to: selection)
+    capture.invalidateVisualConsentAfterProviderSelectionChange()
+  }
   #if DEBUG
-    init(loop: AgentLoop) { self.loop = loop }
+    init(loop: AgentLoop) {
+      self.loop = loop
+      loop.onSessionChange = { [weak self] in self?.onSessionChange?($0) }
+    }
   #endif
 
   @ObservationIgnored private(set) var panel: NSPanel?
@@ -59,7 +91,8 @@ import SwiftUI
   func start(
     goal: String, target: String, selection: ModelSelection,
     credentialProvider: @escaping @Sendable () async throws -> ProviderCredential,
-    fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook()
+    fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook(),
+    isHearing: Bool = false, already: [String] = []
   ) -> String? {
     guard AXIsProcessTrusted() else {
       _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -71,6 +104,8 @@ import SwiftUI
     if usesTarget, !AgentPolicy.isBlocked(app: target) { named.append(target) }
     self.fromBar = fromBar
     self.activeSelection = selection
+    let sessionID = (fromBar ? loop.activeSessionID : nil) ?? loop.beginSession()
+    capture.beginVisualSession(id: sessionID)
     origin = NSApp.keyWindow
     let match = sites.match(goal)
     let namedBrowser = named.lazy.compactMap { Desktop.apps[$0] }.first(where: ScreenReader.isBrowser)
@@ -83,35 +118,182 @@ import SwiftUI
       goal: goal, granted: named,
       brain: ProviderBrain(selection: selection, credentialProvider: credentialProvider),
       // Other sites only distract once the right one is open.
-      sites: match.best.map { [$0] } ?? match.close, opening: match.best)
+      // What the bar already opened is not opened again.
+      sites: match.best.map { [$0] } ?? match.close, opening: already.isEmpty ? match.best : nil,
+      isHearing: isHearing, already: already)
     capture.beginTask(
       taskID: loop.activeTaskID,
       targetAppName: usesTarget || named.contains(target) ? target : named.first,
       allowedApps: Set(named)
     )
-    monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    takeover.begin(at: ProcessInfo.processInfo.systemUptime)
+    // Global monitors do not hear events sent to Windwake itself, so its own card and bar can be
+    // used without taking control.
+    monitor = NSEvent.addGlobalMonitorForEvents(
+      matching: [
+        .keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown,
+        .rightMouseDown, .otherMouseDown, .scrollWheel,
+      ]
+    ) { [weak self] event in
       let isOwn = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DesktopWorld.eventTag
-      guard event.keyCode == 53, !isOwn else { return }
-      Task { @MainActor in
-        self?.capture.emergencyStop(reason: "Stopped with Esc.")
-        self?.loop.stop("Stopped with Esc.")
+      let input: UserTakeoverDetector.Input
+      switch event.type {
+      case .keyDown: input = .key(isEscape: event.keyCode == 53)
+      case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
+        input = .pointerMoved(distance: hypot(event.deltaX, event.deltaY))
+      case .scrollWheel: input = .scroll(isMomentum: !event.momentumPhase.isEmpty)
+      default: input = .click
       }
+      let time = event.timestamp
+      // Monitors are called on the main thread; waiting for a task here would let one more click out.
+      MainActor.assumeIsolated { self?.userDid(input, isOwn: isOwn, at: time) }
     }
     // A request from the bar is followed in the bar.
     if !fromBar { float() }
     return nil
   }
 
+  /// More of a request that is still being said, for the task that began with its first words.
+  func hear(_ goal: String, isComplete: Bool, isCorrected: Bool, sites: SiteBook) -> Bool {
+    let match = sites.match(goal)
+    return loop.hear(
+      goal, isComplete: isComplete, isCorrected: isCorrected,
+      granted: AgentPolicy.appsNamed(in: goal, installed: Array(Desktop.apps.keys)),
+      sites: match.best.map { [$0] } ?? match.close)
+  }
+
+  /// Esc stops the task. Any other real use of the mouse or keyboard hands the Mac back.
+  private func userDid(_ input: UserTakeoverDetector.Input, isOwn: Bool, at time: Double) {
+    if input == .key(isEscape: true), !isOwn {
+      // Stopping removes the monitor that is calling, so let it return first.
+      Task { self.stop("Stopped with Esc.") }
+      return
+    }
+    // The pointer alone is only on its way to the card.
+    if !isOwn, input == .click || input == .scroll(isMomentum: false) || input == .key(isEscape: false) {
+      loop.noteUserInput()
+    }
+    guard takeover.register(input, isOwn: isOwn, at: time) else { return }
+    loop.yieldToUser()
+  }
+
+  /// Appends a complete follow-up clause to the active session without dropping pending approvals or questions.
+  @discardableResult
+  func appendClause(
+    _ text: String,
+    id: UUID = UUID(),
+    source: AgentInputSource = .typed,
+    requireCompleteClause: Bool? = nil
+  ) -> AgentCommandResult {
+    steer(
+      text,
+      kind: .appendClause,
+      id: id,
+      source: source,
+      requireCompleteClause: requireCompleteClause
+    )
+  }
+
+  /// Applies a mid-task correction: interrupts in-flight planning, drops stale queued steps,
+  /// invalidates any stale unexecuted action confirmation (never visual consent), and re-plans.
+  @discardableResult
+  func correct(
+    _ text: String,
+    id: UUID = UUID(),
+    source: AgentInputSource = .typed,
+    requireCompleteClause: Bool? = nil
+  ) -> AgentCommandResult {
+    steer(
+      text,
+      kind: .correction,
+      id: id,
+      source: source,
+      requireCompleteClause: requireCompleteClause
+    )
+  }
+
+  /// Submits a validated mid-task steering directive to the active session.
+  /// Non-blocked apps explicitly named in `text` are passed through to `AgentLoop`.
+  @discardableResult
+  func steer(
+    _ text: String,
+    kind: AgentSteerKind,
+    id: UUID = UUID(),
+    source: AgentInputSource = .typed,
+    requireCompleteClause: Bool? = nil
+  ) -> AgentCommandResult {
+    let named = AgentPolicy.appsNamed(in: text, installed: Array(Desktop.apps.keys))
+    let result = loop.steer(
+      text,
+      kind: kind,
+      id: id,
+      source: source,
+      requireCompleteClause: requireCompleteClause,
+      grantedApps: named
+    )
+    // A new instruction to a paused task means that it should go on with it.
+    if case .accepted = result, loop.isPaused { resume() }
+    return result
+  }
+
+  /// Pauses the active session at the next safe boundary without discarding pending approvals/questions.
+  @discardableResult
+  func pause(_ reason: String = "Paused by user.") -> Bool {
+    loop.pause(reason)
+  }
+
+  /// Resumes a paused session without auto-approving or discarding pending approvals/questions.
+  @discardableResult
+  func resume() -> Bool {
+    takeover.begin(at: ProcessInfo.processInfo.systemUptime)
+    return loop.resume()
+  }
+
+  /// Stops the active session immediately, ends its visual session, and halts screen capture.
+  func stop(_ reason: String = "Stopped.") {
+    endActiveVisualSession(reason: reason)
+    capture.emergencyStop(reason: reason)
+    loop.stop(reason)
+  }
+
+  /// Resolves the active action confirmation at most once when `id` matches.
+  @discardableResult
+  func respond(id: UUID, approved: Bool) -> Bool {
+    loop.respond(id: id, approved: approved)
+  }
+
+  /// Answers the active non-visual question at most once when `id` matches.
+  @discardableResult
+  func answer(id: UUID, text: String) -> Bool {
+    loop.answer(id: id, text: text)
+  }
+
+  /// Resolves the active visual consent prompt at most once when `id` matches (or omits `id`).
+  @discardableResult
+  func resolveVisualConsent(id: UUID? = nil, approved: Bool) -> Bool {
+    loop.resolveVisualConsent(id: id, approved: approved)
+  }
+
   /// Stops the active task and revokes visual consent for the disconnected account.
   func stopIfUsing(account: ProviderAccountRef, reason: String) {
     capture.revokeConsent(for: account)
     guard loop.state.isActive, activeAccount == account else { return }
+    endActiveVisualSession(reason: reason)
     capture.emergencyStop(reason: reason)
     loop.stop(reason)
   }
 
   private func changed(_ state: AgentLoop.State) {
+    switch state {
+    case .confirming, .asking: isWaitingForUser = true
+    default:
+      // The pointer still leaves the button that was just pressed.
+      if isWaitingForUser { takeover.begin(at: ProcessInfo.processInfo.systemUptime) }
+      isWaitingForUser = false
+    }
     if state == .idle {
+      endActiveVisualSession(reason: "Session reset.")
       clearObservationStatus()
       closePanel()
     } else if !state.isActive {
@@ -133,6 +315,12 @@ import SwiftUI
   }
 
   private func finish() {
+    // A successful Quick Bar turn can be followed by another in the same visible session.
+    if case .finished = loop.state, fromBar {
+      // QuickBar.agentChanged closes the session if the overlay was dismissed.
+    } else {
+      endActiveVisualSession(reason: "Task ended.")
+    }
     capture.emergencyStop(reason: "Task ended.")
     world.end()
     activeSelection = nil
@@ -171,6 +359,7 @@ import SwiftUI
       rootView: AgentCard(
         loop: loop,
         isListening: isListening,
+        onResume: { [weak self] in self?.resume() },
         observationStatus: { [weak self] in self?.observationStatus ?? "" }
       )
       .frame(width: size.width)

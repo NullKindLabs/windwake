@@ -6,8 +6,10 @@ import SwiftUI
 /// structured approval details, question prompt, result, or honest error/cancel with retry.
 struct AgentCard: View {
   let loop: AgentLoop
+  var sessionSnapshot: AgentSessionSnapshot? = nil
   var isCard = true
   var isListening: () -> Bool = { false }
+  var onResume: (() -> Void)?
   var observationStatus: () -> String = { "" }
   var onRetry: (() -> Void)?
   var onReviewVisualConsent: (() -> Void)?
@@ -26,7 +28,9 @@ struct AgentCard: View {
   @FocusState private var isReplying: Bool
 
   private var runOrigin: TaskOrigin { origin() }
-  private var phase: TaskPhase { TaskPhase.from(loop: loop, origin: runOrigin) }
+  private var phase: TaskPhase {
+    TaskPhase.from(loop: loop, origin: runOrigin, sessionSnapshot: sessionSnapshot)
+  }
   private var failureDiagnostics: FailureDiagnostics? {
     guard case .failed(let reason, let resolvedOrigin) = phase else { return nil }
     return FailureDiagnostics.classify(
@@ -95,6 +99,7 @@ struct AgentCard: View {
             .foregroundStyle(Look.quiet)
             .lineLimit(1)
             .truncationMode(.middle)
+            .accessibilityLabel(statusSubtitleAccessibility)
           if !loop.log.isEmpty {
             Button(showsSteps ? "Hide steps" : loop.log.count == 1 ? "1 step" : "\(loop.log.count) steps") {
               showsSteps.toggle()
@@ -110,6 +115,17 @@ struct AgentCard: View {
       Spacer(minLength: 0)
       HStack(spacing: 6) {
         if loop.state.isActive {
+          if loop.isPaused {
+            Button {
+              if let onResume { onResume() } else { loop.resume() }
+            } label: {
+              Label("Resume", systemImage: "play.fill")
+            }
+            .buttonStyle(WordButton(isMain: true))
+            .accessibilityLabel("Resume task")
+            .help("Let Windwake go on with this task")
+            .testButton("Agent Resume")
+          }
           Button {
             loop.stop("Stopped by user.")
           } label: {
@@ -153,36 +169,81 @@ struct AgentCard: View {
     }
   }
 
+  private var liveStatus: String {
+    FailureDiagnostics.sanitize(observationStatus(), maxLength: 220)
+  }
+
   private var statusSubtitle: String {
-    let liveStatus = observationStatus().trimmingCharacters(in: .whitespacesAndNewlines)
-    return switch phase {
-    case .idle: ""
-    case .startingMic: "Starting microphone on this Mac"
-    case .typing: "Drafting"
-    case .listening: "Microphone live"
-    case .transcribing: "Local processing on this Mac"
+    let live = liveStatus
+    switch phase {
+    case .idle:
+      return ""
+    case .startingMic:
+      return "Starting microphone on this Mac"
+    case .typing:
+      return "Drafting"
+    case .listening:
+      return "Microphone live"
+    case .transcribing:
+      return "Local processing on this Mac"
     case .preparing(_, let prepOrigin):
-      if !liveStatus.isEmpty {
-        liveStatus
-      } else if case .remoteProvider(let name) = prepOrigin, let name, !name.isEmpty {
-        "Waiting for \(name) response"
+      if !live.isEmpty {
+        return live
       } else {
-        "Remote request · waiting for next step"
+        let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
+        return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+          .statusText
+      }
+    case .authorizing(let prepOrigin), .awaitingProvider(let prepOrigin):
+      if !live.isEmpty {
+        return live
+      } else {
+        let origin = prepOrigin == .unknown ? runOrigin : prepOrigin
+        return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+          .statusText
+      }
+    case .paused(let reason, let waitingForUser):
+      if waitingForUser {
+        return "Paused until you respond"
+      } else {
+        return reason.isEmpty ? "Paused" : "Paused · \(reason)"
       }
     case .acting(let target, let detail, _):
-      if !liveStatus.isEmpty {
-        liveStatus
+      if !live.isEmpty {
+        return live
       } else if let target, !detail.lowercased().contains(target.lowercased()) {
-        "\(target) · \(detail)"
+        return "\(target) · \(detail)"
       } else {
-        detail
+        return detail
       }
-    case .needsApproval: "Paused until you approve or decline"
-    case .needsInput: "Paused until you answer"
-    case .completed: "Result returned"
-    case .cancelled: "No further actions"
-    case .failed: failureDiagnostics?.category.subtitle ?? "Task stopped with an error"
+    case .needsApproval:
+      return "Paused until you approve or decline"
+    case .needsInput:
+      return "Paused until you answer"
+    case .completed:
+      return "Result returned"
+    case .cancelled:
+      return "No further actions"
+    case .failed:
+      return failureDiagnostics?.category.subtitle ?? "Task stopped with an error"
     }
+  }
+
+  private var statusSubtitleAccessibility: String {
+    switch phase {
+    case .preparing, .authorizing, .awaitingProvider:
+      if liveStatus.isEmpty {
+        let origin = phase.origin == .unknown ? runOrigin : phase.origin
+        return TaskPhase.providerWait(loop: loop, sessionSnapshot: sessionSnapshot, origin: origin)
+          .accessibilityLabel
+      }
+    case .paused(let reason, let waitingForUser):
+      return waitingForUser
+        ? "Paused until you respond." : (reason.isEmpty ? "Paused." : "Paused. \(reason)")
+    default:
+      break
+    }
+    return statusSubtitle
   }
 
   // MARK: Steps
@@ -363,10 +424,28 @@ struct AgentCard: View {
       .accessibilityLabel(approvalSpokenLabel(details))
 
       HStack(spacing: 8) {
-        Text("Nothing runs until you choose")
-          .font(Look.ours(11))
-          .foregroundStyle(Look.quiet)
+        if let offer = loop.approvalOffer, offer.approval.kind != .paying {
+          let what = offer.approval.kind.title
+          let label = offer.canLast ? "Always allow \(what)" : "Allow \(what) for this task"
+          Button(label) {
+            guard case .confirming = loop.state else { return }
+            loop.allow(offer.canLast ? .always : .task)
+          }
+          .buttonStyle(.plain)
+          .font(Look.ours(12, .medium))
+          .foregroundStyle(Look.falls)
           .lineLimit(1)
+          .truncationMode(.tail)
+          .help(
+            offer.canLast
+              ? "Stops asking about \(what) in \(offer.approval.app). Undo it in Settings → Permissions."
+              : "Stops asking about \(what) in \(offer.approval.app) until this task ends.")
+          .accessibilityHint(
+            offer.canLast
+              ? "Performs this step, and stops asking about \(what) in \(offer.approval.app)."
+              : "Performs this step, and stops asking about \(what) until this task ends.")
+          .testButton("Agent Always Allow")
+        }
         Spacer(minLength: 6)
         Button("Don’t allow") {
           guard case .confirming = loop.state else { return }

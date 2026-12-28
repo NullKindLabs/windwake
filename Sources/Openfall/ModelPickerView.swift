@@ -5,6 +5,8 @@ import SwiftUI
 struct ModelPickerView: View {
   @Bindable var providers: ProviderController
   var isTaskRunning = false
+  /// Off where the page already shows them.
+  var showsKeychainNotices = true
   var onSelected: (() -> Void)?
 
   @State private var query = ""
@@ -19,6 +21,9 @@ struct ModelPickerView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       header
+      if showsKeychainNotices {
+        ForEach(providers.activeKeychainNotices) { KeychainNoticeCard(notice: $0, providers: providers) }
+      }
       if let missingID = providers.missingPreviousModelID {
         missingModelBanner(missingID)
       }

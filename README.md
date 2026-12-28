@@ -40,6 +40,8 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - Optional **Screenshot**, **Live**, and **Adaptive** modes via native **ScreenCaptureKit** with target selection (window, app, or display), exclusions, visible **Stop** status, and immediate **Esc** teardown
 - Optional local-only MP4 replay recording (off by default, **no audio**, never uploaded)
 - Shows truthful observation status (for example, *“Reading Finder controls”* or *“Live capture · Brave Browser window · Audio off”*)
+- Looks through a whole page by itself: long lists, side-scrolling strips and tags that are cut off
+- Opens **any** app on your Mac by the name you use for it
 - Verifies every target control (owner PID, role, enabled state, label) before acting, and refuses password fields
 - Stops cleanly or falls back safely when context is insufficient, permissions are denied, or vision support is unavailable
 - Stops after 30 steps, repeated failures, `Esc`, or when you say **“stop”**
@@ -50,6 +52,8 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 ### Voice, or just type
 - **⌥Space** opens the bar over any app, including full-screen Spaces
 - Simple local commands (apps, known sites, web searches) work **without cloud setup**
+- They run **while you are still talking**: “open Brave and then go to Wikipedia and then search for cricket”
+- A second pointer shows where Windwake clicks and types (Settings → General)
 - Tasks run step by step with visible status, approvals, and **Stop**
 - Speech transcription runs locally and independently of reasoning and desktop observation
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
@@ -69,7 +73,7 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 <td width="50%" valign="top">
 
 ### Firm limits in code
-- Paying always asks; sending, deleting and running ask unless your request said so
+- Paying always asks; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
 - Password fields (`AXSecureTextField`), password managers, terminals and System Settings are **off limits**
 - Policy rules live in `AgentPolicy`, not in the model prompt
 - Untrusted page text is separated inside `SCREEN … (end of SCREEN)`
@@ -110,7 +114,7 @@ Real macOS 26 screenshots of **Windwake** (Airflow dark UI and Highwind Ice icon
 
 1. Download **`Windwake-0.0.4-arm64.dmg`** (or the matching release version) from [Releases](https://github.com/NullKindLabs/windwake/releases/latest).
 2. Open it and drag **Windwake** into **Applications**.
-3. Open Windwake. Unsigned/local builds are **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
+3. Open Windwake. Builds are **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
 4. Grant **Accessibility** access for tasks, and **Microphone** access only if you want voice.
 5. Configure your AI provider in Settings (see [Provider setup](#provider-setup)).
 
@@ -155,7 +159,7 @@ Screen Recording is never requested in the default **Accessibility** mode.
 **Not all processing is local.** Speech transcription and desktop control happen on this Mac, while longer AI tasks send text context to your chosen AI provider:
 
 - **Audio stays on this Mac.** Spoken requests are transcribed locally and raw audio is never sent to your reasoning provider.
-- **Task text leaves this Mac for AI tasks.** Your request, step history, and the readable text and control names of apps granted to the task are sent to your configured AI provider. For browser pages, **this includes off-screen page text**: short pages are sent whole, and pages over 18,000 characters pivot to the in-view portion with `(more above, scroll up to see it)` / `(more below, scroll to see it)` markers.
+- **Task text leaves this Mac for AI tasks.** Your request, step history, and the readable text and control names of apps granted to the task are sent to your configured AI provider. For browser pages, **this includes off-screen page text**: short pages are sent whole, and pages over 18,000 characters pivot to the in-view portion with `(more above, scroll up to see it)` / `(more below, scroll to see it)` markers, plus up to 25 lines from the rest that match your request. If a task asks for an app that is not found, the names of your installed apps are sent so that the right one can be picked.
 - **Browser history is read in place, read-only, and never copied.** For longer tasks, up to five matching page titles and addresses go to your AI provider **without query or fragment**. You can turn this off in Settings.
 - **Never sent without explicit authorization:** password field values (`AXSecureTextField`), contents of ungranted apps, contents of blocked apps (terminals, password managers, System Settings, Keychain Access, Windwake itself), raw audio, or recorded replay video. Video files are **never** uploaded.
 - **Opt-in screen capture (`Accessibility`, `Screenshot`, `Live`, `Adaptive`):** Accessibility stays the default with zero Screen Recording prompt and zero image payloads. In Screenshot, Live, or Adaptive mode, ScreenCaptureKit captures only your chosen window/app/display with mandatory exclusions, bounded local change detection, **no audio**, and immediate teardown on Stop/Esc/end/error. Still frames leave this Mac **only** after explicit remote visual consent and only when the selected provider model explicitly advertises vision support in its catalog. Optional MP4 replay recording is off by default and stored privately on this Mac (`0700`/`0600`) for local replay only.
@@ -209,7 +213,7 @@ scripts/build-app.sh         # .build/Windwake.app (executable: Contents/MacOS/O
 scripts/build-dmg.sh         # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
-Set `VERSION` for a specific build (for example, `VERSION=0.0.4 scripts/build-app.sh && VERSION=0.0.4 scripts/build-dmg.sh`) and `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt`. `.github/workflows/ci.yml` runs the static privacy audit on Linux and the offline checks + DMG build on an Apple silicon `macos-26` runner. Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish `Windwake-<version>-arm64.dmg` and `SHA256SUMS.txt` (manual `workflow_dispatch` builds `0.0.1-dev` without publishing).
+Set `VERSION` for a specific build (for example, `VERSION=0.0.4 scripts/build-app.sh && VERSION=0.0.4 scripts/build-dmg.sh`) and `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt`. `.github/workflows/ci.yml` runs the static privacy audit on Linux and the offline checks + DMG build on an Apple silicon `macos-26` runner. Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish `Windwake-<version>-arm64.dmg` and `SHA256SUMS.txt` (manual `workflow_dispatch` builds `0.0.1-dev` without publishing). Release builds are signed with the project's free self-signed certificate, so permissions and the saved login survive updates; pull-request builds are ad hoc.
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development checks, privacy architecture, upgrade identity details, and the macOS release gate.
 

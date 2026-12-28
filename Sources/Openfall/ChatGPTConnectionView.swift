@@ -4,6 +4,8 @@ import SwiftUI
 /// Connect, consent explanation, account switcher, reconnect, and disconnect UI for Sign in with ChatGPT.
 struct ChatGPTConnectionView: View {
   @Bindable var providers: ProviderController
+  /// Off where the page already shows them.
+  var showsKeychainNotices = true
   @State private var acknowledgedConsent = false
 
   var body: some View {
@@ -12,6 +14,10 @@ struct ChatGPTConnectionView: View {
         connectedCard(profile)
       } else {
         consentCard
+      }
+
+      if showsKeychainNotices {
+        ForEach(providers.chatGPTKeychainNotices) { KeychainNoticeCard(notice: $0, providers: providers) }
       }
 
       if let status = providers.chatGPTStatus, !status.isEmpty {
@@ -77,7 +83,8 @@ struct ChatGPTConnectionView: View {
   }
 
   private func connectedCard(_ profile: SIWCProfile) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let hasKeychainIssue = providers.hasChatGPTKeychainIssue(for: profile.id)
+    return VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .top, spacing: 8) {
         Image(
           systemName: profile.canUsePlan
@@ -93,7 +100,9 @@ struct ChatGPTConnectionView: View {
           Text(
             [
               profile.accountRef.planLabel,
-              profile.isSignedIn ? "Tokens in Keychain" : "Registration saved",
+              hasKeychainIssue
+                ? (profile.isSignedIn ? "Saved login is locked" : "Signed out")
+                : (profile.isSignedIn ? "Signed in" : "Registration saved"),
               profile.shortClientLabel,
             ].compactMap { $0 }.joined(separator: " · ")
           )

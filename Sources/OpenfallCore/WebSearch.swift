@@ -40,6 +40,9 @@ public enum WebSearch {
     return url
   }
 
+  /// The words of a search, checked and ready for an address.
+  static func encoded(_ query: String) throws -> String { percentEncode(try validatedQuery(query)) }
+
   private static func percentEncode(_ value: String) -> String {
     let hex = Array("0123456789ABCDEF".utf8)
     var output: [UInt8] = []

@@ -107,7 +107,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build/speech-bundle
-          key: macos-arm64-speech-${{ hashFiles('scripts/build-speech-helper.sh', 'scripts/verify-speech-bundle.sh') }}
+          key: macos-arm64-speech-${{ hashFiles('scripts/build-speech-helper.sh', 'scripts/verify-speech-bundle.sh', 'scripts/patches/*') }}
 
       - name: Build and verify pinned Afterquill and Parakeet speech bundle (transcription-only)
         if: steps.speech-cache.outputs.cache-hit != 'true'
@@ -115,6 +115,13 @@ jobs:
           set -euo pipefail
           ./scripts/build-speech-helper.sh --out .build/speech-bundle
           ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64 --require-parakeet
+
+      # Only this step reads the signing secrets. Pull-request CI has none.
+      - name: Load the signing certificate
+        env:
+          WINDWAKE_SIGN_P12: ${{ secrets.WINDWAKE_SIGN_P12 }}
+          WINDWAKE_SIGN_PASSWORD: ${{ secrets.WINDWAKE_SIGN_PASSWORD }}
+        run: ./scripts/ci/import-signing.sh
 
       - name: Build release app, DMG and SHA256SUMS.txt
         env:
@@ -125,7 +132,15 @@ jobs:
           set -euo pipefail
           ./scripts/build-app.sh
           ./scripts/check-speech-bundle-smoke.sh --bundle .build/Windwake.app/Contents/Resources/speech --expected-arch arm64 --require-parakeet
+          if [ -n "${WINDWAKE_SIGN_IDENTITY:-}" ]; then
+            codesign --verify --strict -R "=identifier \"app.openfall.desktop\" and certificate leaf = H\"$WINDWAKE_SIGN_IDENTITY\"" .build/Windwake.app
+          fi
           ./scripts/build-dmg.sh
+
+      - name: Remove the signing certificate
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/windwake-signing.keychain-db" 2>/dev/null || true
 
       - name: Verify DMG and SHA256SUMS.txt
         env:
@@ -144,7 +159,7 @@ jobs:
           hdiutil verify "$expected"
           ls -lh
 
-      - name: Upload unsigned arm64 DMG and SHA256SUMS.txt
+      - name: Upload arm64 DMG (not notarized) and SHA256SUMS.txt
         uses: actions/upload-artifact@v4
         with:
           name: windwake-macos

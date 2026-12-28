@@ -8,6 +8,9 @@ enum InstalledApps {
     let bundleID: String
     let url: URL
     let container: URL
+    /// What else it is called: its other bundle name, and the name of its file, which Finder and the
+    /// Dock show.
+    let aliases: [String]
   }
 
   struct Catalog: Sendable {
@@ -28,8 +31,35 @@ enum InstalledApps {
     "Calculator": "com.apple.calculator",
   ]
 
-  static let catalog: Catalog = discover()
-  static let apps: [String: String] = catalog.apps
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var current: (catalog: Catalog, dates: [Date])?
+
+  static var catalog: Catalog {
+    lock.withLock {
+      if let current { return current.catalog }
+      let dates = folderDates()
+      let catalog = discover()
+      current = (catalog, dates)
+      return catalog
+    }
+  }
+  static var apps: [String: String] { catalog.apps }
+
+  /// Reads the folders again when an app was added, removed or renamed since. True when it did.
+  @discardableResult static func refresh() -> Bool {
+    lock.withLock {
+      let dates = folderDates()
+      guard current?.dates != dates else { return false }
+      current = (discover(), dates)
+      return true
+    }
+  }
+  private static func folderDates() -> [Date] {
+    searchRoots.flatMap(containers).map {
+      (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date
+        ?? .distantPast
+    }
+  }
 
   private static let openfallBundleID = "app.openfall.desktop"
   private static let selfNames = ["Openfall", "Windwake"]
@@ -44,10 +74,13 @@ enum InstalledApps {
     ]
   }()
 
-  private static var searchContainers: [URL] {
-    searchRoots.flatMap { root in
-      [root, root.appendingPathComponent("Utilities", isDirectory: true)]
-    }
+  /// A root and the folders right in it: "Utilities", "Chrome Apps", "Adobe Photoshop 2026".
+  private static func containers(in root: URL) -> [URL] {
+    let items =
+      (try? FileManager.default.contentsOfDirectory(
+        at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+    let folders = items.filter { $0.pathExtension.lowercased() != "app" && isRealDirectory($0) }
+    return [root] + folders.sorted { $0.path < $1.path }.prefix(100)
   }
 
   /// Rechecks the exact cached URL and bundle ID immediately before launching it.
@@ -62,7 +95,7 @@ enum InstalledApps {
   private static func discover() -> Catalog {
     var candidates: [Candidate] = []
     for (priority, root) in searchRoots.enumerated() {
-      for container in [root, root.appendingPathComponent("Utilities", isDirectory: true)] {
+      for container in containers(in: root) {
         guard isRealDirectory(container),
           let items = try? FileManager.default.contentsOfDirectory(
             at: container, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
@@ -107,6 +140,13 @@ enum InstalledApps {
     for entry in entries.values {
       apps[entry.name] = entry.bundleID
     }
+    AppNames.register(
+      aliases: entries.mapValues(\.aliases),
+      blocked: Set(
+        entries.values.filter { entry in
+          AgentPolicy.isBlocked(bundleID: entry.bundleID)
+            || entry.aliases.contains(where: AgentPolicy.isBlocked(app:))
+        }.map(\.name)))
     return Catalog(entries: entries, apps: apps)
   }
 
@@ -127,12 +167,16 @@ enum InstalledApps {
       !isOpenfall(url: url, name: name, bundleID: bundleID),
       hasExecutable(at: url, info: info)
     else { return nil }
-    return Entry(name: name, bundleID: bundleID, url: url, container: container)
+    return Entry(
+      name: name, bundleID: bundleID, url: url, container: container,
+      aliases: aliases(of: name, for: url, info: info))
   }
 
   private static func isAllowedContainer(_ container: URL) -> Bool {
-    let path = container.standardizedFileURL.path
-    return searchContainers.contains { $0.standardizedFileURL.path == path }
+    let container = container.standardizedFileURL
+    return searchRoots.map(\.standardizedFileURL.path).contains {
+      $0 == container.path || $0 == container.deletingLastPathComponent().path
+    }
   }
 
   private static func isRealDirectory(_ url: URL) -> Bool {
@@ -169,7 +213,8 @@ enum InstalledApps {
   }
 
   private static func isBackgroundAgent(_ info: [String: Any]) -> Bool {
-    truthy(info["LSUIElement"]) || truthy(info["LSBackgroundOnly"])
+    // An app that lives in the menu bar can still be opened by name.
+    truthy(info["LSBackgroundOnly"])
   }
 
   private static func truthy(_ value: Any?) -> Bool {
@@ -206,6 +251,18 @@ enum InstalledApps {
       url.deletingPathExtension().lastPathComponent
       .trimmingCharacters(in: .whitespacesAndNewlines)
     return isValidName(fallback) ? fallback : nil
+  }
+
+  private static func aliases(of name: String, for url: URL, info: [String: Any]) -> [String] {
+    var result: [String] = []
+    let file = url.deletingPathExtension().lastPathComponent
+    for raw in [file, info["CFBundleDisplayName"] as? String, info["CFBundleName"] as? String] {
+      guard let other = raw?.trimmingCharacters(in: .whitespacesAndNewlines), isValidName(other),
+        other != name, !result.contains(other)
+      else { continue }
+      result.append(other)
+    }
+    return result
   }
 
   private static func isValidName(_ name: String) -> Bool {

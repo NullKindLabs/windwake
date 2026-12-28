@@ -1,0 +1,136 @@
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -1491,6 +1491,85 @@
+ //
+ // see the convert-pt-to-ggml.py script for details
+ //
++// Windwake: weights from an aligned copy of the model file, mapped instead of read. They are then file
++// cache that the system may drop, not memory of this process. Anything unexpected: read as usual.
++#if !defined(_WIN32) && !defined(GGML_BIG_ENDIAN)
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#define WHISPER_MAPPED_WEIGHTS
++#endif
++
++struct whisper_mapped_weights {
++    static constexpr size_t alignment = 32;
++    static bool & refused() { static bool value = false; return value; }
++    // The model file being loaded; null for models that come from memory.
++    static std::ifstream *& file() { static thread_local std::ifstream * value = nullptr; return value; }
++
++    uint8_t * base = nullptr;
++    size_t size = 0;
++    size_t offset = 0;
++    ggml_backend_buffer_t buffer = nullptr;
++
++    void open_for(ggml_backend_buffer_type_t buft) {
++#ifdef WHISPER_MAPPED_WEIGHTS
++        const char * path = getenv("WINDWAKE_MAPPED_MODEL");
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        if (!path || !*path || refused() || !dev) return;
++        ggml_backend_dev_props props;
++        ggml_backend_dev_get_props(dev, &props);
++        if (!props.caps.buffer_from_host_ptr) return;
++        const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++        if (fd < 0) return;
++        struct stat st;
++        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
++            void * at = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++            if (at != MAP_FAILED) {
++                buffer = ggml_backend_dev_buffer_from_host_ptr(dev, at, (size_t) st.st_size, (size_t) st.st_size);
++                if (buffer) {
++                    base = (uint8_t *) at;
++                    size = (size_t) st.st_size;
++                } else {
++                    munmap(at, (size_t) st.st_size);
++                }
++            }
++        }
++        ::close(fd);
++#else
++        GGML_UNUSED(buft);
++#endif
++    }
++
++    // Points the tensor at its place in the copy, once both of its ends are the same as in the model.
++    bool take(ggml_tensor * tensor) {
++        const size_t bytes = ggml_nbytes(tensor);
++        offset = (offset + alignment - 1) / alignment * alignment;
++        if (offset > size || bytes > size - offset) return false;
++        uint8_t * at = base + offset;
++        const size_t edge = std::min<size_t>(32, bytes);
++        uint8_t ends[2][32];
++        std::ifstream & model = *file();
++        model.read((char *) ends[0], edge);
++        model.seekg((std::streamoff) bytes - 2 * (std::streamoff) edge, std::ios::cur);
++        model.read((char *) ends[1], edge);
++        if (!model || memcmp(at, ends[0], edge) != 0 || memcmp(at + bytes - edge, ends[1], edge) != 0) return false;
++        if (ggml_backend_tensor_alloc(buffer, tensor, at) != GGML_STATUS_SUCCESS) return false;
++        offset += bytes;
++        return true;
++    }
++
++    bool refuse() {
++        WHISPER_LOG_WARN("%s: the mapped copy does not match the model; reading it instead\n", __func__);
++        refused() = true;
++        ggml_backend_buffer_free(buffer);
++#ifdef WHISPER_MAPPED_WEIGHTS
++        munmap(base, size);
++#endif
++        return false;
++    }
++};
++
+ static bool whisper_model_load(struct whisper_model_loader * loader, whisper_context & wctx) {
+     WHISPER_LOG_INFO("%s: loading model\n", __func__);
+ 
+@@ -1860,8 +1939,12 @@
+         ggml_free(ctx);
+     }
+ 
++    whisper_mapped_weights mapped;
++    if (whisper_mapped_weights::file() && ctx_map.size() == 1) mapped.open_for(ctx_map.begin()->first);
++    if (mapped.buffer) model.buffers.emplace_back(mapped.buffer);
++
+     // allocate tensors in the backend buffers
+-    for (auto & p : ctx_map) {
++    if (!mapped.buffer) for (auto & p : ctx_map) {
+         ggml_backend_buffer_type_t buft = p.first;
+         ggml_context * ctx = p.second;
+         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+@@ -1944,7 +2027,9 @@
+                 return false;
+             }
+ 
+-            if (ggml_backend_buffer_is_host(tensor->buffer)) {
++            if (mapped.buffer) {
++                if (!mapped.take(tensor)) return mapped.refuse();
++            } else if (ggml_backend_buffer_is_host(tensor->buffer)) {
+                 // for the CPU and Metal backend, we can read directly into the tensor
+                 loader->read(loader->context, tensor->data, ggml_nbytes(tensor));
+                 BYTESWAP_TENSOR(tensor);
+@@ -1963,6 +2048,8 @@
+ 
+         WHISPER_LOG_INFO("%s: model size    = %7.2f MB\n", __func__, total_size/1e6);
+ 
++        if (mapped.buffer && (mapped.offset != mapped.size || model.n_loaded != (int) model.tensors.size())) return mapped.refuse();
++
+         if (model.n_loaded == 0) {
+             WHISPER_LOG_WARN("%s: WARN no tensors loaded from model file - assuming empty model for testing\n", __func__);
+         } else if (model.n_loaded != (int) model.tensors.size()) {
+@@ -3769,7 +3856,13 @@
+         fin->close();
+     };
+ 
++    const bool was_refused = whisper_mapped_weights::refused();
++    whisper_mapped_weights::file() = &fin;
+     auto ctx = whisper_init_with_params_no_state(&loader, params);
++    whisper_mapped_weights::file() = nullptr;
++    if (!ctx && !was_refused && whisper_mapped_weights::refused()) {
++        return whisper_init_from_file_with_params_no_state(path_model, params);
++    }
+ 
+     if (ctx) {
+         ctx->path_model = path_model;

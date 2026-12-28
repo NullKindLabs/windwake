@@ -37,7 +37,11 @@ Core enforcement lives in `Sources/OpenfallCore/ScreenCapture.swift` and `Source
    - If a window exposes zero readable text and zero controls (for example, a canvas or game), `ScreenReader.read` emits an explicit `insufficient Accessibility context` notice instructing the model to ask for guidance or stop instead of guessing coordinates.
    - `DesktopWorld.onStatus` emits truthful status strings such as `Reading Finder controls` or `Reading Brave Browser page text and controls` so UI surfaces can reflect actual observation scope.
    - `DesktopWorld.target(_:on:)` re-verifies owner PID, AX role, non-secure status, enabled state, and title/description/placeholder label before clicking or typing, and `front(_:)` re-verifies `AXIsProcessTrusted()` and matching app/screen state.
-   - `DesktopWorld.click(_:in:)` and `scroll(_:in:)` refuse zero-sized AX geometry before posting events.
+   - Anything that Accessibility says can be pressed or opened gets an id, not only what is called a button: `item` lines are boxes with a click handler (chips, cards, tabs of many web apps), rows of native lists and Finder icons. Clipped things are listed under `--- out of view: ---`.
+   - Scrolling has four directions and a place: with the id of a control it moves the part around that control. Whether something moved is measured, and the model is told when nothing did. When the wheel does nothing, the next thing out of view is asked to show itself (`AXScrollToVisible`).
+   - Mouse clicks go to the middle of an AX frame, and only after a hit test found that very element there.
+   - `AgentStep.find` runs inside `AgentLoop`: it brings a match into view, or scrolls on for at most 20 screens or 12 seconds. Stop, pause and corrections end it at once.
+   - App names come from the installed apps (`InstalledApps.refresh`, `AppNames`): display name, file name and bundle name, with numbers as words. The list of names is sent to the model only after it asked for an app that was not found.
    - `Desktop.hasWindow(_:)` uses `CGWindowListCopyWindowInfo` strictly for `kCGWindowOwnerPID` and `kCGWindowLayer` metadata (never `kCGWindowName`, never pixel capture).
    - `ScreenChanges` listens to `AXObserver` notifications as timestamps/counts only; the callback discards the element and payload.
 2. **Rendering (`Sources/OpenfallCore/AgentTypes.swift`)**

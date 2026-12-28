@@ -7,6 +7,12 @@
   /// `--home-pictures FOLDER`: draws the window, the settings and the bar in every state to PNG
   /// files, light and dark, then quits. No microphone, apps or network.
   @MainActor enum HomeSmoke {
+    /// A check that needs none of the user's own data.
+    static let isAsked = CommandLine.arguments.contains {
+      $0 == "--home-pictures" || $0 == "--early-speech" || $0 == "--hear-wav"
+        || $0 == "--pointer-picture"
+    }
+
     static func runIfAsked(_ model: AppModel) async {
       if let flag = CommandLine.arguments.firstIndex(of: "--home-task"),
         CommandLine.arguments.indices.contains(flag + 1)
@@ -39,8 +45,9 @@
         await draw(HomeWindow(model: model), CGSize(width: 660, height: 640), folder, "home-\(name)")
         await draw(HomeWindow(model: model), CGSize(width: 480, height: 420), folder, "home-small-\(name)")
         for page in SettingsPage.allCases {
+          model.settingsPage = page
           await draw(
-            SettingsForm(model: model, page: page).frame(width: 560), nil, folder,
+            SettingsView(model: model), SettingsView.size, folder,
             "settings-\(page.rawValue.lowercased())-\(name)")
         }
         await drawTask(folder, name)
@@ -130,7 +137,7 @@
         modelDisplayName: "Whisper Small"
       )
       let loop = AgentLoop(world: DemoWorld())
-      loop.approvals = { Approvals(everyday: true, serious: true) }
+      loop.approvals = { Approvals(everyday: false, serious: true) }
       let bar = QuickBar(isCheck: true)
       bar.setVoiceTestState(
         readiness: readySpeech,
@@ -233,9 +240,9 @@
         isStarting: false
       )
       bar.silence()
-      bar.typed("Tell Sam I am running late")
+      bar.typed("Look after my mail")
       await shot("typed")
-      loop.start(goal: "Tell Sam I am running late", granted: ["Mail"], brain: DemoBrain())
+      loop.start(goal: "Look after my mail", granted: ["Mail"], brain: DemoBrain())
       bar.typed("")
       await wait { $0 == .acting }
       await shot("working")

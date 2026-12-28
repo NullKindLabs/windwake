@@ -471,6 +471,7 @@ public enum Planner {
     credential: ProviderCredential,
     selection: ModelSelection,
     sessionID: UUID,
+    effort: String = "low",
     transport: any HTTPTransport = defaultTransport
   ) async throws -> (String, tokens: Int) {
     let token = try credential.bearerToken()
@@ -480,7 +481,7 @@ public enum Planner {
       credential: credential,
       selection: selection,
       sessionID: sessionID,
-      preferredReasoning: "low",
+      preferredReasoning: effort,
       maxTokens: 4096
     )
     let data = try await fetch(

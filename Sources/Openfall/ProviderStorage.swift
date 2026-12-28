@@ -1,82 +1,722 @@
 import Foundation
 import OpenfallCore
-import Security
+#if canImport(Security)
+  import Security
+#endif
+
+/// Stable identity for one legacy login-Keychain generic-password item.
+/// Service and account names are part of the upgrade contract and must not change.
+struct KeychainItem: Hashable, Sendable {
+  let service: String
+  let account: String
+}
+
+/// Raw OSStatus values returned by the legacy Keychain APIs.
+/// Kept as plain constants so error classification is testable without live Keychain access.
+enum KeychainOSStatus {
+  static let success: Int32 = 0
+  static let userCanceled: Int32 = -128
+  static let aclNotSimple: Int32 = -25240
+  static let noAccessForItem: Int32 = -25243
+  static let notAvailable: Int32 = -25291
+  static let authFailed: Int32 = -25293
+  static let noSuchKeychain: Int32 = -25294
+  static let duplicateItem: Int32 = -25299
+  static let itemNotFound: Int32 = -25300
+  static let interactionNotAllowed: Int32 = -25308
+  static let decode: Int32 = -26275
+  static let missingEntitlement: Int32 = -34018
+}
+
+/// Safe, typed Keychain failures. Never contains credential material or raw Keychain payloads.
+enum KeychainAccessError: Error, Equatable, Sendable, LocalizedError, CustomStringConvertible,
+  CustomDebugStringConvertible
+{
+  case itemNotFound
+  case userCanceled
+  case authorizationDenied
+  case interactionNotAllowed
+  case missingEntitlement
+  case notAvailable
+  case duplicateItem
+  case invalidStoredData
+  case unexpectedStatus(Int32)
+
+  init?(status: Int32) {
+    switch status {
+    case KeychainOSStatus.success:
+      return nil
+    case KeychainOSStatus.itemNotFound:
+      self = .itemNotFound
+    case KeychainOSStatus.userCanceled:
+      self = .userCanceled
+    case KeychainOSStatus.authFailed, KeychainOSStatus.noAccessForItem,
+      KeychainOSStatus.aclNotSimple:
+      self = .authorizationDenied
+    case KeychainOSStatus.interactionNotAllowed:
+      self = .interactionNotAllowed
+    case KeychainOSStatus.missingEntitlement:
+      self = .missingEntitlement
+    case KeychainOSStatus.notAvailable, KeychainOSStatus.noSuchKeychain:
+      self = .notAvailable
+    case KeychainOSStatus.duplicateItem:
+      self = .duplicateItem
+    case KeychainOSStatus.decode:
+      self = .invalidStoredData
+    default:
+      self = .unexpectedStatus(status)
+    }
+  }
+
+  /// True when macOS may have shown (or attempted to show) an authorization prompt.
+  /// Automatic retries must pause until the user explicitly asks to retry.
+  var requiresExplicitRecovery: Bool {
+    switch self {
+    case .itemNotFound, .duplicateItem, .invalidStoredData:
+      false
+    case .userCanceled, .authorizationDenied, .interactionNotAllowed, .missingEntitlement,
+      .notAvailable, .unexpectedStatus:
+      true
+    }
+  }
+
+  var isLocked: Bool { self == .interactionNotAllowed || isCancellationOrDenial }
+
+  var isCancellationOrDenial: Bool {
+    self == .userCanceled || self == .authorizationDenied
+  }
+
+  var safeMessage: String {
+    switch self {
+    case .itemNotFound:
+      "No saved credential was found in Keychain."
+    case .userCanceled:
+      "The saved login is still locked. Unlock it, or sign in again."
+    case .authorizationDenied:
+      "macOS did not let Windwake read the saved login. Unlock it, or sign in again."
+    case .interactionNotAllowed:
+      "macOS has locked the saved login, usually because Windwake was updated. Unlock it once, or sign in again."
+    case .missingEntitlement:
+      "This build cannot access the login Keychain. Rebuild with stable signing, then retry."
+    case .notAvailable:
+      "The login Keychain is unavailable or locked. Unlock it, then try again."
+    case .duplicateItem:
+      "A Keychain item already exists for this account. Try again to update it."
+    case .invalidStoredData:
+      "The saved Keychain item could not be decoded as valid credentials and was left unchanged."
+    case .unexpectedStatus(let status):
+      "Keychain returned an unexpected error (OSStatus \(status)). The saved item was left unchanged."
+    }
+  }
+
+  var errorDescription: String? { safeMessage }
+  var description: String { safeMessage }
+  var debugDescription: String { safeMessage }
+}
+
+enum KeychainValueResult<Value: Equatable & Sendable>: Equatable, Sendable {
+  case found(Value)
+  case notFound
+  case failed(KeychainAccessError)
+
+  var value: Value? {
+    if case .found(let value) = self { return value }
+    return nil
+  }
+
+  var error: KeychainAccessError? {
+    if case .failed(let error) = self { return error }
+    return nil
+  }
+}
+
+enum KeychainWriteResult: Equatable, Sendable {
+  case success
+  case failed(KeychainAccessError)
+
+  var isSuccess: Bool { self == .success }
+
+  var error: KeychainAccessError? {
+    if case .failed(let error) = self { return error }
+    return nil
+  }
+}
+
+enum KeychainReadOutcome: Equatable, Sendable {
+  case found(Data)
+  case notFound
+  case failed(KeychainAccessError)
+}
+
+enum KeychainWriteOutcome: Equatable, Sendable {
+  case success
+  case failed(KeychainAccessError)
+}
+
+struct KeychainRawReadResult: Equatable, Sendable {
+  let status: Int32
+  let data: Data?
+
+  static func success(_ data: Data) -> KeychainRawReadResult {
+    KeychainRawReadResult(status: KeychainOSStatus.success, data: data)
+  }
+
+  static func failure(_ status: Int32) -> KeychainRawReadResult {
+    KeychainRawReadResult(status: status, data: nil)
+  }
+}
+
+/// Narrow seam over the legacy Keychain item operations used by ProviderStorage.
+/// It deliberately offers no ACL, access-group, accessibility, or migration operations.
+protocol KeychainBackend: Sendable {
+  /// Reads without ever showing a macOS prompt. An item saved by a build with another signature
+  /// answers `interactionNotAllowed`.
+  func readData(for item: KeychainItem) -> KeychainRawReadResult
+  /// Reads, and lets macOS ask for the login password. Only after the user pressed a button.
+  func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult
+  func updateData(for item: KeychainItem, data: Data) -> Int32
+  func addData(for item: KeychainItem, data: Data) -> Int32
+  func deleteItem(_ item: KeychainItem) -> Int32
+}
+
+extension KeychainBackend {
+  func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult { readData(for: item) }
+}
+
+#if canImport(Security)
+  struct SecurityKeychainBackend: KeychainBackend, Sendable {
+    private func baseQuery(for item: KeychainItem) -> [String: Any] {
+      [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: item.service,
+        kSecAttrAccount as String: item.account,
+      ]
+    }
+
+    /// Runs `body` with every Keychain prompt of this process switched off. The query flags for
+    /// this are ignored by the login Keychain, so it takes the older call.
+    private func withoutPrompts<Result>(_ body: () -> Result) -> Result {
+      var wasAllowed = DarwinBoolean(true)
+      SecKeychainGetUserInteractionAllowed(&wasAllowed)
+      SecKeychainSetUserInteractionAllowed(false)
+      defer { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
+      return body()
+    }
+
+    func readData(for item: KeychainItem) -> KeychainRawReadResult {
+      let result = withoutPrompts { readDataAskingUser(for: item) }
+      // With prompts off, "not allowed for this signature" arrives as a failed authorization.
+      return result.status == KeychainOSStatus.authFailed
+        ? .failure(KeychainOSStatus.interactionNotAllowed) : result
+    }
+
+    func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult {
+      var query = baseQuery(for: item)
+      query[kSecReturnData as String] = true
+      var result: CFTypeRef?
+      let status = Int32(SecItemCopyMatching(query as CFDictionary, &result))
+      if status == KeychainOSStatus.success {
+        guard let data = result as? Data else {
+          return .failure(KeychainOSStatus.decode)
+        }
+        return .success(data)
+      }
+      return .failure(status)
+    }
+
+    func updateData(for item: KeychainItem, data: Data) -> Int32 {
+      let update: [String: Any] = [kSecValueData as String: data]
+      return Int32(SecItemUpdate(baseQuery(for: item) as CFDictionary, update as CFDictionary))
+    }
+
+    func addData(for item: KeychainItem, data: Data) -> Int32 {
+      var add = baseQuery(for: item)
+      add[kSecValueData as String] = data
+      add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      return Int32(SecItemAdd(add as CFDictionary, nil))
+    }
+
+    func deleteItem(_ item: KeychainItem) -> Int32 {
+      withoutPrompts {
+        let query = baseQuery(for: item)
+        let status = Int32(SecItemDelete(query as CFDictionary))
+        if status == KeychainOSStatus.success || status == KeychainOSStatus.itemNotFound {
+          return status
+        }
+        // `SecItemDelete` refuses an item that a build with another signature saved. The older
+        // call removes it, and does not ask either.
+        var find = query
+        find[kSecReturnRef as String] = true
+        var found: CFTypeRef?
+        let lookup = Int32(SecItemCopyMatching(find as CFDictionary, &found))
+        guard lookup == KeychainOSStatus.success, let found,
+          CFGetTypeID(found) == SecKeychainItemGetTypeID()
+        else { return lookup == KeychainOSStatus.itemNotFound ? lookup : status }
+        return Int32(SecKeychainItemDelete(unsafeDowncast(found, to: SecKeychainItem.self)))
+      }
+    }
+  }
+#endif
+
+enum KeychainDefaultBackend {
+  static func make() -> any KeychainBackend {
+    #if canImport(Security)
+      SecurityKeychainBackend()
+    #else
+      UnavailableKeychainBackend()
+    #endif
+  }
+}
+
+/// Linux-only test fallback; macOS builds use `SecurityKeychainBackend`.
+struct UnavailableKeychainBackend: KeychainBackend {
+  func readData(for item: KeychainItem) -> KeychainRawReadResult {
+    .failure(KeychainOSStatus.notAvailable)
+  }
+
+  func updateData(for item: KeychainItem, data: Data) -> Int32 {
+    KeychainOSStatus.notAvailable
+  }
+
+  func addData(for item: KeychainItem, data: Data) -> Int32 {
+    KeychainOSStatus.notAvailable
+  }
+
+  func deleteItem(_ item: KeychainItem) -> Int32 {
+    KeychainOSStatus.notAvailable
+  }
+}
+
+/// Serializes legacy Keychain operations and coalesces concurrent identical reads in flight.
+///
+/// macOS ties a saved login to the signature of the build that saved it. A build signed ad hoc has a
+/// new signature every time, so after an update every read used to ask for the login password, and
+/// saving again did not help: the item kept its old owner. So: nothing here prompts by itself, a
+/// save leaves an item that this build can read, and one read may prompt after `recover`, which only
+/// a button calls. It never stores credentials beyond an in-flight read.
+final class KeychainAccessCoordinator: @unchecked Sendable {
+  static let shared = KeychainAccessCoordinator()
+
+  private struct ItemState {
+    /// A read that failed. The next one waits for `recover`.
+    var blockedError: KeychainAccessError?
+    var lastError: KeychainAccessError?
+    /// The user asked to unlock the item, so one read may prompt.
+    var mayAsk = false
+  }
+
+  private final class ReadFlight {
+    var result: KeychainReadOutcome?
+  }
+
+  private enum ActiveOperation {
+    case read(KeychainItem)
+    case write(KeychainItem)
+  }
+
+  private let condition = NSCondition()
+  private var itemStates: [KeychainItem: ItemState] = [:]
+  private var activeOperation: ActiveOperation?
+  private var readFlights: [KeychainItem: ReadFlight] = [:]
+
+  init() {}
+
+  func read(item: KeychainItem, using backend: any KeychainBackend) -> KeychainReadOutcome {
+    condition.lock()
+    while true {
+      if let blocked = itemStates[item]?.blockedError {
+        condition.unlock()
+        return .failed(blocked)
+      }
+      if let flight = readFlights[item] {
+        while flight.result == nil {
+          condition.wait()
+        }
+        let result = flight.result ?? .failed(.unexpectedStatus(-1))
+        condition.unlock()
+        return result
+      }
+      if activeOperation == nil {
+        let flight = ReadFlight()
+        readFlights[item] = flight
+        activeOperation = .read(item)
+        let mayAsk = itemStates[item]?.mayAsk == true
+        itemStates[item]?.mayAsk = false
+        condition.unlock()
+        var raw = backend.readData(for: item)
+        if mayAsk, raw.status == KeychainOSStatus.interactionNotAllowed {
+          raw = backend.readDataAskingUser(for: item)
+          // Saved again as this build's own, so that "Allow" is as good as "Always Allow".
+          if raw.status == KeychainOSStatus.success, let data = raw.data {
+            _ = Self.replace(item, with: data, using: backend)
+          }
+        }
+        let outcome = Self.readOutcome(from: raw)
+        condition.lock()
+        record(readOutcome: outcome, for: item)
+        flight.result = outcome
+        readFlights.removeValue(forKey: item)
+        activeOperation = nil
+        condition.broadcast()
+        condition.unlock()
+        return outcome
+      }
+      condition.wait()
+    }
+  }
+
+  func save(item: KeychainItem, data: Data, using backend: any KeychainBackend)
+    -> KeychainWriteOutcome
+  {
+    acquireWrite(item: item)
+    let outcome: KeychainWriteOutcome
+    if backend.readData(for: item).status == KeychainOSStatus.interactionNotAllowed {
+      // Updating would work, and would leave an item this build still cannot read.
+      outcome = Self.writeOutcome(from: Self.replace(item, with: data, using: backend))
+    } else {
+      let updateStatus = backend.updateData(for: item, data: data)
+      outcome = Self.writeOutcome(
+        from: updateStatus == KeychainOSStatus.itemNotFound
+          ? backend.addData(for: item, data: data) : updateStatus)
+    }
+    finishWrite(item: item, outcome: outcome)
+    return outcome
+  }
+
+  /// Deletes and adds, which makes the item this build's own.
+  private static func replace(
+    _ item: KeychainItem, with data: Data, using backend: any KeychainBackend
+  ) -> Int32 {
+    let status = backend.deleteItem(item)
+    guard status == KeychainOSStatus.success || status == KeychainOSStatus.itemNotFound else {
+      return status
+    }
+    let added = backend.addData(for: item, data: data)
+    // The old item is gone by now, so this is worth a second try.
+    return added == KeychainOSStatus.success ? added : backend.addData(for: item, data: data)
+  }
+
+  func delete(item: KeychainItem, using backend: any KeychainBackend) -> KeychainWriteOutcome {
+    acquireWrite(item: item)
+    let status = backend.deleteItem(item)
+    let outcome: KeychainWriteOutcome
+    if status == KeychainOSStatus.success || status == KeychainOSStatus.itemNotFound {
+      outcome = .success
+    } else {
+      outcome = .failed(KeychainAccessError(status: status) ?? .unexpectedStatus(status))
+    }
+    finishWrite(item: item, outcome: outcome)
+    return outcome
+  }
+
+  func lastError(for item: KeychainItem) -> KeychainAccessError? {
+    condition.lock()
+    defer { condition.unlock() }
+    return itemStates[item]?.lastError
+  }
+
+  func blockedError(for item: KeychainItem) -> KeychainAccessError? {
+    condition.lock()
+    defer { condition.unlock() }
+    return itemStates[item]?.blockedError
+  }
+
+  func requiresRecovery(for item: KeychainItem) -> Bool {
+    condition.lock()
+    defer { condition.unlock() }
+    return itemStates[item]?.blockedError != nil
+  }
+
+  /// Explicit user recovery only: permits the next read to prompt, once.
+  func recover(_ item: KeychainItem) {
+    condition.lock()
+    let wasLocked = itemStates[item]?.blockedError != nil
+    clearState(for: item)
+    if wasLocked { itemStates[item]?.mayAsk = true }
+    condition.broadcast()
+    condition.unlock()
+  }
+
+  func recoverAll() {
+    condition.lock()
+    for item in Array(itemStates.keys) {
+      clearState(for: item)
+    }
+    condition.broadcast()
+    condition.unlock()
+  }
+
+  func recordLocalError(_ error: KeychainAccessError, for item: KeychainItem) {
+    condition.lock()
+    record(error: error, for: item)
+    condition.unlock()
+  }
+
+  /// Writes never prompt, so an earlier failed read does not hold them up: signing in again is how
+  /// a locked login gets fixed.
+  private func acquireWrite(item: KeychainItem) {
+    condition.lock()
+    defer { condition.unlock() }
+    while activeOperation != nil { condition.wait() }
+    activeOperation = .write(item)
+  }
+
+  private func finishWrite(item: KeychainItem, outcome: KeychainWriteOutcome) {
+    condition.lock()
+    record(writeOutcome: outcome, for: item)
+    activeOperation = nil
+    condition.broadcast()
+    condition.unlock()
+  }
+
+  private func clearState(for item: KeychainItem) {
+    guard var state = itemStates[item] else { return }
+    state.blockedError = nil
+    state.lastError = nil
+    state.mayAsk = false
+    itemStates[item] = state
+  }
+
+  private func record(readOutcome outcome: KeychainReadOutcome, for item: KeychainItem) {
+    switch outcome {
+    case .found, .notFound:
+      clearState(for: item)
+    case .failed(let error):
+      record(error: error, for: item)
+    }
+  }
+
+  private func record(writeOutcome outcome: KeychainWriteOutcome, for item: KeychainItem) {
+    switch outcome {
+    case .success:
+      clearState(for: item)
+    case .failed(let error):
+      record(error: error, for: item, blocksReads: false)
+    }
+  }
+
+  private func record(
+    error: KeychainAccessError, for item: KeychainItem, blocksReads: Bool = true
+  ) {
+    var state = itemStates[item] ?? ItemState()
+    state.lastError = error
+    if blocksReads, error.requiresExplicitRecovery {
+      state.blockedError = error
+    }
+    itemStates[item] = state
+  }
+
+  private static func readOutcome(from raw: KeychainRawReadResult) -> KeychainReadOutcome {
+    if raw.status == KeychainOSStatus.success {
+      guard let data = raw.data else {
+        return .failed(.invalidStoredData)
+      }
+      return .found(data)
+    }
+    if raw.status == KeychainOSStatus.itemNotFound {
+      return .notFound
+    }
+    let error = KeychainAccessError(status: raw.status) ?? .unexpectedStatus(raw.status)
+    return .failed(error)
+  }
+
+  private static func writeOutcome(from status: Int32) -> KeychainWriteOutcome {
+    if status == KeychainOSStatus.success {
+      return .success
+    }
+    let error = KeychainAccessError(status: status) ?? .unexpectedStatus(status)
+    return .failed(error)
+  }
+}
 
 /// OpenCode API key in the user's Keychain, preserving the v0.0.2 service and account names.
 enum OpenCodeKeyStore {
-  private static var baseQuery: [String: Any] {
-    [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "app.openfall.desktop",
-      kSecAttrAccount as String: "OpenCode key",
-    ]
-  }
+  static let service = "app.openfall.desktop"
+  static let account = "OpenCode key"
+  static var item: KeychainItem { KeychainItem(service: service, account: account) }
 
   static func load() -> String? {
-    var query = baseQuery
-    query[kSecReturnData as String] = true
-    var result: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-      let data = result as? Data
-    else { return nil }
-    return String(data: data, encoding: .utf8)
+    loadResult().value
+  }
+
+  static func loadResult(
+    backend: any KeychainBackend = KeychainDefaultBackend.make(),
+    coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
+  ) -> KeychainValueResult<String> {
+    switch coordinator.read(item: item, using: backend) {
+    case .notFound:
+      return .notFound
+    case .failed(let error):
+      return .failed(error)
+    case .found(let data):
+      guard let value = String(data: data, encoding: .utf8) else {
+        coordinator.recordLocalError(.invalidStoredData, for: item)
+        return .failed(.invalidStoredData)
+      }
+      return .found(value)
+    }
   }
 
   static func save(_ key: String) -> Bool {
-    let data: [String: Any] = [kSecValueData as String: Data(key.utf8)]
-    let status = SecItemUpdate(baseQuery as CFDictionary, data as CFDictionary)
-    if status == errSecSuccess { return true }
-    guard status == errSecItemNotFound else { return false }
-    var add = baseQuery
-    add[kSecValueData as String] = Data(key.utf8)
-    add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-    return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    saveResult(key).isSuccess
+  }
+
+  @discardableResult
+  static func saveResult(
+    _ key: String,
+    backend: any KeychainBackend = KeychainDefaultBackend.make(),
+    coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
+  ) -> KeychainWriteResult {
+    switch coordinator.save(item: item, data: Data(key.utf8), using: backend) {
+    case .success:
+      return .success
+    case .failed(let error):
+      return .failed(error)
+    }
   }
 
   static func remove() {
-    SecItemDelete(baseQuery as CFDictionary)
+    _ = removeResult()
+  }
+
+  @discardableResult
+  static func removeResult(
+    backend: any KeychainBackend = KeychainDefaultBackend.make(),
+    coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
+  ) -> KeychainWriteResult {
+    switch coordinator.delete(item: item, using: backend) {
+    case .success:
+      return .success
+    case .failed(let error):
+      return .failed(error)
+    }
+  }
+
+  static var lastError: KeychainAccessError? {
+    KeychainAccessCoordinator.shared.lastError(for: item)
+  }
+
+  static var needsRecovery: Bool {
+    KeychainAccessCoordinator.shared.requiresRecovery(for: item)
+  }
+
+  /// Explicit user recovery only. Does not modify, delete, or recreate the Keychain item.
+  static func recover() {
+    KeychainAccessCoordinator.shared.recover(item)
   }
 }
 
 /// Per-profile ChatGPT OAuth token bundles stored strictly in Keychain, never in UserDefaults or UI state.
 final class ChatGPTKeychainStore: SIWCCredentialStore, Sendable {
-  private static let service = "app.openfall.desktop.chatgpt"
+  static let service = "app.openfall.desktop.chatgpt"
 
-  private func query(profileID: String) -> [String: Any] {
-    let account = ProviderAccountRef(provider: .chatGPT, accountID: profileID).profileKey
-    return [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: Self.service,
-      kSecAttrAccount as String: account,
-    ]
+  private let backend: any KeychainBackend
+  private let coordinator: KeychainAccessCoordinator
+
+  init(
+    backend: any KeychainBackend = KeychainDefaultBackend.make(),
+    coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
+  ) {
+    self.backend = backend
+    self.coordinator = coordinator
+  }
+
+  static func account(profileID: String) -> String {
+    ProviderAccountRef(provider: .chatGPT, accountID: profileID).profileKey
+  }
+
+  static func item(profileID: String) -> KeychainItem {
+    KeychainItem(service: service, account: account(profileID: profileID))
   }
 
   func loadTokens(profileID: String) -> SIWCTokenBundle? {
-    var req = query(profileID: profileID)
-    req[kSecReturnData as String] = true
-    var result: CFTypeRef?
-    guard SecItemCopyMatching(req as CFDictionary, &result) == errSecSuccess,
-      let data = result as? Data
-    else { return nil }
-    return try? JSONDecoder().decode(SIWCTokenBundle.self, from: data)
+    loadTokensResult(profileID: profileID).value
+  }
+
+  func loadTokensResult(profileID: String) -> KeychainValueResult<SIWCTokenBundle> {
+    let item = Self.item(profileID: profileID)
+    switch coordinator.read(item: item, using: backend) {
+    case .notFound:
+      return .notFound
+    case .failed(let error):
+      return .failed(error)
+    case .found(let data):
+      do {
+        let bundle = try JSONDecoder().decode(SIWCTokenBundle.self, from: data)
+        return .found(bundle)
+      } catch {
+        coordinator.recordLocalError(.invalidStoredData, for: item)
+        return .failed(.invalidStoredData)
+      }
+    }
   }
 
   @discardableResult
   func saveTokens(_ bundle: SIWCTokenBundle, profileID: String) -> Bool {
-    guard let data = try? JSONEncoder().encode(bundle) else { return false }
-    let base = query(profileID: profileID)
-    let update: [String: Any] = [kSecValueData as String: data]
-    let status = SecItemUpdate(base as CFDictionary, update as CFDictionary)
-    if status == errSecSuccess { return true }
-    guard status == errSecItemNotFound else { return false }
-    var add = base
-    add[kSecValueData as String] = data
-    add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-    return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    saveTokensResult(bundle, profileID: profileID).isSuccess
+  }
+
+  @discardableResult
+  func saveTokensResult(_ bundle: SIWCTokenBundle, profileID: String) -> KeychainWriteResult {
+    let item = Self.item(profileID: profileID)
+    guard let data = try? JSONEncoder().encode(bundle) else {
+      coordinator.recordLocalError(.invalidStoredData, for: item)
+      return .failed(.invalidStoredData)
+    }
+    switch coordinator.save(item: item, data: data, using: backend) {
+    case .success:
+      return .success
+    case .failed(let error):
+      return .failed(error)
+    }
   }
 
   func removeTokens(profileID: String) {
-    SecItemDelete(query(profileID: profileID) as CFDictionary)
+    _ = removeTokensResult(profileID: profileID)
+  }
+
+  @discardableResult
+  func removeTokensResult(profileID: String) -> KeychainWriteResult {
+    let item = Self.item(profileID: profileID)
+    switch coordinator.delete(item: item, using: backend) {
+    case .success:
+      return .success
+    case .failed(let error):
+      return .failed(error)
+    }
+  }
+
+  func lastKeychainError(profileID: String) -> KeychainAccessError? {
+    coordinator.lastError(for: Self.item(profileID: profileID))
+  }
+
+  func requiresKeychainRecovery(profileID: String) -> Bool {
+    coordinator.requiresRecovery(for: Self.item(profileID: profileID))
+  }
+
+  /// Explicit user recovery only: clears the prompt gate without touching the stored item.
+  func recoverKeychainAccess(profileID: String) {
+    coordinator.recover(Self.item(profileID: profileID))
+  }
+
+  func recoverAllKeychainAccess() {
+    coordinator.recoverAll()
+  }
+
+  static func sharedLastKeychainError(profileID: String) -> KeychainAccessError? {
+    KeychainAccessCoordinator.shared.lastError(for: item(profileID: profileID))
+  }
+
+  static func sharedRequiresKeychainRecovery(profileID: String) -> Bool {
+    KeychainAccessCoordinator.shared.requiresRecovery(for: item(profileID: profileID))
+  }
+
+  static func sharedRecoverKeychainAccess(profileID: String) {
+    KeychainAccessCoordinator.shared.recover(item(profileID: profileID))
+  }
+
+  static func sharedRecoverAllKeychainAccess() {
+    KeychainAccessCoordinator.shared.recoverAll()
   }
 }
 
@@ -148,6 +788,7 @@ final class ProviderPreferences {
     static let chatGPTProfiles = "siwc.profiles.v1"
     static let activeChatGPTProfileID = "siwc.activeProfileID.v1"
     static let pendingRegistration = "siwc.pendingRegistration.v1"
+    static let pendingChatGPTCleanup = "siwc.pendingChatGPTCleanup.v1"
     static let hasMigratedLegacyModel = "provider.migratedLegacyModel.v1"
   }
 
@@ -226,6 +867,19 @@ final class ProviderPreferences {
 
   func makePendingRegistrationStore() -> any SIWCPendingRegistrationStore {
     UserDefaultsPendingRegistrationStore(defaults: defaults, key: Keys.pendingRegistration)
+  }
+
+  /// Opaque non-secret JSON for durable ChatGPT Keychain cleanup tombstones owned by
+  /// ProviderController. Credentials, tokens, and Keychain error payloads are never stored here.
+  var pendingChatGPTCleanupData: Data? {
+    get { defaults.data(forKey: Keys.pendingChatGPTCleanup) }
+    set {
+      if let newValue {
+        defaults.set(newValue, forKey: Keys.pendingChatGPTCleanup)
+      } else {
+        defaults.removeObject(forKey: Keys.pendingChatGPTCleanup)
+      }
+    }
   }
 
   func modelChoice(for account: ProviderAccountRef) -> SavedModelChoice? {

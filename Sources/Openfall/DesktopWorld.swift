@@ -1,17 +1,20 @@
 import AppKit
 import Carbon.HIToolbox
 import ApplicationServices
+import Dispatch
 import OpenfallCore
 
-private let axTimeout: Float = 1.0
+private let axTimeout: Float = AXSupport.messagingTimeout
 
 /// AXUIElement is an immutable, thread-safe reference; Swift does not know that.
 struct AXRef: @unchecked Sendable { let element: AXUIElement }
 
 /// One read of a window, and the elements its control ids stand for.
 struct ScreenRead: Sendable {
-  let state: ScreenState
+  var state: ScreenState
   let elements: [Int: AXRef]
+  /// What each line of `state` stands for, text too.
+  var places: [AXRef?] = []
   let pid: pid_t
   let hasPage: Bool
   /// The page says it is loaded.
@@ -22,39 +25,88 @@ struct ScreenRead: Sendable {
   var isBusy = false
   /// Characters of plain text on the page. Menus and links are often there long before the content.
   var pageText = 0
+  /// A synthetic field that opens search through a verified app shortcut when AX exposes none.
+  var searchFallbackID: Int?
+  /// True when a search field was readable on this screen.
+  var hasSearchField: Bool {
+    state.controls.contains { control in
+      (control.kind == .field || control.kind == .area)
+        && (control.isSearch || AXFocusValidator.looksLikeSearch(role: "", subrole: "", label: control.label))
+    }
+  }
   /// The controls alone: clocks and live numbers change the text around them forever.
   var shape: [String] { state.controls.map { $0.kind.rawValue + $0.label } }
 }
 
 enum ScreenReader {
-  static let browsers: Set<String> = [
-    "com.apple.safari", "com.google.chrome", "com.brave.browser", "com.microsoft.edgemac",
-    "org.chromium.chromium", "company.thebrowser.browser", "com.vivaldi.vivaldi",
-    "com.operasoftware.opera", "org.mozilla.firefox", "app.zen-browser.zen",
-  ]
-  static func isBrowser(_ id: String?) -> Bool { browsers.contains(id?.lowercased() ?? "") }
+  static let browsers: Set<String> = AXSupport.browserBundleIDs
+  static func isBrowser(_ id: String?) -> Bool { AXSupport.isBrowser(id) }
 
-  /// Chromium and Electron build the accessibility tree of a page only when asked.
+  static func pageEngine(_ app: NSRunningApplication) -> AXPageEngine? {
+    AXSupport.pageEngine(bundleIdentifier: app.bundleIdentifier, bundleURL: app.bundleURL)
+  }
+
+  /// Chromium, WebView2 and Electron build the accessibility tree of a page only when asked.
+  /// `AXEnhancedUserInterface` is advertised by ordinary apps too (for example Calculator), so
+  /// detection keys on the embedded engine and bundle id; the tree read verifies the opt-in.
   static func pageFlag(_ app: NSRunningApplication) -> String? {
-    let id = app.bundleIdentifier?.lowercased() ?? ""
-    if isBrowser(id), id != "com.apple.safari", !id.hasPrefix("org.mozilla"), !id.hasPrefix("app.zen")
-    {
-      return "AXEnhancedUserInterface"
-    }
-    guard
-      let electron = app.bundleURL?.appendingPathComponent(
-        "Contents/Frameworks/Electron Framework.framework"),
-      FileManager.default.fileExists(atPath: electron.path)
-    else { return nil }
-    return "AXManualAccessibility"
+    pageEngine(app)?.flag
   }
 
   private static let keys =
     [
       kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
       kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
-      kAXEnabledAttribute, kAXPlaceholderValueAttribute,
+      kAXEnabledAttribute, kAXPlaceholderValueAttribute, kAXFocusedAttribute,
+      kAXSelectedAttribute,
     ] as [String]
+  /// More than this is not read at once; the screen then says that there is more.
+  private static let maxElements = 1500
+  private static let maxNodes = 15_000
+
+  /// What can be pressed although it is no button by name. Modern pages make tags, tabs and cards from
+  /// plain boxes, and Finder has pictures that open.
+  static func isPressable(_ element: AXUIElement) -> Bool {
+    actions(of: element).contains { $0 == kAXPressAction || $0 == openAction }
+  }
+  static let openAction = "AXOpen"
+  static func actions(of element: AXUIElement) -> [String] {
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
+    return names as? [String] ?? []
+  }
+  /// A row of a list in an app. Clicking it selects it.
+  static func isRow(_ role: String) -> Bool { role == kAXRowRole }
+  /// Boxes that hold others, and text, which belongs to the box around it.
+  private static let neverItems: Set<String> = [
+    "AXStaticText", "AXWindow", "AXWebArea", "AXScrollArea", "AXSplitGroup", "AXSplitter", "AXToolbar",
+    "AXTabGroup", "AXList", "AXTable", "AXOutline", "AXBrowser", "AXApplication", "AXSheet", "AXMenu",
+    "AXProgressIndicator", "AXBusyIndicator", "AXSlider", "AXIncrementor", "AXRadioGroup", "AXUnknown",
+  ]
+  /// Longer names are cut, and the text stays on lines of its own.
+  static let maxItemLabel = 100
+
+  /// The text inside an element, for one that has no name of its own.
+  static func innerText(_ element: AXUIElement, limit: Int = 80) -> String {
+    var left = limit
+    func text(_ node: AXUIElement) -> String {
+      guard left > 0 else { return "" }
+      left -= 1
+      let role = string(attribute(node, kAXRoleAttribute))
+      if isSecure(role: role, subrole: string(attribute(node, kAXSubroleAttribute))) { return "" }
+      if role == "AXStaticText" || kind(role) == .field {
+        let value = string(attribute(node, kAXValueAttribute))
+        if !value.isEmpty { return value }
+      }
+      let name = label(
+        title: string(attribute(node, kAXTitleAttribute)),
+        detail: string(attribute(node, kAXDescriptionAttribute)), placeholder: "")
+      if !name.isEmpty { return name }
+      return ((attribute(node, kAXChildrenAttribute) as? [AXUIElement]) ?? []).map(text)
+        .filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    return text(element)
+  }
 
   fileprivate static func kind(_ role: String) -> ScreenControl.Kind? {
     switch role {
@@ -135,21 +187,39 @@ enum ScreenReader {
     var visited = 0
     var lastText = ""
     var hiddenLinks = 0
-    var inView: (first: Int, last: Int)?
-    func see() {
-      let index = lines.count - 1
-      inView = (min(inView?.first ?? index, index), index)
+    var isPartial = false
+    /// One for every line: what it stands for, and where it is.
+    struct Mark {
+      let ref: AXRef
+      let isPage: Bool
+      let isVisible: Bool
+    }
+    var marks: [Mark] = []
+    func put(_ line: ScreenLine, _ node: AXUIElement, page: Bool, visible: Bool) {
+      lines.append(line)
+      marks.append(Mark(ref: AXRef(element: node), isPage: page, isVisible: visible))
     }
 
-    func add(_ text: String) {
+    func add(_ text: String, _ node: AXUIElement, page: Bool, visible: Bool) {
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty, trimmed != lastText else { return }
       lastText = trimmed
-      lines.append(.text(trimmed))
+      put(.text(trimmed), node, page: page, visible: visible)
+    }
+    /// Keeps only the controls among the lines from `start` on: their text is a name now.
+    func keepControls(from start: Int) {
+      let kept = lines.indices[start...].filter { if case .control = lines[$0] { true } else { false } }
+      let (controls, places) = (kept.map { lines[$0] }, kept.map { marks[$0] })
+      lines.replaceSubrange(start..., with: controls)
+      marks.replaceSubrange(start..., with: places)
     }
 
     func walk(_ node: AXUIElement, depth: Int, inPage: Bool) -> String {
-      guard visited < 9000, depth < 90, elements.count < 400, ContinuousClock.now < deadline else { return "" }
+      guard visited < maxNodes, elements.count < maxElements, ContinuousClock.now < deadline else {
+        isPartial = true
+        return ""
+      }
+      guard depth < 90 else { return "" }
       visited += 1
       var raw: CFArray?
       guard
@@ -192,15 +262,12 @@ enum ScreenReader {
         if let kind = kind(role), enabled, isVisible || page {
           let id = elements.count + 1
           elements[id] = AXRef(element: node)
-          lines.append(
+          put(
             .control(
               ScreenControl(
                 id: id, kind: kind, label: label, value: "", isSecure: true,
-                isAddressBar: false, isBrowserUI: browser && !page, isSearch: false)))
-          if page, isVisible {
-            let slot = lines.count - 1
-            inView = (min(inView?.first ?? slot, slot), max(inView?.last ?? slot, slot))
-          }
+                isAddressBar: false, isBrowserUI: browser && !page, isSearch: false)),
+            node, page: page, visible: isVisible)
           lastText = label
         }
         return label
@@ -218,9 +285,8 @@ enum ScreenReader {
       if role == "AXStaticText" {
         guard isVisible || page else { return "" }
         let text = string(values[4]).isEmpty ? label : string(values[4])
-        add(text)
+        add(text, node, page: page, visible: isVisible)
         if page { pageText += text.utf8.count }
-        if page, isVisible { see() }
         return text
       }
       var kind = kind(role)
@@ -234,7 +300,7 @@ enum ScreenReader {
         let id = elements.count + 1
         let slot = lines.count
         elements[id] = AXRef(element: node)
-        lines.append(.text(""))
+        put(.text(""), node, page: page, visible: isVisible)
         let isText = kind == .field || kind == .area
         var inner = ""
         var label = label
@@ -245,30 +311,69 @@ enum ScreenReader {
           inner = children.prefix(40).map { walk($0, depth: depth + 1, inPage: page) }
             .filter { !$0.isEmpty }.joined(separator: " ")
           // Text inside is the name now, not a line of its own.
-          let nested = lines[mark...].filter { if case .control = $0 { true } else { false } }
-          lines.replaceSubrange(mark..., with: nested)
+          keepControls(from: mark)
           pageText = before
           label = inner
         }
-        let value = isText || kind == .checkbox || kind == .radio ? string(values[4]) : ""
+        let isSelected = kind == .tab && values[11] as? Bool == true
+        let value =
+          isText || kind == .checkbox || kind == .radio ? string(values[4]) : isSelected ? "selected" : ""
+        let isSearch =
+          isText
+          && (AXFocusValidator.isSearchRole(role: role, subrole: subrole)
+            || (page
+              && AXFocusValidator.looksLikeSearch(role: role, subrole: subrole, label: label)))
         lines[slot] = .control(
           ScreenControl(
             id: id, kind: kind, label: label, value: value, isSecure: isSecure,
             isAddressBar: browser && isText && !page
               && label.lowercased().contains(/address|search|url|location/),
             isBrowserUI: browser && !page,
-            isSearch: isText && page && (subrole == "AXSearchField" || role == "AXSearchField")))
-        if page, isVisible { inView = (min(inView?.first ?? slot, slot), max(inView?.last ?? slot, slot)) }
+            isSearch: isSearch, isFocused: isText && values[10] as? Bool == true))
         lastText = label
-        return label
+        // A file in a list is a field with its name in it.
+        return isText && label.isEmpty ? String(value.prefix(maxItemLabel)) : label
+      }
+      let isRow = !page && Self.isRow(role)
+      if kind == nil, enabled, isVisible || page, !(browser && !page), !neverItems.contains(role),
+        isRow || isPressable(node)
+      {
+        let slot = lines.count
+        put(.text(""), node, page: page, visible: isVisible)
+        let inner = children.map { walk($0, depth: depth + 1, inPage: page) }.filter { !$0.isEmpty }
+          .joined(separator: " ")
+        let name = (label.isEmpty ? inner : label).trimmingCharacters(in: .whitespacesAndNewlines)
+        let nested = lines[(slot + 1)...].compactMap {
+          if case .control(let control) = $0 { control.label } else { nil }
+        }
+        // Whole pages and large parts have click handlers too, and a box around one button is that
+        // button.
+        guard !name.isEmpty, name.count <= 400, nested.count <= 6, nested != [name] else {
+          lines.remove(at: slot)
+          marks.remove(at: slot)
+          return name
+        }
+        let id = elements.count + 1
+        elements[id] = AXRef(element: node)
+        lines[slot] = .control(
+          ScreenControl(
+            id: id, kind: .item, label: String(name.prefix(maxItemLabel)),
+            value: values[11] as? Bool == true ? "selected" : ""))
+        if name.count <= maxItemLabel, label.isEmpty || inner.isEmpty || label.contains(inner) {
+          keepControls(from: slot + 1)
+        }
+        lastText = name
+        return name
       }
       var inner: [String] = []
-      for child in children { 
+      for child in children {
         let text = walk(child, depth: depth + 1, inPage: page)
         if !text.isEmpty { inner.append(text) }
       }
       // An image or a group that is only described by its label.
-      if inner.isEmpty, children.isEmpty, !label.isEmpty, isVisible || page { add(label) }
+      if inner.isEmpty, children.isEmpty, !label.isEmpty, isVisible || page {
+        add(label, node, page: page, visible: isVisible)
+      }
       return inner.isEmpty ? label : inner.joined(separator: " ")
     }
     _ = walk(window, depth: 0, inPage: false)
@@ -278,12 +383,63 @@ enum ScreenReader {
           "(insufficient Accessibility context: no readable controls or text were exposed; do not guess visual details or coordinates — ask the user for guidance or stop)"
         ))
     }
+    let seen = marks.indices.filter { marks[$0].isPage && marks[$0].isVisible }
     return ScreenRead(
       state: ScreenState(
         app: app, window: title, isBrowser: browser, lines: lines,
-        inView: inView.map { $0.first..<min($0.last + 1, lines.count) }),
-      elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
+        inView: seen.first.map { $0..<(seen.last! + 1) },
+        hidden: Set(marks.indices.filter { marks[$0].isPage && !marks[$0].isVisible }),
+        isPartial: isPartial),
+      elements: elements, places: marks.map(\.ref), pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
       address: address, isBusy: isBusy, pageText: pageText)
+  }
+
+  /// Puts a critical limitation/fallback at the start of the read so page rendering cannot truncate
+  /// it behind unrelated shell text.
+  private static func prepending(
+    _ prefix: [ScreenLine], to read: ScreenRead
+  ) -> (lines: [ScreenLine], inView: Range<Int>?, hidden: Set<Int>) {
+    var lines = read.state.lines
+    lines.insert(contentsOf: prefix, at: 0)
+    let inView: Range<Int>?
+    if let view = read.state.inView {
+      let upper = min(view.upperBound + prefix.count, lines.count)
+      inView = 0..<upper
+    } else {
+      inView = nil
+    }
+    return (lines, inView, Set(read.state.hidden.map { $0 + prefix.count }))
+  }
+
+  static func addingNotice(to read: ScreenRead, notice: String) -> ScreenRead {
+    var updated = read
+    let (lines, inView, hidden) = prepending([.text(notice)], to: read)
+    updated.places.insert(nil, at: 0)
+    updated.state = ScreenState(
+      app: read.state.app, window: read.state.window, isBrowser: read.state.isBrowser,
+      lines: lines, inView: inView, hidden: hidden, isPartial: read.state.isPartial)
+    return updated
+  }
+
+  /// Adds the only fallback control: a search field whose text is entered only after the fallback
+  /// shortcut has been sent and the focused control has been verified as that app's search field.
+  static func addingSearchFallback(
+    to read: ScreenRead, notice: String?, value: String = ""
+  ) -> ScreenRead {
+    var updated = read
+    let id = (read.state.controls.map(\.id).max() ?? 0) + 1
+    var prefix: [ScreenLine] = []
+    if let notice, !notice.isEmpty { prefix.append(.text(notice)) }
+    prefix.append(
+      .control(
+        ScreenControl(id: id, kind: .field, label: "Search", value: value, isSearch: true)))
+    let (lines, inView, hidden) = prepending(prefix, to: read)
+    updated.places.insert(contentsOf: prefix.map { _ in nil }, at: 0)
+    updated.state = ScreenState(
+      app: read.state.app, window: read.state.window, isBrowser: read.state.isBrowser,
+      lines: lines, inView: inView, hidden: hidden, isPartial: read.state.isPartial)
+    updated.searchFallbackID = id
+    return updated
   }
 }
 
@@ -295,6 +451,12 @@ enum ScreenReader {
   private var current: NSRunningApplication?
   private var last: ScreenRead?
   private var woken: [pid_t: String] = [:]
+  private struct PageAccess {
+    var tracker: AXInitializationTracker
+  }
+  private var pageAccess: [pid_t: PageAccess] = [:]
+  /// Last query entered through the verified search fallback, shown read-only until AX exposes it.
+  private var fallbackSearchValues: [pid_t: String] = [:]
 
   /// macOS ignores activation asked for by an app that is not in front; Accessibility is not.
   static func bringForward(_ app: NSRunningApplication) {
@@ -305,7 +467,6 @@ enum ScreenReader {
     AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
   }
 
-  private var selected = ""
   /// Where addresses open: the browser the request names, or the one that knows the site.
   private var browser: URL?
   /// What was on screen before a step that should change it.
@@ -321,6 +482,19 @@ enum ScreenReader {
   private var isUntouched = false
   private var tabs = true
 
+  /// The user is using the Mac: nothing may be posted or brought forward.
+  private var userHasControl = false
+  func setUserHasControl(_ hasControl: Bool) {
+    userHasControl = hasControl
+    if hasControl { pointer?.remove() }
+  }
+  private func requireControl() throws {
+    guard !userHasControl else { throw Problem("The user took control.") }
+  }
+
+  /// Shows where each step happens. Checks run without it.
+  var pointer: AgentPointer?
+
   /// Optional truthful observation status for UI surfaces (for example, "Reading Finder controls").
   var onStatus: ((String) -> Void)?
 
@@ -331,16 +505,20 @@ enum ScreenReader {
     before = nil
     self.tabs = tabs
     current = allowed ? Desktop.running(target) : nil
-    selected = target
+    lastClick = nil
+    outcome = nil
     last = nil
     newPage = nil
     oldPage = nil
+    fallbackSearchValues = [:]
     isUntouched = true
     listen(to: current)
   }
 
   func end() {
+    pointer?.finish()
     last = nil
+    fallbackSearchValues = [:]
     listen(to: nil)
     onStatus?("")
   }
@@ -356,20 +534,32 @@ enum ScreenReader {
   /// tree again takes Chromium several seconds.
   func restore() {
     for (pid, flag) in woken where NSRunningApplication(processIdentifier: pid) != nil {
-      AXUIElementSetAttributeValue(
-        AXUIElementCreateApplication(pid), flag as CFString, kCFBooleanFalse)
+      let element = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(element, axTimeout)
+      AXUIElementSetAttributeValue(element, flag as CFString, kCFBooleanFalse)
     }
     woken = [:]
+    pageAccess = [:]
+    fallbackSearchValues = [:]
     last = nil
   }
 
   func resolveApp(_ name: String) -> String? {
-    if Desktop.apps[name] != nil { return name }
-    if case .open(let app)? = localAction("open " + name, installedApps: Array(Desktop.apps.keys)) {
-      return app
+    func found() -> String? {
+      Desktop.apps[name] != nil ? name : AppNames.openTarget(name, installedApps: Array(Desktop.apps.keys))
     }
-    return nil
+    // It may have been installed while Windwake was running.
+    return found() ?? (InstalledApps.refresh() ? found() : nil)
   }
+  func installedApps() -> [String] { Desktop.apps.keys.sorted() }
+
+  private var outcome: StepOutcome?
+  func takeOutcome() -> StepOutcome? {
+    defer { outcome = nil }
+    return outcome
+  }
+  /// The control clicked last, and the screen it was clicked on.
+  private var lastClick: (element: AXUIElement, screen: ScreenState)?
 
   private func name(of app: NSRunningApplication) -> String {
     Desktop.apps.first { $0.value.caseInsensitiveCompare(app.bundleIdentifier ?? "") == .orderedSame }?
@@ -381,12 +571,11 @@ enum ScreenReader {
       last = nil
       onStatus?("")
       return ScreenState(
-        app: "Desktop", window: "", lines: [
-          .text("(no app is open for this task yet; the app selected in Windwake is \(selected))")
-        ])
+        app: ScreenState.noApp, window: "",
+        lines: [.text("(no app is open for this task yet: use open, search or url)")])
     }
     let label = name(of: app)
-    guard !AgentPolicy.isBlocked(app: label) else {
+    guard !AgentPolicy.isBlocked(app: label), !AgentPolicy.isBlocked(bundleID: app.bundleIdentifier) else {
       last = nil
       onStatus?("Blocked: \(label) is off limits")
       return ScreenState(app: label, window: "", lines: [])
@@ -399,9 +588,15 @@ enum ScreenReader {
     let wasInFront = app.isActive
     try await bringToFront(app, within: .milliseconds(1500))
     listen(to: app)
-    let isFirst = wake(app)
     let browser = ScreenReader.isBrowser(app.bundleIdentifier)
-    onStatus?(browser ? "Reading \(label) page text and controls" : "Reading \(label) controls")
+    let engine = ScreenReader.pageEngine(app)
+    let embeddedWebApp = AXSupport.isEmbeddedWebApp(
+      engine: engine, bundleIdentifier: app.bundleIdentifier)
+    let expectsWebContent = browser || embeddedWebApp
+    let pageFlag = ScreenReader.pageFlag(app)
+    let initialActivation = activatePageAccessibility(app, flag: pageFlag)
+    let isFirst = initialActivation.attempted
+    onStatus?(expectsWebContent ? "Reading \(label) page text and controls" : "Reading \(label) controls")
     let pid = app.processIdentifier
     let tabs = tabs
     func read() async -> ScreenRead {
@@ -412,13 +607,13 @@ enum ScreenReader {
 
     let clock = ContinuousClock()
     let start = clock.now
-    let end = start + .milliseconds(isFirst ? 12000 : browser ? 5000 : 1500)
+    let end = start + .milliseconds(isFirst ? 12000 : expectsWebContent ? 5000 : 1500)
     let (before, newPage, oldPage) = (before, newPage, oldPage)
     self.before = nil
     self.newPage = nil
     // How long a screen that says what changes must be still, and how often another one is read.
-    let rest: Duration = .milliseconds(newPage != nil ? 350 : browser ? 120 : 60)
-    let pause: Duration = .milliseconds(browser ? 250 : 120)
+    let rest: Duration = .milliseconds(newPage != nil ? 350 : expectsWebContent ? 120 : 60)
+    let pause: Duration = .milliseconds(expectsWebContent ? 250 : 120)
     // The first look at an app that was already in front: there is nothing to wait for.
     let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil
     self.isUntouched = false
@@ -428,26 +623,37 @@ enum ScreenReader {
     while true {
       // Not longer than one pause at a time: a page with a clock never rests.
       if !isUntouched { try await changes?.settle(for: rest, until: min(end, clock.now + pause)) }
+      if pageFlag != nil, !isUntouched {
+        _ = activatePageAccessibility(app, flag: pageFlag)
+      }
       let mark = changes?.count
       let next = await read()
       let age = clock.now - start
       // Another app can take the front while this one comes forward. Try again, but do not
       // fight a user who went elsewhere.
-      if !app.isActive, retries < 3, next.elements.isEmpty, clock.now < end {
+      if !app.isActive, !userHasControl, retries < 3, next.elements.isEmpty, clock.now < end {
         retries += 1
         Self.bringForward(app)
         try await Task.sleep(for: .milliseconds(400))
         continue
       }
+      _ = recordPageRead(app, flag: pageFlag, read: next)
       // Settled means still, or two equal reads in a row for an app that does not say.
       let isStill = mark != nil && changes?.count == mark && (mark! > heard || isUntouched)
       let isSame = previous.map { $0.state == next.state } ?? false
       // A loaded page with a clock or live numbers never stands still; its controls do.
       let isLive = next.isLoaded && age > .milliseconds(600) && previous.map { $0.shape == next.shape } ?? false
-      let isSettled = (isStill || isSame || isLive) && (!browser || next.hasPage)
+      let pageReady = !expectsWebContent || next.hasPage || (embeddedWebApp && next.hasSearchField)
+      let isSettled = (isStill || isSame || isLive) && pageReady
       // A page that was asked for gets time to fetch its data, unless it is plainly there.
       let isThere = newPage.map { age > .milliseconds(1500) || Self.hasArrived(next, at: $0, from: oldPage) } ?? true
       previous = next
+      // Bound waiting when an embedded WebView never exposes a search field or web area.
+      if embeddedWebApp, pageAccess[pid]?.tracker.isExhausted == true,
+        !next.hasPage, !next.hasSearchField
+      {
+        break
+      }
       // Right after a click the old page is still there: give the new one a moment to begin.
       if isSettled, isThere, before != next.state || age > .milliseconds(900) { break }
       if next.isLoaded, age > .milliseconds(2500) { break }
@@ -460,7 +666,7 @@ enum ScreenReader {
         try await Task.sleep(until: again, clock: .continuous)
       }
     }
-    guard let previous else {
+    guard var previous else {
       onStatus?("")
       throw CancellationError()
     }
@@ -468,6 +674,34 @@ enum ScreenReader {
       last = nil
       onStatus?("Waiting for Accessibility access for \(label)")
       throw Problem("Windwake needs Accessibility access to read \(label). Turn it on in Settings.")
+    }
+    if embeddedWebApp, !previous.hasSearchField {
+      let shortcut = AXSearchNavigation.shortcut(forBundleIdentifier: app.bundleIdentifier)
+      let fallbackValue = fallbackSearchValues[pid] ?? ""
+      if !previous.hasPage {
+        let attempts = pageAccess[pid]?.tracker.totalAttempts ?? 0
+        let limitation = AXSupport.observationNotice(
+          appName: label, flag: pageFlag, attempts: attempts, hasWebArea: false,
+          hasSearchField: false, fallbackAvailable: shortcut != nil)
+        if let shortcut {
+          let notice = [limitation, AXSupport.searchFallbackNotice(appName: label, shortcutLabel: shortcut.label)]
+            .compactMap { $0 }.joined(separator: "\n")
+          previous = ScreenReader.addingSearchFallback(
+            to: previous, notice: notice, value: fallbackValue)
+        } else if let limitation {
+          previous = ScreenReader.addingNotice(to: previous, notice: limitation)
+        }
+      } else if let shortcut {
+        previous = ScreenReader.addingSearchFallback(
+          to: previous,
+          notice: AXSupport.searchFallbackNotice(appName: label, shortcutLabel: shortcut.label),
+          value: fallbackValue)
+      } else {
+        previous = ScreenReader.addingNotice(
+          to: previous, notice: AXSupport.missingSearchFieldNotice(appName: label))
+      }
+    } else if previous.hasSearchField {
+      fallbackSearchValues[pid] = nil
     }
     last = previous
     onStatus?("")
@@ -514,7 +748,7 @@ enum ScreenReader {
     var asked: ContinuousClock.Instant?
     while !app.isActive {
       let now = ContinuousClock.now
-      if now >= end { return false }
+      if now >= end || userHasControl { return false }
       if asked.map({ now - $0 > .milliseconds(500) }) ?? true {
         Self.bringForward(app)
         asked = now
@@ -524,25 +758,65 @@ enum ScreenReader {
     return true
   }
 
-  /// True when the app has only now been asked to build its page tree.
-  private func wake(_ app: NSRunningApplication) -> Bool {
+  private static func uptimeMilliseconds() -> Int {
+    Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+  }
+
+  /// Enables the page accessibility opt-in when due, within the bounded tracker policy.
+  /// WebView2/Teams can return an AX error yet still honor the opt-in, so the next tree reads
+  /// (not the setter's return code) decide whether initialization succeeded.
+  @discardableResult
+  private func activatePageAccessibility(
+    _ app: NSRunningApplication, flag: String?
+  ) -> (attempted: Bool, exhausted: Bool, attempts: Int) {
+    guard let flag else { return (false, false, 0) }
     let pid = app.processIdentifier
-    guard woken[pid] == nil, let flag = ScreenReader.pageFlag(app) else { return false }
+    var access = pageAccess[pid] ?? PageAccess(tracker: AXInitializationTracker(flag: flag))
+    if access.tracker.flag != flag {
+      access = PageAccess(tracker: AXInitializationTracker(flag: flag))
+    }
     let element = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(element, axTimeout)
-    // Already on for VoiceOver: not ours to turn off later.
-    if ScreenReader.attribute(element, flag) as? Bool == true { return false }
-    AXUIElementSetAttributeValue(element, flag as CFString, kCFBooleanTrue)
-    woken[pid] = flag
-    return true
+    let current = ScreenReader.attribute(element, flag) as? Bool
+    var attempted = false
+    switch access.tracker.activation(
+      nowMilliseconds: Self.uptimeMilliseconds(), flagIsOn: current)
+    {
+    case .set(let flagToSet):
+      let wasOn = current == true
+      AXUIElementSetAttributeValue(element, flagToSet as CFString, kCFBooleanTrue)
+      if !wasOn { woken[pid] = flagToSet }
+      attempted = true
+    case .alreadyEnabled, .wait, .exhausted:
+      break
+    }
+    pageAccess[pid] = access
+    return (attempted, access.tracker.isExhausted, access.tracker.totalAttempts)
+  }
+
+  private func recordPageRead(
+    _ app: NSRunningApplication, flag: String?, read: ScreenRead
+  ) -> AXVerificationDecision? {
+    guard flag != nil else { return nil }
+    let pid = app.processIdentifier
+    guard var access = pageAccess[pid] else { return nil }
+    let decision = access.tracker.recordRead(
+      nowMilliseconds: Self.uptimeMilliseconds(),
+      materialized: read.hasPage || read.hasSearchField)
+    pageAccess[pid] = access
+    return decision
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    try requireControl()
     switch step {
-    case .click, .search, .url, .press, .type(_, _, true): before = last?.state
+    case .click, .clickText, .openItem, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
     }
     isUntouched = false
+    outcome = nil
+    let clicked = lastClick
+    lastClick = nil
     switch step {
     case .open(let name):
       try await Desktop.perform(.open(name), target: "", pid: nil, expected: nil)
@@ -552,7 +826,12 @@ enum ScreenReader {
           current = app
           listen(to: app)
           if ScreenReader.isBrowser(app.bundleIdentifier) { browser = nil }
-          if try await bringToFront(app, within: .milliseconds(500)) { return }
+          if try await bringToFront(app, within: .milliseconds(500)) {
+            pointer?.arrive(in: app, doing: "Open \(name)")
+            return
+          }
+          // Apps of the menu bar need not come to the front.
+          if app.activationPolicy != .regular { return }
         }
         try await Task.sleep(for: .milliseconds(25))
       }
@@ -563,18 +842,48 @@ enum ScreenReader {
     case .url(let url): try await browse(to: url)
     case .wait: try await Task.sleep(for: .seconds(1))
     case .click(let id):
+      if last?.searchFallbackID == id {
+        try await focusSearchFallback(id, on: screen)
+      } else {
+        let (app, element) = try await target(id, on: screen)
+        let label = screen.control(id)?.label ?? ""
+        // Some controls accept the press and do nothing with it. Asked for again on the very same
+        // screen, they get a real click, but never one that could do something twice.
+        let isAgain =
+          clicked.map { CFEqual($0.element, element) && $0.screen == screen } ?? false
+          && !label.isEmpty && !AgentPolicy.isRisky(label)
+        try await click(
+          element, in: app, doing: Self.verb("Click", screen.control(id)), withMouse: isAgain)
+        lastClick = (element, screen)
+      }
+    case .openItem(let id):
       let (app, element) = try await target(id, on: screen)
-      try click(element, in: app)
+      pointer?.point(at: Self.frame(of: element), doing: Self.verb("Open", screen.control(id)), presses: true)
+      if ScreenReader.actions(of: element).contains(ScreenReader.openAction),
+        AXUIElementPerformAction(element, ScreenReader.openAction as CFString) == .success
+      {
+        return
+      }
+      try await clickWithMouse(element, in: app, times: 2)
+    case .clickText(let text): try await click(text, on: screen)
+    case .find: break
     case .type(let id, let text, let submit):
-      let (app, element) = try await target(id, on: screen)
-      try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
+      if last?.searchFallbackID == id {
+        try await typeViaSearchFallback(text, submit: submit, into: id, on: screen)
+      } else {
+        let (app, element) = try await target(id, on: screen)
+        pointer?.point(
+          at: Self.frame(of: element), doing: Self.verb("Type in", screen.control(id)), presses: true)
+        try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
+      }
     case .press(let key):
       let app = try await front(screen)
       guard let (code, flags) = Self.codes[key] else { throw Problem("That key is not available.") }
+      pointer?.point(at: Self.focusFrame(in: app), doing: "Press \(key.rawValue)")
       try post(code, flags, to: app)
-    case .scroll(let direction):
+    case .scroll(let direction, let id):
       let app = try await front(screen)
-      try scroll(direction, in: app)
+      try await scroll(direction, at: id, in: app)
     case .answer, .ask: break
     }
   }
@@ -591,6 +900,9 @@ enum ScreenReader {
       [url], withApplicationAt: browser, configuration: config)
     newPage = url
     listen(to: current)
+    if let current {
+      pointer?.arrive(in: current, doing: "Go to \(url.host() ?? "page")", atAddress: true)
+    }
   }
 
   /// Brings the task's app forward and proves it is the one the step was decided for.
@@ -610,6 +922,9 @@ enum ScreenReader {
     -> (NSRunningApplication, AXUIElement)
   {
     let app = try await front(screen)
+    if last?.searchFallbackID == id {
+      throw Problem("That search fallback only accepts typing; use type with its id.")
+    }
     guard let element = last?.elements[id]?.element, let shown = screen.control(id) else {
       throw Problem("That control is gone.")
     }
@@ -625,7 +940,9 @@ enum ScreenReader {
     guard !ScreenReader.isSecure(role: role, subrole: subrole) else {
       throw Problem("Password fields are off limits.")
     }
-    guard ScreenReader.kind(role) == shown.kind else {
+    let kind = ScreenReader.kind(role)
+    let isItem = kind == nil && (ScreenReader.isRow(role) || ScreenReader.isPressable(element))
+    guard kind == shown.kind || (isItem && shown.kind == .item) else {
       throw Problem("That control changed since the screen was read.")
     }
     guard (ScreenReader.attribute(element, kAXEnabledAttribute) as? Bool) ?? true else {
@@ -635,28 +952,137 @@ enum ScreenReader {
       title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
       detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
       placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
-    guard now.isEmpty || now == shown.label else {
+    guard now.isEmpty || now == shown.label || (isItem && now.hasPrefix(shown.label)) else {
       throw Problem("That control changed since the screen was read.")
+    }
+    // A row of a list can be filled with another entry at any time.
+    if isItem, now.isEmpty {
+      func letters(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+      let (inside, name) = (letters(ScreenReader.innerText(element)), letters(shown.label))
+      guard inside.hasPrefix(name) || name.hasPrefix(inside) && !inside.isEmpty else {
+        throw Problem("That control changed since the screen was read.")
+      }
     }
     return (app, element)
   }
 
-  private func click(_ element: AXUIElement, in app: NSRunningApplication) throws {
-    if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success { return }
-    // No press action: click the center of its Accessibility frame, never guessed coordinates,
-    // and only if nothing of another app covers it.
-    guard let rect = Self.frame(of: element), rect.width > 0, rect.height > 0 else {
-      throw Problem("That control cannot be clicked.")
+  private static func verb(_ verb: String, _ control: ScreenControl?) -> String {
+    guard let label = control?.label, !label.isEmpty else { return verb.split(separator: " ").first.map(String.init) ?? verb }
+    return verb + " " + label
+  }
+
+  /// Where the keys go: the field with the focus, else the window.
+  private static func focusFrame(in app: NSRunningApplication) -> CGRect? {
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    if let focused = ScreenReader.element(
+      ScreenReader.attribute(root, kAXFocusedUIElementAttribute)), let rect = frame(of: focused),
+      rect.width > 0, rect.height > 0, rect.height < 400
+    {
+      return rect
     }
-    let point = CGPoint(x: rect.midX, y: rect.midY)
+    return ScreenReader.window(of: app.processIdentifier).flatMap(frame(of:))
+  }
+
+  private func click(
+    _ element: AXUIElement, in app: NSRunningApplication, doing label: String? = nil,
+    withMouse: Bool = false
+  ) async throws {
+    try requireControl()
+    if let label { pointer?.point(at: Self.frame(of: element), doing: label, presses: true) }
+    if !withMouse, AXUIElementPerformAction(element, kAXPressAction as CFString) == .success { return }
+    try await clickWithMouse(element, in: app)
+  }
+
+  /// Clicks the middle of a control's Accessibility frame, never guessed coordinates, and only if
+  /// that very control is what lies there.
+  private func clickWithMouse(_ element: AXUIElement, in app: NSRunningApplication, times: Int = 1)
+    async throws
+  {
+    func middle() -> CGPoint? {
+      Self.frame(of: element).flatMap { $0.width > 1 && $0.height > 1 ? CGPoint(x: $0.midX, y: $0.midY) : nil }
+    }
+    var point = middle()
+    if point.map({ !isAt($0, element, app) }) ?? true {
+      AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+      try await Task.sleep(for: .milliseconds(200))
+      point = middle()
+    }
+    guard let point else { throw Problem("That control cannot be clicked.") }
+    try requireControl()
     try requireOwner(of: point, app)
-    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-      guard
-        let event = CGEvent(
-          mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
-      else { throw Problem("That control cannot be clicked.") }
-      event.post(tap: .cghidEventTap)
+    guard isAt(point, element, app) else { throw Problem("Something else covers that control.") }
+    for time in 1...times {
+      for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+        guard
+          let event = CGEvent(
+            mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
+        else { throw Problem("That control cannot be clicked.") }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(time))
+        event.post(tap: .cghidEventTap)
+      }
     }
+  }
+
+  /// True when `element`, something in it, or a box right around it is what lies at `point`.
+  private func isAt(_ point: CGPoint, _ element: AXUIElement, _ app: NSRunningApplication) -> Bool {
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success, let hit
+    else { return false }
+    return Self.chain(hit, 14).contains { CFEqual($0, element) }
+      || Self.chain(element, 3).contains { CFEqual($0, hit) }
+  }
+
+  /// An element and the ones around it, from the inside out.
+  private static func chain(_ element: AXUIElement, _ limit: Int) -> [AXUIElement] {
+    var result = [element]
+    while result.count < limit,
+      let parent = ScreenReader.element(ScreenReader.attribute(result[result.count - 1], kAXParentAttribute))
+    {
+      result.append(parent)
+    }
+    return result
+  }
+
+  /// Clicks text that is no control as far as the page says.
+  private func click(_ text: String, on screen: ScreenState) async throws {
+    let app = try await front(screen)
+    guard let line = screen.line(named: text), let last, last.places.indices.contains(line),
+      let element = last.places[line]?.element
+    else { throw Problem("That exact text is not in view, or it is there more than once.") }
+    // What it says must still be there, and a control around it has a name and rules of its own.
+    guard ScreenState.isSame(ScreenReader.innerText(element), text) else {
+      throw Problem("That text changed since the screen was read.")
+    }
+    for box in Self.chain(element, 14) {
+      let role = ScreenReader.string(ScreenReader.attribute(box, kAXRoleAttribute))
+      guard role != "AXWebArea", role != kAXWindowRole else { break }
+      let isControl = ScreenReader.kind(role) != nil
+      guard isControl || ScreenReader.isPressable(box) else { continue }
+      let inside = ScreenReader.innerText(box)
+      if isControl || inside.count <= 400 {
+        throw Problem("That text belongs to the control “\(ScreenState.clean(inside, 60))”. Click that by its id.")
+      }
+    }
+    pointer?.point(at: Self.frame(of: element), doing: "Click \(text)", presses: true)
+    try await clickWithMouse(element, in: app)
+  }
+
+  func reveal(line: Int, on screen: ScreenState) async throws {
+    let app = try await front(screen)
+    try requireControl()
+    guard let last, last.places.indices.contains(line), let element = last.places[line]?.element else {
+      throw Problem("That is gone.")
+    }
+    AXUIElementSetMessagingTimeout(element, axTimeout)
+    AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+    _ = try await Self.wait(.milliseconds(400)) {
+      Self.frame(of: element).map { $0.width > 1 && $0.height > 1 } ?? false
+    }
+    pointer?.point(at: Self.frame(of: element), doing: "Found in \(name(of: app))")
   }
 
   private static func frame(of element: AXUIElement) -> CGRect? {
@@ -666,13 +1092,139 @@ enum ScreenReader {
   }
 
   private func requireOwner(of point: CGPoint, _ app: NSRunningApplication) throws {
-    var hit: AXUIElement?
-    var pid: pid_t = 0
-    guard
-      AXUIElementCopyElementAtPosition(
-        AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
-      let hit, AXUIElementGetPid(hit, &pid) == .success, pid == app.processIdentifier
-    else { throw Problem("Another window covers that control.") }
+    func owner() -> pid_t? {
+      var hit: AXUIElement?
+      var pid: pid_t = 0
+      guard
+        AXUIElementCopyElementAtPosition(
+          AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+        let hit, AXUIElementGetPid(hit, &pid) == .success
+      else { return nil }
+      return pid
+    }
+    var found = owner()
+    // The pointer lets every click through, but Accessibility may still find its window first.
+    if found == ProcessInfo.processInfo.processIdentifier, let pointer, pointer.isVisible {
+      found = pointer.whileHidden(owner)
+    }
+    guard found == app.processIdentifier else {
+      throw Problem("Another window covers that control.")
+    }
+  }
+
+  /// Opens a known app's search with its bounded shortcut, waits for a control to focus, and
+  /// accepts it only when it is a non-secure, enabled search text field owned by the same pid.
+  private func focusedSearchField(
+    in app: NSRunningApplication, shortcut: AXSearchShortcut
+  ) async throws -> (element: AXUIElement, snapshot: AXFocusedControl) {
+    let appName = name(of: app)
+    let pid = app.processIdentifier
+    func currentFocus() -> (
+      element: AXUIElement, snapshot: AXFocusedControl, verdict: AXFocusVerdict
+    )? {
+      guard let found = Desktop.focusedControl(pid: pid) else { return nil }
+      return (
+        found.element, found.snapshot,
+        AXFocusValidator.validate(found.snapshot, expectedPID: pid, appName: appName)
+      )
+    }
+    if let current = currentFocus(), current.verdict == .verifiedSearchField {
+      return (current.element, current.snapshot)
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("A password prompt is open; nothing was typed.")
+    }
+    try post(shortcut.keyCode, shortcut.usesCommand ? .maskCommand : [], to: app)
+    let deadline = ContinuousClock.now + .milliseconds(AXSearchNavigation.focusTimeoutMilliseconds)
+    var lastReason = "Focus did not move to a search field."
+    var checks = 0
+    while ContinuousClock.now < deadline, checks < AXSearchNavigation.maximumFocusChecks {
+      try await Task.sleep(for: .milliseconds(AXSearchNavigation.focusPollIntervalMilliseconds))
+      try Task.checkCancellation()
+      guard app.isActive else {
+        throw Problem("Focus moved away from \(appName) before search opened; nothing was typed.")
+      }
+      guard !IsSecureEventInputEnabled() else {
+        throw Problem("A password prompt is open; nothing was typed.")
+      }
+      if let found = currentFocus() {
+        switch found.verdict {
+        case .verifiedSearchField:
+          return (found.element, found.snapshot)
+        case .rejected(let reason):
+          lastReason = reason
+        }
+      } else {
+        lastReason = "No control has focus in \(appName)."
+      }
+      checks += 1
+    }
+    throw Problem(AXSupport.searchFallbackFailure(appName: appName, reason: lastReason))
+  }
+
+  /// Navigates to the known app search field with its shortcut and verifies focus, without typing.
+  private func focusSearchFallback(_ id: Int, on screen: ScreenState) async throws {
+    let app = try await front(screen)
+    guard last?.searchFallbackID == id, let control = screen.control(id), control.isSearch else {
+      throw Problem("That search fallback is gone; read the screen again.")
+    }
+    guard let shortcut = AXSearchNavigation.shortcut(forBundleIdentifier: app.bundleIdentifier)
+    else {
+      throw Problem(AXSupport.missingSearchFieldNotice(appName: screen.app))
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("A password prompt is open; nothing was typed.")
+    }
+    _ = try await focusedSearchField(in: app, shortcut: shortcut)
+  }
+
+  /// Safe fallback when AX exposes no search field: navigate with the app's known shortcut, verify
+  /// that focus really is on a search text field, then type. Never presses Return or sends.
+  private func typeViaSearchFallback(
+    _ text: String, submit: Bool, into id: Int, on screen: ScreenState
+  ) async throws {
+    let app = try await front(screen)
+    guard last?.searchFallbackID == id, let control = screen.control(id), control.isSearch else {
+      throw Problem("That search fallback is gone; read the screen again.")
+    }
+    guard let shortcut = AXSearchNavigation.shortcut(forBundleIdentifier: app.bundleIdentifier)
+    else {
+      throw Problem(AXSupport.missingSearchFieldNotice(appName: screen.app))
+    }
+    guard !submit else {
+      throw Problem(AXSupport.searchFallbackSubmitRefusal(appName: screen.app))
+    }
+    guard !text.isEmpty else {
+      throw Problem("Enter a search query.")
+    }
+    guard !text.unicodeScalars.contains(where: { CharacterSet.newlines.contains($0) }) else {
+      throw Problem(AXSupport.searchFallbackNewlineRefusal(appName: screen.app))
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("A password prompt is open; nothing was typed.")
+    }
+    let (element, snapshot) = try await focusedSearchField(in: app, shortcut: shortcut)
+    guard app.isActive, !IsSecureEventInputEnabled() else {
+      throw Problem("Focus moved before typing; nothing was typed.")
+    }
+    let verdict = AXFocusValidator.validate(
+      snapshot, expectedPID: app.processIdentifier, appName: screen.app)
+    guard verdict == .verifiedSearchField else {
+      let reason: String
+      if case .rejected(let rejection) = verdict { reason = rejection } else { reason = "Focus changed." }
+      throw Problem(AXSupport.searchFallbackFailure(appName: screen.app, reason: reason))
+    }
+    guard let current = Desktop.focusedControl(pid: app.processIdentifier),
+      CFEqual(current.element, element)
+    else {
+      throw Problem(
+        AXSupport.searchFallbackFailure(
+          appName: screen.app, reason: "Focus changed just before typing."))
+    }
+    let fallbackControl = ScreenControl(
+      id: id, kind: .field, label: control.label, isSearch: true)
+    try await type(text, submit: false, into: element, of: app, fallbackControl)
+    fallbackSearchValues[app.processIdentifier] = text
   }
 
   private func type(
@@ -682,15 +1234,24 @@ enum ScreenReader {
     AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     let hasFocus = { ScreenReader.attribute(element, kAXFocusedAttribute) as? Bool == true }
     if try await !Self.wait(.milliseconds(120), until: hasFocus) {
-      try click(element, in: app)
+      try await click(element, in: app)
       _ = try await Self.wait(.milliseconds(200), until: hasFocus)
     }
     // Keys go to whatever has focus, so it must be this very field.
     let root = AXUIElementCreateApplication(app.processIdentifier)
-    guard
-      let focused = ScreenReader.element(
-        ScreenReader.attribute(root, kAXFocusedUIElementAttribute)), CFEqual(focused, element)
-    else { throw Problem("The field did not take focus.") }
+    func focused() -> AXUIElement? {
+      ScreenReader.element(ScreenReader.attribute(root, kAXFocusedUIElementAttribute))
+    }
+    guard let now = focused(), CFEqual(now, element) else {
+      // Many search boxes only open a larger one. The rules must see that one first.
+      if let now = focused(),
+        let kind = ScreenReader.kind(ScreenReader.string(ScreenReader.attribute(now, kAXRoleAttribute))),
+        kind == .field || kind == .area
+      {
+        throw FieldMoved()
+      }
+      throw Problem("The field did not take focus.")
+    }
     guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
 
     // A single-line field is replaced; a longer text only gets more, so nothing is lost.
@@ -703,6 +1264,7 @@ enum ScreenReader {
     if !old.isEmpty { try await empty(element, old, of: app) }
     for chunk in Self.chunks(text) {
       try Task.checkCancellation()
+      try requireControl()
       guard app.isActive else { throw Problem("Focus moved away while typing.") }
       if chunk == "\n" {
         try post(36, [], to: app)
@@ -720,14 +1282,25 @@ enum ScreenReader {
       }
       try await Task.sleep(for: .milliseconds(12))
     }
-    // The keys are on their way; the field shows when they have arrived.
-    _ = try await Self.wait(.milliseconds(150)) { value().hasSuffix(text) && value() != old + text }
+    // The keys are on their way; the field shows when they have arrived. Return comes only then: a
+    // slow page would search for half of the words, or for the old ones.
+    let end = String(text.suffix(60))
+    let hasArrived = try await Self.wait(.milliseconds(submit ? 1200 : 150)) {
+      ScreenState.contains(value(), end) && (old.isEmpty || value() != old + text)
+    }
     // Never send or search for the old text and the new one run together.
     if !old.isEmpty, value() == old + text {
       let preview = String((old + text).prefix(120))
       throw Problem("The old text could not be replaced; the field now has “\(preview)”.")
     }
-    if submit { try post(36, [], to: app) }
+    guard submit else { return }
+    guard hasArrived else {
+      throw Problem("The text did not show up in the field, so Return was not pressed. Check the field.")
+    }
+    guard let now = focused(), CFEqual(now, element) else {
+      throw Problem("The cursor left the field while typing, so Return was not pressed.")
+    }
+    try post(36, [], to: app)
   }
 
   /// Looks again every few milliseconds, for at most `time`.
@@ -790,25 +1363,158 @@ enum ScreenReader {
     return result
   }
 
-  private func scroll(_ direction: String, in app: NSRunningApplication) throws {
-    guard let window = ScreenReader.window(of: app.processIdentifier),
-      let rect = Self.frame(of: window), rect.width > 0, rect.height > 0,
-      let event = CGEvent(
-        scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-        wheel1: Int32(rect.height * 0.7) * (direction == "up" ? 1 : -1), wheel2: 0, wheel3: 0)
+  /// Moves the part of the window that holds control `id`, or the part in its middle, by most of what
+  /// that part shows, and tells whether anything moved.
+  private func scroll(_ direction: String, at id: Int?, in app: NSRunningApplication) async throws {
+    try requireControl()
+    guard let last, let window = ScreenReader.window(of: app.processIdentifier),
+      let bounds = Self.frame(of: window), bounds.width > 0, bounds.height > 0
     else { throw Problem("Nothing to scroll.") }
-    // Windwake itself floats over a corner, so try more than the middle.
-    let points = [(0.5, 0.5), (0.35, 0.6), (0.65, 0.75), (0.25, 0.8)].map {
-      CGPoint(x: rect.minX + rect.width * $0.0, y: rect.minY + rect.height * $0.1)
+    let isSideways = direction == "left" || direction == "right"
+    let isBack = direction == "up" || direction == "left"
+    func length(_ rect: CGRect) -> CGFloat { isSideways ? rect.width : rect.height }
+
+    var part: CGRect?
+    var spots: [CGPoint] = []
+    let anchor = id.flatMap { last.elements[$0]?.element }
+    if let id {
+      guard let anchor else { throw Problem("Control \(id) is gone.") }
+      if Self.frame(of: anchor).map({ $0.width < 2 || $0.height < 2 }) ?? true {
+        AXUIElementPerformAction(anchor, "AXScrollToVisible" as CFString)
+        try await Task.sleep(for: .milliseconds(150))
+      }
+      // The smallest box around it that is large enough to be what scrolls.
+      part = Self.chain(anchor, 14).lazy.compactMap(Self.frame(of:)).map { $0.intersection(bounds) }
+        .first { !$0.isEmpty && self.isPart($0, length: length($0)) }
+      if let rect = Self.frame(of: anchor)?.intersection(bounds), !rect.isEmpty {
+        spots.append(CGPoint(x: rect.midX, y: rect.midY))
+      }
+      if let part { spots.append(CGPoint(x: part.midX, y: part.midY)) }
+    } else {
+      // Windwake itself floats over a corner, so try more than the middle.
+      spots = [(0.5, 0.5), (0.35, 0.6), (0.65, 0.75), (0.25, 0.8)].map {
+        CGPoint(x: bounds.minX + bounds.width * $0.0, y: bounds.minY + bounds.height * $0.1)
+      }
     }
-    guard let point = points.first(where: { (try? requireOwner(of: $0, app)) != nil }) else {
+    guard let point = spots.first(where: { (try? requireOwner(of: $0, app)) != nil }) else {
       throw Problem("Another window covers \(app.localizedName ?? "the app").")
     }
+    if part == nil {
+      let root = AXUIElementCreateApplication(app.processIdentifier)
+      AXUIElementSetMessagingTimeout(root, axTimeout)
+      var hit: AXUIElement?
+      if AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success, let hit {
+        part = Self.chain(hit, 14).lazy.compactMap(Self.frame(of:)).map { $0.intersection(bounds) }
+          .first { !$0.isEmpty && self.isPart($0, length: length($0)) }
+      }
+    }
+    let area = part ?? bounds
+    let before = samples(in: area, of: last)
+    pointer?.point(at: point, doing: "Scroll \(direction)")
+    // A little less than it shows, so that nothing is skipped.
+    let distance = Int32(length(area) * 0.8) * (isBack ? 1 : -1)
+    guard
+      let event = CGEvent(
+        scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+        wheel1: isSideways ? 0 : distance, wheel2: isSideways ? distance : 0, wheel3: 0)
+    else { throw Problem("Nothing to scroll.") }
     event.location = point
+    event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
     event.post(tap: .cghidEventTap)
+    if try await hasMoved(before) {
+      outcome = StepOutcome(moved: true, note: nil)
+      return
+    }
+    try requireControl()
+    // Not every part listens to the wheel. What comes next in that direction can be asked for.
+    if let next = hiddenNeighbor(isBack: isBack, isSideways: isSideways, anchor: anchor, id: id, in: last) {
+      AXUIElementPerformAction(next, "AXScrollToVisible" as CFString)
+      if try await hasMoved(before + [Sample(next)]) {
+        outcome = StepOutcome(moved: true, note: nil)
+        return
+      }
+    }
+    outcome = StepOutcome(
+      moved: false,
+      note: "nothing moved: this part is at its end that way or does not scroll. For another part give the id of a control in it")
+  }
+
+  private func isPart(_ rect: CGRect, length: CGFloat) -> Bool {
+    length >= 200 && min(rect.width, rect.height) >= 20
+  }
+
+  /// Where something was and what it said, to see whether it moved. Long lists reuse their rows: they
+  /// stay in place and say something else.
+  @MainActor private struct Sample {
+    let element: AXUIElement
+    let frame: CGRect?
+    let text: String
+    init(_ element: AXUIElement) {
+      self.element = element
+      frame = DesktopWorld.frame(of: element)
+      text = ScreenReader.innerText(element, limit: 6)
+    }
+    var isSame: Bool {
+      let now = Sample(element)
+      guard let old = frame, let new = now.frame else { return frame == now.frame && text == now.text }
+      return abs(old.minX - new.minX) < 2 && abs(old.minY - new.minY) < 2
+        && abs(old.width - new.width) < 2 && abs(old.height - new.height) < 2 && text == now.text
+    }
+  }
+
+  /// Up to 10 things in view inside `area`, from its start to its end.
+  private func samples(in area: CGRect, of read: ScreenRead) -> [Sample] {
+    let shown = read.places.indices.filter { !read.state.hidden.contains($0) }.compactMap { read.places[$0]?.element }
+    let step = max(1, shown.count / 60)
+    let inside = stride(from: 0, to: shown.count, by: step).map { shown[$0] }.filter {
+      Self.frame(of: $0).map { $0.width > 1 && $0.height > 1 && area.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+        ?? false
+    }
+    let gap = max(1, inside.count / 10)
+    return stride(from: 0, to: inside.count, by: gap).prefix(10).map { Sample(inside[$0]) }
+  }
+
+  /// Waits for a move to begin, at most 400 ms, and then for it to end.
+  private func hasMoved(_ before: [Sample]) async throws -> Bool {
+    guard !before.isEmpty else {
+      try await Task.sleep(for: .milliseconds(300))
+      return true
+    }
+    guard try await Self.wait(.milliseconds(400), until: { before.contains { !$0.isSame } }) else { return false }
+    var last = before.map { Self.frame(of: $0.element) }
+    for _ in 0..<12 {
+      try await Task.sleep(for: .milliseconds(40))
+      let now = before.map { Self.frame(of: $0.element) }
+      if now == last { break }
+      last = now
+    }
+    return true
+  }
+
+  /// The first thing out of view after what is in view, or before it.
+  private func hiddenNeighbor(
+    isBack: Bool, isSideways: Bool, anchor: AXUIElement?, id: Int?, in read: ScreenRead
+  ) -> AXUIElement? {
+    let state = read.state
+    var from: Int?
+    if let id { from = state.lines.firstIndex { if case .control(let c) = $0 { c.id == id } else { false } } }
+    guard let start = from ?? (isBack ? state.inView?.lowerBound : state.inView.map { $0.upperBound - 1 }) else {
+      return nil
+    }
+    // Sideways without a part to do it in means nothing.
+    if isSideways, anchor == nil { return nil }
+    let around = anchor.map { Array(Self.chain($0, 4).dropFirst()) } ?? []
+    let order = isBack ? Array(stride(from: start, through: 0, by: -1)) : Array(start..<state.lines.count)
+    for index in order.prefix(anchor == nil ? 2000 : 200) where state.hidden.contains(index) {
+      guard let element = read.places[index]?.element else { continue }
+      guard !around.isEmpty else { return element }
+      if Self.chain(element, 4).contains(where: { box in around.contains { CFEqual($0, box) } }) { return element }
+    }
+    return nil
   }
 
   private func post(_ code: CGKeyCode, _ flags: CGEventFlags, to app: NSRunningApplication) throws {
+    try requireControl()
     guard app.isActive else { throw Problem("Focus moved away.") }
     for down in [true, false] {
       guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
@@ -824,6 +1530,7 @@ enum ScreenReader {
     .enter: (36, []), .escape: (53, []), .tab: (48, []), .up: (126, []), .down: (125, []),
     .left: (123, []), .right: (124, []), .newTab: (17, .maskCommand), .closeTab: (13, .maskCommand),
     .find: (3, .maskCommand), .reload: (15, .maskCommand), .back: (33, .maskCommand),
-    .address: (37, .maskCommand), .new: (45, .maskCommand),
+    .address: (37, .maskCommand), .new: (45, .maskCommand), .pageUp: (116, []), .pageDown: (121, []),
+    .home: (115, []), .end: (119, []),
   ]
 }

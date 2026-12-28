@@ -124,6 +124,7 @@ require_cmd cmake
 require_cmd cargo
 require_cmd git
 require_cmd python3
+require_cmd patch
 if [[ "$PLATFORM" == "macos" ]]; then
   require_cmd codesign
   require_cmd otool
@@ -175,6 +176,24 @@ fi
 # 1. Build static transcription-only whisper-cli + hewn-whisper-helper.
 rm -rf "$SRC/whisper/examples/hewn-whisper-helper"
 cp -R "$SRC/afterquill/scripts/worker-helper" "$SRC/whisper/examples/hewn-whisper-helper"
+# The helper makes a fresh decoding state for every request. Loading the model "with params" makes one
+# more that nothing uses: about 360 MB for Whisper Large v3 and 80 MB for Small.
+HELPER_CPP="$SRC/whisper/examples/hewn-whisper-helper/hewn-whisper-helper.cpp"
+perl -pi -e 's/\bwhisper_init_from_file_with_params\(/whisper_init_from_file_with_params_no_state(/' "$HELPER_CPP"
+if [[ "$(grep -c "whisper_init_from_file_with_params_no_state(" "$HELPER_CPP")" != 1 ]] ||
+  ! grep -q "whisper_init_state(ctx)" "$HELPER_CPP"; then
+  echo "error: hewn-whisper-helper changed; check how it creates its decoding state" >&2
+  exit 1
+fi
+# Lets the helper map a prepared copy of the weights instead of holding them in memory of its own. The
+# file is taken from the verified archive each time, so the patch is never applied twice.
+WHISPER_PATCH="$ROOT/scripts/patches/whisper-map-weights.patch"
+if [[ ! -f "$SRC/whisper.tar.gz" ]]; then
+  echo "error: the whisper.cpp archive is gone; remove $SRC and build again" >&2
+  exit 1
+fi
+tar -xzf "$SRC/whisper.tar.gz" -C "$SRC/whisper" --strip-components=1 "whisper.cpp-$WHISPER_COMMIT/src/whisper.cpp"
+patch -s -p1 --fuzz=0 -d "$SRC/whisper" < "$WHISPER_PATCH"
 if ! grep -q "add_subdirectory(hewn-whisper-helper)" "$SRC/whisper/examples/CMakeLists.txt"; then
   printf '\n# Afterquill warm speech helper\nadd_subdirectory(hewn-whisper-helper)\n' >> "$SRC/whisper/examples/CMakeLists.txt"
 fi
@@ -347,6 +366,7 @@ fi
   echo "   Source: https://github.com/$WHISPER_REPO/tree/$WHISPER_COMMIT"
   echo "   Tarball SHA-256: $WHISPER_TAR_SHA"
   echo "   License: MIT (reproduced below)"
+  echo "   Changed for Windwake: scripts/patches/whisper-map-weights.patch (weights can be mapped from a file)"
   echo
   echo "3. parakeet.cpp (parakeet-cli, GGUF Parakeet runtime) — $PARAKEET_TAG ($PARAKEET_COMMIT)"
   echo "   Source: https://github.com/$PARAKEET_REPO/tree/$PARAKEET_COMMIT"

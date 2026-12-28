@@ -15,22 +15,24 @@ struct HomeWindow: View {
 
   private var bar: QuickBar { model.bar }
   private var task: AgentLoop { model.agent.loop }
-  private var phase: TaskPhase { TaskPhase.from(bar: bar, loop: task) }
   private var showsActiveCard: Bool { task.state != .idle }
 
   var body: some View {
-    GeometryReader { proxy in
+    let phase = TaskPhase.from(bar: bar, loop: task, sessionSnapshot: model.agentSessionSnapshot)
+    let interaction = bar.interaction
+    let missing = model.missing
+    return GeometryReader { proxy in
       let isNarrow = proxy.size.width < 540
       let isShort = proxy.size.height < 480
 
       VStack(alignment: .leading, spacing: 0) {
-        header(isNarrow: isNarrow)
+        header(isNarrow: isNarrow, phase: phase)
           .padding(.leading, 72)
           .padding(.trailing, isNarrow ? 14 : 20)
           .padding(.top, 12)
           .padding(.bottom, 10)
 
-        if model.capture.status.showsPill {
+        if model.capture.shouldShowSharingIndicator {
           HStack {
             CaptureStatusPill(capture: model.capture)
             Spacer(minLength: 0)
@@ -39,16 +41,16 @@ struct HomeWindow: View {
           .padding(.bottom, 6)
         }
 
-        heroStage(isNarrow: isNarrow, isShort: isShort)
+        heroStage(isNarrow: isNarrow, isShort: isShort, phase: phase, interaction: interaction)
 
         Rectangle().fill(Look.line).frame(height: 1)
 
         if showsDrawer {
-          secondaryDrawer(isNarrow: isNarrow)
+          secondaryDrawer(isNarrow: isNarrow, missing: missing)
             .transition(.opacity)
         }
 
-        footer(isNarrow: isNarrow)
+        footer(isNarrow: isNarrow, phase: phase, interaction: interaction)
           .padding(.horizontal, isNarrow ? 14 : 22)
           .padding(.vertical, 10)
           .background(Look.fill.opacity(0.42))
@@ -73,7 +75,7 @@ struct HomeWindow: View {
       bar.leaveWindow()
     }
     .onChange(of: bar.isDocked) { if bar.isDocked { isTyping = true } }
-    .onChange(of: model.missing.count) { _, count in
+    .onChange(of: missing.count) { _, count in
       if count > 0 { showsDrawer = true }
     }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
@@ -104,7 +106,18 @@ struct HomeWindow: View {
     ) {
       VisualConsentSheet(
         capture: model.capture,
-        selection: model.capture.pendingConsentSelection ?? model.providers.activeSelection
+        selection: model.capture.pendingConsentSelection ?? model.providers.activeSelection,
+        sessionApprovalApps: model.capture.candidateVisualSessionApps,
+        onGrantSession: { approvedApps in
+          model.capture.grantConsentForActiveSession(
+            approvedApps: approvedApps,
+            sessionID: model.capture.activeSessionID,
+            approveCurrentDisplay: {
+              if case .display = model.capture.policy.target { return true }
+              return false
+            }()
+          )
+        }
       ) { approved, requestID in
         if let requestID {
           task.resolveVisualConsent(id: requestID, approved: approved)
@@ -115,7 +128,7 @@ struct HomeWindow: View {
 
   // MARK: Header
 
-  private func header(isNarrow: Bool) -> some View {
+  private func header(isNarrow: Bool, phase: TaskPhase) -> some View {
     HStack(spacing: 10) {
       HStack(spacing: 8) {
         WindwakeIcon(size: 24)
@@ -129,7 +142,10 @@ struct HomeWindow: View {
 
       Spacer(minLength: 6)
 
-      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: !isNarrow && phase.source.displaysInBadge)
+      HomeStateBadge(
+        bar: bar,
+        phase: phase,
+        showsSource: !isNarrow && phase.source.displaysInBadge)
 
       Button {
         appearance.cycle()
@@ -163,13 +179,18 @@ struct HomeWindow: View {
 
   // MARK: Airflow Hero Stage
 
-  private func heroStage(isNarrow: Bool, isShort: Bool) -> some View {
-    VStack(spacing: 0) {
+  private func heroStage(
+    isNarrow: Bool, isShort: Bool, phase: TaskPhase, interaction: InteractionPresentation
+  ) -> some View {
+    let current = interaction
+    return VStack(spacing: 0) {
       if showsActiveCard {
         AgentCard(
           loop: task,
+          sessionSnapshot: model.agentSessionSnapshot,
           isCard: false,
           isListening: { bar.isAnswering },
+          onResume: { model.agent.resume() },
           observationStatus: { model.agent.observationStatus },
           onRetry: {
             let goal = task.goal
@@ -187,7 +208,7 @@ struct HomeWindow: View {
         )
         .padding(.horizontal, isNarrow ? 18 : 30)
         .padding(.top, isShort ? 10 : 18)
-        .padding(.bottom, isShort ? 14 : 22)
+        .padding(.bottom, isShort ? 10 : 16)
         .frame(maxWidth: 660)
       } else {
         Group {
@@ -200,19 +221,29 @@ struct HomeWindow: View {
               .padding(.horizontal, isNarrow ? 28 : 56)
               .padding(.vertical, isShort ? 18 : 32)
           } else {
-            AirflowRibbon(
-              isLive: phase.isMicLive,
-              level: bar.mic.level,
+            HomeAirflowRibbon(
+              bar: bar,
+              phase: phase,
               height: isShort ? 64 : 104,
               compact: isShort)
           }
         }
+      }
 
-        VStack(spacing: isShort ? 8 : 11) {
+      VStack(spacing: isShort ? 8 : 11) {
+        if let partial = bar.partialTranscript, partial.text != bar.text {
+          PartialTranscriptStrip(partial: partial)
+            .frame(maxWidth: 560, alignment: .leading)
+        }
+        if !bar.pendingBusyInstructions.isEmpty || bar.activeRedirect != nil {
+          PendingBusyInstructionsStrip(bar: bar)
+            .frame(maxWidth: 560)
+        }
+        if !bar.isAsking && current.allowsTypedInput {
           TextField(
             "",
             text: Binding(
-              get: { bar.isOpen ? bar.text : "" },
+              get: { bar.text },
               set: { value in
                 if !bar.isOpen {
                   guard !value.isEmpty else { return }
@@ -220,58 +251,106 @@ struct HomeWindow: View {
                 }
                 bar.typed(value)
               }),
-            prompt: Text("What should I do?").foregroundStyle(Look.quiet.opacity(0.85))
+            prompt: Text(current.typedPlaceholder).foregroundStyle(Look.quiet.opacity(0.85))
           )
           .textFieldStyle(.plain)
-          .font(Look.yours(isNarrow || isShort ? 22 : 27))
+          .font(Look.yours(bar.isTaskActive ? 18 : (isNarrow || isShort ? 22 : 27)))
           .multilineTextAlignment(.center)
           .foregroundStyle(Look.ink)
           .focused($isTyping)
-          .onSubmit { bar.submit() }
+          .onSubmit { submitFromHome() }
           .onExitCommand { bar.escape() }
-          .accessibilityLabel("Request")
+          .accessibilityLabel(bar.isTaskActive ? "Redirect or queue instruction" : "Request")
           .padding(.horizontal, 12)
           .frame(maxWidth: 540)
-
-          Text(hintText)
-            .font(Look.ours(12.5))
-            .foregroundStyle(Look.quiet)
-            .multilineTextAlignment(.center)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 24)
-
-          actionRow
-            .padding(.top, 4)
         }
-        .padding(.horizontal, isNarrow ? 16 : 28)
-        .padding(.bottom, isShort ? 16 : 24)
+
+        Text(hintText)
+          .font(Look.ours(12.5))
+          .foregroundStyle(Look.quiet)
+          .multilineTextAlignment(.center)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 24)
+
+        actionRow(interaction: interaction)
+          .padding(.top, 4)
       }
+      .padding(.horizontal, isNarrow ? 16 : 28)
+      .padding(.bottom, isShort ? 16 : 24)
     }
     .frame(maxWidth: .infinity)
   }
 
-  private var actionRow: some View {
-    HStack(spacing: 10) {
-      let hasDraft = bar.isOpen && !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      if bar.isActivelyListening || bar.isStartingMicrophone || hasDraft || bar.isStarting {
-        Button("Cancel") { bar.escape() }
-          .buttonStyle(WordButton())
-          .accessibilityHint("Cancels the draft or stops listening.")
-      }
+  private var hasDraft: Bool {
+    bar.isOpen && !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
 
-      if hasDraft {
-        Button {
-          bar.submit()
-        } label: {
-          HStack(spacing: 6) {
-            Text("Run task")
-            Text("↵").opacity(0.75)
+  private func submitFromHome() {
+    guard bar.isOpen || !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    if !bar.isOpen { bar.open(docked: true, listens: false) }
+    bar.submit()
+  }
+
+  private func actionRow(interaction: InteractionPresentation) -> some View {
+    let current = interaction
+    return HStack(spacing: 10) {
+      if showsActiveCard {
+        if bar.isTaskActive {
+          Button(current.stopLabel ?? "Stop task") {
+            bar.stopActiveTask(reason: "Stopped by user.")
+          }
+          .buttonStyle(WordButton(isDestructive: true))
+          .accessibilityLabel(current.stopLabel ?? "Stop task")
+          .help(current.stopHelp ?? "Stop the running task immediately (Esc)")
+          if bar.isOpen {
+            Button(current.dismissLabel) { bar.dismiss() }
+              .buttonStyle(WordButton())
+              .accessibilityLabel(current.dismissLabel)
+              .help(current.dismissHelp)
+          }
+        } else {
+          Button(current.dismissLabel) {
+            bar.close()
+          }
+          .buttonStyle(WordButton())
+          .accessibilityLabel(current.dismissLabel)
+          .help("Clear the finished task card")
+        }
+        if current.allowsTypedInput {
+          MicButton(bar: bar, size: 34) {
+            if !bar.isOpen {
+              bar.open(docked: true, listens: false)
+            } else if bar.isActivelyListening || bar.isStartingMicrophone {
+              bar.silence()
+            } else {
+              bar.listen()
+            }
           }
         }
-        .buttonStyle(WordButton(isMain: true))
-        .accessibilityLabel("Run task")
       } else {
+        if bar.isStarting {
+          Button("Run now") { bar.runNow() }
+            .buttonStyle(WordButton(isMain: true))
+            .accessibilityLabel("Run now")
+            .help("Run immediately without waiting")
+          Button("Cancel") { bar.stopListeningOrDraft() }
+            .buttonStyle(WordButton())
+            .accessibilityLabel("Cancel start")
+        } else {
+          if bar.isActivelyListening || bar.isStartingMicrophone || hasDraft {
+            Button(current.stopLabel ?? "Cancel") { bar.stopListeningOrDraft() }
+              .buttonStyle(WordButton())
+              .accessibilityLabel(current.stopLabel ?? "Cancel")
+              .help(current.stopHelp ?? "Stops listening or clears the draft without hiding the window.")
+          }
+          if hasDraft {
+            Button(current.typedSubmitTitle) { submitFromHome() }
+              .buttonStyle(WordButton(isMain: true))
+              .accessibilityLabel(current.typedSubmitTitle)
+              .help("\(current.typedSubmitTitle) (Return)")
+          }
+        }
         MicButton(bar: bar, size: 38) {
           if !bar.isOpen {
             bar.open(docked: true)
@@ -303,7 +382,7 @@ struct HomeWindow: View {
   }
 
   private var hintText: String {
-    if bar.isOpen, bar.isActivelyListening || bar.isStartingMicrophone || !bar.message.hasPrefix("Done") {
+    if bar.isOpen || showsActiveCard || !bar.message.isEmpty {
       return bar.hint
     }
     if !model.providers.hasActiveCredential {
@@ -316,14 +395,14 @@ struct HomeWindow: View {
 
   // MARK: Secondary Drawer (Setup, Privacy Notice, Examples, History)
 
-  private func secondaryDrawer(isNarrow: Bool) -> some View {
+  private func secondaryDrawer(isNarrow: Bool, missing: [AppModel.Missing]) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 20) {
         if !remoteNoticeAccepted {
           remoteDataBanner
         }
-        if !model.missing.isEmpty {
-          setupSection
+        if !missing.isEmpty {
+          setupSection(missing: missing)
         }
         if model.activity.isEmpty {
           examplesSection
@@ -367,14 +446,14 @@ struct HomeWindow: View {
     }
   }
 
-  private var setupSection: some View {
+  private func setupSection(missing: [AppModel.Missing]) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       Text("Still to set up")
         .font(Look.ours(12, .semibold))
         .foregroundStyle(Look.quiet)
       VStack(spacing: 0) {
-        ForEach(model.missing) { item in
-          if item.id != model.missing.first?.id {
+        ForEach(missing) { item in
+          if item.id != missing.first?.id {
             Rectangle().fill(Look.line).frame(height: 1)
           }
           HStack(spacing: 14) {
@@ -402,7 +481,7 @@ struct HomeWindow: View {
                 openSettings()
               }
             }
-            .buttonStyle(WordButton(isMain: item == model.missing.first))
+            .buttonStyle(WordButton(isMain: item == missing.first))
           }
           .padding(.horizontal, 14)
           .padding(.vertical, 11)
@@ -524,7 +603,9 @@ struct HomeWindow: View {
 
   // MARK: Footer
 
-  private func footer(isNarrow: Bool) -> some View {
+  private func footer(
+    isNarrow: Bool, phase: TaskPhase, interaction: InteractionPresentation
+  ) -> some View {
     let speechSummary = model.speechStatusSummary
     return HStack(spacing: 10) {
       ModelPickerPopoverButton(providers: model.providers, isTaskRunning: task.state.isActive)
@@ -554,7 +635,15 @@ struct HomeWindow: View {
 
       Spacer(minLength: 8)
 
-      if bar.usesHotKey && !isNarrow {
+      if let perf = bar.performance ?? model.lastPerformance {
+        Text(perf.compactSummary)
+          .font(Look.mono(10.5, .medium))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+          .help(perf.detailLine)
+      }
+
+      if bar.usesHotKey && !isNarrow && bar.performance == nil && model.lastPerformance == nil {
         Text("⌥Space")
           .font(Look.mono(11, .medium))
           .foregroundStyle(Look.quiet)
@@ -563,13 +652,46 @@ struct HomeWindow: View {
           .background(Look.fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
       }
 
-      if phase.isActive || (bar.isOpen && !bar.text.isEmpty) {
-        Text("Esc to stop")
+      let shortcut = interaction.shortcutHint
+      if !shortcut.isEmpty {
+        Text(shortcut)
+          .font(Look.ours(11.5, .medium))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+      } else if phase.isActive || (bar.isOpen && !bar.text.isEmpty) {
+        Text(bar.isTaskActive ? "Esc stops task" : "Esc clears")
           .font(Look.ours(11.5, .medium))
           .foregroundStyle(Look.quiet)
           .lineLimit(1)
       }
     }
+  }
+}
+
+/// Isolates live mic-level observation so meter updates do not redraw all of HomeWindow.
+private struct HomeStateBadge: View {
+  let bar: QuickBar
+  let phase: TaskPhase
+  let showsSource: Bool
+
+  var body: some View {
+    StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: showsSource)
+  }
+}
+
+/// Isolates live mic-level observation for the ribbon without changing AirflowRibbon's API.
+private struct HomeAirflowRibbon: View {
+  let bar: QuickBar
+  let phase: TaskPhase
+  let height: CGFloat
+  let compact: Bool
+
+  var body: some View {
+    AirflowRibbon(
+      isLive: phase.isMicLive,
+      level: bar.mic.level,
+      height: height,
+      compact: compact)
   }
 }
 
@@ -582,13 +704,17 @@ private struct HistoryRow: View {
   @FocusState private var isActionFocused: Bool
 
   private var status: HistoryStatus {
-    HistoryStatus.from(outcome: item.outcome, result: item.result)
+    HistoryStatus.from(
+      outcome: item.outcome,
+      result: item.result,
+      performanceSummary: item.performanceSummary
+    )
   }
 
-  private var statusLabel: String { status.label(origin: item.origin) }
-
   var body: some View {
-    HStack(alignment: .top, spacing: 12) {
+    let status = self.status
+    let statusLabel = status.label(origin: item.origin)
+    return HStack(alignment: .top, spacing: 12) {
       Image(systemName: status.symbol)
         .font(Look.ours(12, .semibold))
         .foregroundStyle(status.color)
@@ -615,6 +741,13 @@ private struct HistoryRow: View {
             .foregroundStyle(Look.quiet)
             .lineSpacing(2)
             .lineLimit(isOpen ? nil : 2)
+        }
+        if let summary = item.performanceSummary, !summary.isEmpty {
+          Text(summary)
+            .font(Look.mono(10.5, .medium))
+            .foregroundStyle(Look.quiet.opacity(0.85))
+            .lineLimit(1)
+            .help(item.performanceDetail ?? summary)
         }
       }
       .textSelection(.enabled)

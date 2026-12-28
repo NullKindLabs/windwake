@@ -14,6 +14,20 @@ import SwiftUI
   init() {
     let model = AppModel()
     _model = State(wrappedValue: model)
+    #if DEBUG
+      // Neither may touch the keychain, the microphone or anyone's files.
+      if HomeSmoke.isAsked {
+        AppDelegate.onDidFinishLaunching = {
+          Task {
+            await EarlySmoke.runIfAsked()
+            await LiveSmoke.runIfAsked()
+            AgentPointer.savePictureIfAsked()
+            await HomeSmoke.runIfAsked(model)
+          }
+        }
+        return
+      }
+    #endif
     if !Self.isCheck {
       AppDelegate.onDidFinishLaunching = { model.start() }
     }
@@ -24,6 +38,9 @@ import SwiftUI
       if Self.isCheck { Panel().onAppear { NSApp.activate() } } else {
         HomeWindow(model: model)
           .task {
+            #if DEBUG
+              guard !HomeSmoke.isAsked else { return }
+            #endif
             model.start()
             guard !AppDelegate.didRunHomeTask else { return }
             AppDelegate.didRunHomeTask = true
@@ -60,6 +77,8 @@ import SwiftUI
       .restorationBehavior(.disabled)
 
     Settings { SettingsView(model: model) }
+      .windowResizability(.contentMinSize)
+      .defaultSize(SettingsView.size)
 
     MenuBarExtra {
       MenuBarContents(model: model, appearance: appearance)
