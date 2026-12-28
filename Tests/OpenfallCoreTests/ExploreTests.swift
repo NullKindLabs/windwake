@@ -278,6 +278,12 @@ private actor Script: AgentBrain {
     let loop = try await run(world, script, goal: "find job 7")
     expect(loop.state == .finished("ok") && world.top <= 7, "\(loop.state) \(world.top)")
     let prompts = await script.prompts
+    // Further up than one search reaches: it does not turn around halfway.
+    let long = BoardWorld()
+    (long.rows, long.top) = (260, 245)
+    let patient = Script([find, find, find, #"{"do":"answer","text":"ok"}"#])
+    _ = try await run(long, patient, goal: "find job 7")
+    expect(long.top <= 7, "\(long.top)")
     expect(prompts[1].contains("find looks upwards next") && prompts[2].contains("found “Job 7”"))
   }
 

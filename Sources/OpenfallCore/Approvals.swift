@@ -217,10 +217,10 @@ extension AgentPolicy {
   /// How many words of `text` were read in another app or site and are neither in the request nor on
   /// the page that would get them: all of them, or at least three in a row, or a longer number.
   static func carriedWords(_ text: String, goal: String, elsewhere: [String], on screen: ScreenState) -> Int {
-    let own = Array(words(ScreenState.folded(text)).prefix(300))
+    let own = words(ScreenState.folded(text, limit: 20_000))
     guard !own.isEmpty, !elsewhere.isEmpty, !comesFromGoal(text, goal: goal) else { return 0 }
     let page = screen.pageWords
-    let request = " " + words(ScreenState.folded(goal)).joined(separator: " ") + " "
+    let request = " " + words(ScreenState.folded(goal, limit: 20_000)).joined(separator: " ") + " "
     func isCarried(_ part: some Collection<String>) -> Bool {
       let whole = " " + part.joined(separator: " ") + " "
       return !request.contains(whole) && elsewhere.contains { $0.contains(whole) } && !page.contains(whole)
@@ -241,10 +241,6 @@ extension AgentPolicy {
   static func privateReason(
     _ text: String, goal: String, elsewhere: [String] = [], carried: Int = 0, on screen: ScreenState
   ) -> String? {
-    let here = carriedWords(text, goal: goal, elsewhere: elsewhere, on: screen)
-    if here >= 3 || here > 0 && (text.count(where: \.isNumber) >= 4 || carried + here > 6) {
-      return "This was read in another app or site, and the page can read it."
-    }
     let reason = "This looks private, and your request did not give it. The page can read it."
     let known = goal.lowercased()
     let page = screen.pageWords
@@ -264,7 +260,12 @@ extension AgentPolicy {
       let number = String(run.output), digits = number.filter(\.isNumber)
       return digits.count >= 9 && !digitsOfGoal.contains(digits) && !isKnown(number)
     }
-    return hasNumber ? reason : nil
+    if hasNumber { return reason }
+    let here = carriedWords(text, goal: goal, elsewhere: elsewhere, on: screen)
+    if here >= 3 || here > 0 && (text.count(where: \.isNumber) >= 4 || carried + here > 6) {
+      return "This was read in another app or site, and the page can read it."
+    }
+    return nil
   }
 
   static func isMessage(_ control: ScreenControl) -> Bool {

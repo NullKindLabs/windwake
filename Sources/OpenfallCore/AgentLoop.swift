@@ -1785,6 +1785,8 @@ public enum AgentPrompt {
           }
           let looked = screens == 0 ? "" : ", \(screens) screens further \(way)"
           guard screens < 20, clock.now - began < .seconds(12) else {
+            // Goes on in the same direction the next time.
+            if goesUp { lookedToEnd = here }
             return StepOutcome(moved: true, note: "not found so far\(looked); there may be more \(goesUp ? "above" : "below")", didWork: false)
           }
           try await world.perform(.scroll(way), on: here)

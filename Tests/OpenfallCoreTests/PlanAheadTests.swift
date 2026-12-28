@@ -354,22 +354,30 @@ private actor Shaky {
     func asks(
       _ text: String, in label: String = "Name", page: String = "", carried: Int = 0, goal: String = "find a trip",
       tab: String = "", kind: ScreenControl.Kind = .field, submit: Bool = false
-    ) -> Bool {
+    ) -> Bool { reason(text, in: label, page: page, carried: carried, goal: goal, tab: tab, kind: kind, submit: submit) != nil }
+    func reason(
+      _ text: String, in label: String = "Name", page: String = "", carried: Int = 0, goal: String = "find a trip",
+      tab: String = "", kind: ScreenControl.Kind = .field, submit: Bool = false
+    ) -> String? {
       let screen = ScreenState(
         app: "A", window: "w", isBrowser: true,
         lines: [.text(page), .control(ScreenControl(id: 1, kind: kind, label: label, isSearch: label == "Search")), .text(tab)],
         browserLines: [2])
-      let mail = ScreenState(app: "Mail", window: "", lines: [.text("About Project Blue Heron, call Sam in Lisbon. Code 48213, from your account page")])
+      let mail = ScreenState(app: "Mail", window: "", lines: [.text("About Project Blue Heron, call Sam in Lisbon. Code 48213, from your account page, sam@example.com")])
       let verdict = AgentPolicy.decide(
         .type(id: 1, text: text, submit: submit), on: screen, goal: goal, granted: ["A"], approvals: Approvals(),
         elsewhere: [mail.allWords], carried: carried)
-      return if case .confirm = verdict { true } else { false }
+      return if case .confirm(let reason) = verdict { reason } else { nil }
     }
     expect(asks("Project Blue Heron") && asks("Project Blue Heron", in: "Search"), "three words read in the mail")
     expect(asks("sam@example.com", in: "Search"), "a search field reads along too")
     expect(!asks("Project Blue Heron", goal: "find a trip for project blue heron"))
     expect(!asks("Project Blue Heron", page: "News of Project Blue Heron"), "the page has it already")
     expect(asks("Project Blue Heron flights", in: "Search") && asks("my 48213 trip"), "inside other words too")
+    expect(reason("sam@example.com") != reason("Project Blue Heron"), "a yes to an address is none to a text")
+    expect(asks(Array(repeating: "word", count: 350).joined(separator: " ") + " Project Blue Heron", goal: "write something word"))
+    let far = ScreenState(app: "Mail", window: "", lines: [.text(String(repeating: "blah ", count: 400) + "deep secret plan")])
+    expect(far.allWords.contains("deep secret plan"), "a long mail is read to its end")
     expect(!asks("trips from your account page"), "everyday words are nobody's secret")
     expect(asks("Project Blue Heron", tab: "Project Blue Heron"), "the page does not see the other tabs")
     expect(asks("Project Blue Heron", in: "Search", kind: .area, submit: true))

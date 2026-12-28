@@ -576,7 +576,7 @@ enum ScreenReader {
     // counts its mails anew, or notes something behind the address, is still the same.
     func page(_ url: URL?) -> String? { url.map { ($0.host() ?? "") + $0.path() } }
     guard let was = page(last.address), let there = page(now.address), was == there else { return false }
-    return last.address?.fragment() == now.address?.fragment()
+    return last.address?.query() == now.address?.query() && last.address?.fragment() == now.address?.fragment()
       || ScreenState.topic(last.state.window) == ScreenState.topic(now.state.window)
   }
   private var seenWindow: AXUIElement?
@@ -1581,9 +1581,9 @@ enum ScreenReader {
     // The key goes to one player, and what was heard may have been another app: then it has just
     // started something, and is pressed once more.
     if let playing {
-      for _ in 0..<8 {
-        try? await Task.sleep(for: .milliseconds(100))
-        guard let now = SwitchState.playing(), !now.isSubset(of: playing) else { continue }
+      // A short sound of another app is over by then, and music that did stop is not started again.
+      try? await Task.sleep(for: .milliseconds(1200))
+      if let now = SwitchState.playing(), now.isStrictSuperset(of: playing) {
         try await send(command, to: front)
         throw Problem("What is playing does not listen to the pause key.")
       }

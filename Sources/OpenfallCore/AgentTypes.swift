@@ -126,7 +126,7 @@ public struct ScreenState: Equatable, Sendable {
   }
   /// All that can be read here, as plain words, to find out where a text comes from.
   var allWords: String {
-    " " + lines.map { AgentPolicy.words(Self.folded(Self.content($0))).joined(separator: " ") }
+    " " + lines.map { AgentPolicy.words(Self.folded(Self.content($0), limit: 20_000)).joined(separator: " ") }
       .joined(separator: " | ") + " "
   }
 
@@ -136,7 +136,7 @@ public struct ScreenState: Equatable, Sendable {
       if case .control(let control) = lines[index], control.isBrowserUI { return false }
       return !browserLines.contains(index)
     }
-    return " " + own.map { AgentPolicy.words(Self.folded(Self.content(lines[$0]))).joined(separator: " ") }
+    return " " + own.map { AgentPolicy.words(Self.folded(Self.content(lines[$0]), limit: 20_000)).joined(separator: " ") }
       .joined(separator: " | ") + " "
   }
 
@@ -253,8 +253,8 @@ public struct ScreenState: Equatable, Sendable {
     return !part.isEmpty && plain(text).contains(part)
   }
 
-  static func folded(_ text: String) -> String {
-    clean(text, 600).folding(
+  static func folded(_ text: String, limit: Int = 600) -> String {
+    clean(text, limit).folding(
       options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
       locale: Locale(identifier: "en_US_POSIX"))
   }
