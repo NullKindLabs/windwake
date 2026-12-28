@@ -375,6 +375,8 @@ public enum AgentPrompt {
   public private(set) var isPaused = false
   /// Human-readable reason shown while `isPaused` is true.
   public private(set) var pausedReason: String?
+  /// True while paused because the user took the mouse or keyboard.
+  public private(set) var userHasControl = false
   /// The initial task goal before mid-task clauses or corrections.
   public private(set) var baseGoal = ""
   /// Active goal summary incorporating applied clauses or the latest correction.
@@ -667,6 +669,7 @@ public enum AgentPrompt {
     correctionEpoch = 0
     revision = 0
     planGeneration &+= 1
+    endUserControl()
     isPaused = false
     pausedReason = nil
     needsImmediateReplan = false
@@ -846,10 +849,33 @@ public enum AgentPrompt {
     return true
   }
 
+  /// The user moved the mouse, clicked or typed: hands off at once, until `resume()`.
+  ///
+  /// Does nothing while a prompt is open, because then nothing is being done on the Mac and the user
+  /// is on the way to answer it.
+  @discardableResult
+  public func yieldToUser(_ reason: String = "You have control.") -> Bool {
+    switch state {
+    case .thinking, .acting: break
+    default: return false
+    }
+    guard !isPaused else { return false }
+    userHasControl = true
+    world.setUserHasControl(true)
+    return pause(reason)
+  }
+
+  private func endUserControl() {
+    guard userHasControl else { return }
+    userHasControl = false
+    world.setUserHasControl(false)
+  }
+
   /// Resumes a paused session without auto-approving or discarding preserved approvals/questions.
   @discardableResult
   public func resume() -> Bool {
     guard state.isActive, isPaused else { return false }
+    endUserControl()
     isPaused = false
     pausedReason = nil
     let waiters = pauseWaiters
@@ -876,6 +902,7 @@ public enum AgentPrompt {
     interruptActivePlan(countAsDiscarded: false)
     task?.cancel()
     task = nil
+    endUserControl()
     isPaused = false
     pausedReason = nil
     needsImmediateReplan = false
@@ -912,6 +939,7 @@ public enum AgentPrompt {
     pendingDirectives = []
     queuedDirectives = []
     activeGranted = []
+    endUserControl()
     isPaused = false
     pausedReason = nil
     needsImmediateReplan = false
@@ -1355,6 +1383,43 @@ public enum AgentPrompt {
       }
       actTime += seconds(since: began)
 
+      /// An approval is for what the user saw. They may have switched chat, tab or window since, or
+      /// changed their mind, so everything is checked again right before the step runs.
+      func approvalHolds(_ summary: String, step: AgentStep, epoch: UInt64) async throws -> Bool {
+        func drop(_ outcome: String, _ history: String) -> Bool {
+          log.append(Entry(id: log.count, text: summary, outcome: .failed(outcome)))
+          context.appendHistory("\(history): \(summary)")
+          contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+          planned = []
+          return false
+        }
+        var isChecked = !step.actsOnScreen
+        while true {
+          if isPaused {
+            state = .thinking
+            guard await waitIfPaused(run: run) else { return false }
+          }
+          guard epoch == correctionEpoch else {
+            return drop("Superseded by correction", "Not performed, superseded by your correction")
+          }
+          if isChecked, !needsReobserve { return true }
+          let wasPaused = needsReobserve
+          needsReobserve = false
+          let shown = screen
+          let refreshed = try await world.observe()
+          guard isCurrent(run) else { return false }
+          screen = refreshed
+          screenText = refreshed.rendered
+          guard refreshed.stillMatchesApproval(for: shown) else {
+            typed = nil
+            let when = wasPaused ? "while paused" : "while waiting for approval"
+            return drop(
+              "Screen changed \(when)", "Not performed because the screen changed \(when)")
+          }
+          isChecked = true
+        }
+      }
+
       var stepsSinceDirective = 0
       var totalSteps = 0
       while stepsSinceDirective < Self.maxSteps && totalSteps < Self.maxSessionSteps {
@@ -1772,7 +1837,9 @@ public enum AgentPrompt {
           requiredConfirmation = true
           let confirmedFingerprint = AgentActionDeduplicator.confirmedEffectFingerprint(
             for: step, on: visible, renderedScreen: text)
-          if actionDedup.hasCompleted(fingerprint: confirmedFingerprint) {
+          if !step.isRepeatable(on: visible),
+            actionDedup.hasCompleted(fingerprint: confirmedFingerprint)
+          {
             skippedDuplicateCount += 1
             context.appendHistory(
               "Skipped duplicate side effect: \(summary) already ran on this screen.")
@@ -1810,40 +1877,10 @@ public enum AgentPrompt {
             }
             continue
           case .approved(let approvedEpoch):
-            if isPaused {
-              state = .thinking
-              guard await waitIfPaused(run: run) else { return }
-            }
-            if approvedEpoch != correctionEpoch {
-              log.append(
-                Entry(id: log.count, text: summary, outcome: .failed("Superseded by correction")))
-              context.appendHistory("Not performed, superseded by your correction: \(summary)")
-              contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-              planned = []
+            guard try await approvalHolds(summary, step: step, epoch: approvedEpoch) else {
+              guard isCurrent(run) else { return }
               state = .thinking
               continue
-            }
-            if needsReobserve {
-              needsReobserve = false
-              let refreshed = try await world.observe()
-              guard isCurrent(run) else { return }
-              if !refreshed.hasSameControls(as: screen) {
-                log.append(
-                  Entry(
-                    id: log.count, text: summary,
-                    outcome: .failed("Screen changed while paused")))
-                context.appendHistory(
-                  "Not performed because the screen changed while paused: \(summary)")
-                contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-                planned = []
-                typed = nil
-                screen = refreshed
-                screenText = refreshed.rendered
-                state = .thinking
-                continue
-              }
-              screen = refreshed
-              screenText = refreshed.rendered
             }
           }
         }
@@ -1873,40 +1910,10 @@ public enum AgentPrompt {
             case .declined:
               approved = false
             case .approved(let approvedEpoch):
-              if isPaused {
-                state = .thinking
-                guard await waitIfPaused(run: run) else { return }
-              }
-              if approvedEpoch != correctionEpoch {
-                log.append(
-                  Entry(id: log.count, text: summary, outcome: .failed("Superseded by correction")))
-                context.appendHistory("Not performed, superseded by your correction: \(summary)")
-                contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-                planned = []
+              guard try await approvalHolds(summary, step: step, epoch: approvedEpoch) else {
+                guard isCurrent(run) else { return }
                 state = .thinking
                 continue
-              }
-              if needsReobserve {
-                needsReobserve = false
-                let refreshed = try await world.observe()
-                guard isCurrent(run) else { return }
-                if !refreshed.hasSameControls(as: screen) {
-                  log.append(
-                    Entry(
-                      id: log.count, text: summary,
-                      outcome: .failed("Screen changed while paused")))
-                  context.appendHistory(
-                    "Not performed because the screen changed while paused: \(summary)")
-                  contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-                  planned = []
-                  typed = nil
-                  screen = refreshed
-                  screenText = refreshed.rendered
-                  state = .thinking
-                  continue
-                }
-                screen = refreshed
-                screenText = refreshed.rendered
               }
               approved = true
             }
@@ -1949,14 +1956,28 @@ public enum AgentPrompt {
           finishAction(run: run)
           return
         } catch { problem = error.localizedDescription }
+        let wasTakenOver = userHasControl
         finishAction(run: run)
         guard isCurrent(run) else { return }
 
         let acted = seconds(since: began)
+        if isPaused {
+          // Reading the screen brings the app to the front; leave the Mac alone until resumed.
+          log[position].outcome =
+            wasTakenOver && problem != nil
+            ? .failed("Interrupted: you took control") : problem.map { .failed($0) } ?? .done
+          state = .thinking
+          guard await waitIfPaused(run: run) else { return }
+          needsReobserve = false
+          // Steps still planned were meant for the screen before the pause.
+          planGeneration &+= 1
+        }
+        let lookBegan = clock.now
         let next = try await world.observe()
         guard isCurrent(run) else { return }
-        timings.append(String(format: "act %.1f look %.1f", acted, seconds(since: began) - acted))
-        actTime += seconds(since: began)
+        let looked = seconds(since: lookBegan)
+        timings.append(String(format: "act %.1f look %.1f", acted, looked))
+        actTime += acted + looked
         // Searching and browsing were approved as steps, so the browser they land in may be read.
         switch step {
         case .search, .url:
@@ -1968,7 +1989,14 @@ public enum AgentPrompt {
         }
         let nextText = next.rendered
         let changed = nextText != screenText || next.app != screen.app
-        if let problem {
+        if problem != nil, wasTakenOver {
+          // Not a failure of the step, but nobody knows how far it got.
+          typed = nil
+          log[position].outcome = .failed("Interrupted: you took control")
+          context.appendHistory(
+            "Interrupted by the user taking control, maybe partly done: \(summary). Check the screen before going on."
+          )
+        } else if let problem {
           failures += 1
           log[position].outcome = .failed(problem)
           context.appendHistory("FAILED: \(summary). \(problem)")

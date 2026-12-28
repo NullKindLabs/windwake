@@ -8,6 +8,8 @@ import SwiftUI
   @ObservationIgnored let capture = ScreenCaptureController()
   @ObservationIgnored let loop: AgentLoop
   @ObservationIgnored private var monitor: Any?
+  @ObservationIgnored private var takeover = UserTakeoverDetector()
+  @ObservationIgnored private var isWaitingForUser = false
   @ObservationIgnored private var fromBar = false
   /// Where the task was started, to come back to.
   @ObservationIgnored private weak var origin: NSWindow?
@@ -120,16 +122,43 @@ import SwiftUI
       targetAppName: usesTarget || named.contains(target) ? target : named.first,
       allowedApps: Set(named)
     )
-    monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    takeover.begin(at: ProcessInfo.processInfo.systemUptime)
+    // Global monitors do not hear events sent to Windwake itself, so its own card and bar can be
+    // used without taking control.
+    monitor = NSEvent.addGlobalMonitorForEvents(
+      matching: [
+        .keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown,
+        .rightMouseDown, .otherMouseDown, .scrollWheel,
+      ]
+    ) { [weak self] event in
       let isOwn = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == DesktopWorld.eventTag
-      guard event.keyCode == 53, !isOwn else { return }
-      Task { @MainActor in
-        self?.stop("Stopped with Esc.")
+      let input: UserTakeoverDetector.Input
+      switch event.type {
+      case .keyDown: input = .key(isEscape: event.keyCode == 53)
+      case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
+        input = .pointerMoved(distance: hypot(event.deltaX, event.deltaY))
+      case .scrollWheel: input = .scroll(isMomentum: !event.momentumPhase.isEmpty)
+      default: input = .click
       }
+      let time = event.timestamp
+      // Monitors are called on the main thread; waiting for a task here would let one more click out.
+      MainActor.assumeIsolated { self?.userDid(input, isOwn: isOwn, at: time) }
     }
     // A request from the bar is followed in the bar.
     if !fromBar { float() }
     return nil
+  }
+
+  /// Esc stops the task. Any other real use of the mouse or keyboard hands the Mac back.
+  private func userDid(_ input: UserTakeoverDetector.Input, isOwn: Bool, at time: Double) {
+    if input == .key(isEscape: true), !isOwn {
+      // Stopping removes the monitor that is calling, so let it return first.
+      Task { self.stop("Stopped with Esc.") }
+      return
+    }
+    guard takeover.register(input, isOwn: isOwn, at: time) else { return }
+    loop.yieldToUser()
   }
 
   /// Appends a complete follow-up clause to the active session without dropping pending approvals or questions.
@@ -178,7 +207,7 @@ import SwiftUI
     requireCompleteClause: Bool? = nil
   ) -> AgentCommandResult {
     let named = AgentPolicy.appsNamed(in: text, installed: Array(Desktop.apps.keys))
-    return loop.steer(
+    let result = loop.steer(
       text,
       kind: kind,
       id: id,
@@ -186,6 +215,9 @@ import SwiftUI
       requireCompleteClause: requireCompleteClause,
       grantedApps: named
     )
+    // A new instruction to a paused task means that it should go on with it.
+    if case .accepted = result, loop.isPaused { resume() }
+    return result
   }
 
   /// Pauses the active session at the next safe boundary without discarding pending approvals/questions.
@@ -197,7 +229,8 @@ import SwiftUI
   /// Resumes a paused session without auto-approving or discarding pending approvals/questions.
   @discardableResult
   func resume() -> Bool {
-    loop.resume()
+    takeover.begin(at: ProcessInfo.processInfo.systemUptime)
+    return loop.resume()
   }
 
   /// Stops the active session immediately, ends its visual session, and halts screen capture.
@@ -235,6 +268,13 @@ import SwiftUI
   }
 
   private func changed(_ state: AgentLoop.State) {
+    switch state {
+    case .confirming, .asking: isWaitingForUser = true
+    default:
+      // The pointer still leaves the button that was just pressed.
+      if isWaitingForUser { takeover.begin(at: ProcessInfo.processInfo.systemUptime) }
+      isWaitingForUser = false
+    }
     if state == .idle {
       endActiveVisualSession(reason: "Session reset.")
       clearObservationStatus()
@@ -302,6 +342,7 @@ import SwiftUI
       rootView: AgentCard(
         loop: loop,
         isListening: isListening,
+        onResume: { [weak self] in self?.resume() },
         observationStatus: { [weak self] in self?.observationStatus ?? "" }
       )
       .frame(width: size.width)

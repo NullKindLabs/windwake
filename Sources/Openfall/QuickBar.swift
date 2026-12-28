@@ -639,6 +639,21 @@ import SwiftUI
     finalizePerformance(outcomeLabel: "cancelled", active: false)
   }
 
+  /// Pauses the running task. False when a prompt is open, because nothing runs then anyway.
+  private func pauseForReview() -> Bool {
+    let host = voiceDirectiveHostState
+    guard !host.isPaused, !host.isConfirming, !host.isAsking, !host.isVisualConsentPending else {
+      return false
+    }
+    let id = UUID()
+    if let pauseAgent { return pauseAgent(id) == nil }
+    return steerAgentWithSource?(VoiceLocalCommand.pause.rawValue, id, .voice) == nil
+  }
+
+  func resumeTask() {
+    if let resumeAgent { _ = resumeAgent(UUID()) } else { task?.resume() }
+  }
+
   /// Stops active listening, countdown, or clears draft text without dismissing the overlay.
   func stopListeningOrDraft() {
     if isStarting {
@@ -1952,6 +1967,14 @@ import SwiftUI
       return
     }
 
+    // "Don't send that" is reviewed before it is used. The task must not go on and send it meanwhile.
+    let isHeldForReview = busy && VoiceDirectiveIntent.forbids(trimmed) && pauseForReview()
+    defer {
+      if isHeldForReview, task?.isPaused == true, voiceDraftText != nil {
+        message = "Paused. Check what I heard, then press Return."
+      }
+    }
+
     let hadActiveBefore = !voiceTurnBuffer.isEmpty || pendingSpellingTurnText != nil
     var ingestText = trimmed
     var ingestUncertain = isUncertain
@@ -2394,8 +2417,20 @@ import SwiftUI
 
   /// Applies session snapshot updates so accepted redirects leave the pending state once drained.
   func observeAgentSession(_ snapshot: AgentSessionSnapshot) {
+    let wasPaused = observedSessionSnapshot?.isPaused == true
     if observedSessionSnapshot != snapshot {
       observedSessionSnapshot = snapshot
+    }
+    if snapshot.isPaused, !wasPaused, task?.userHasControl == true {
+      message = "You have control. Press Resume or say “continue”."
+      // The task waits for the user now, so the bar must be there to go on from.
+      if isDismissedWhileActive {
+        isOpen = true
+        isDismissedWhileActive = false
+        show(takesKeyboard: false)
+      }
+    } else if wasPaused, !snapshot.isPaused, isTaskActive {
+      message = workingMessage
     }
     guard let redirect = activeRedirect, redirect.status == .sendingRedirect,
       snapshot.hasAppliedDirective(redirect.id)
@@ -2829,6 +2864,7 @@ private struct QuickBarView: View {
             sessionSnapshot: bar.observedSessionSnapshot,
             isCard: false,
             isListening: { bar.isAnswering },
+            onResume: { bar.resumeTask() },
             observationStatus: { bar.observationStatus },
             onRetry: { bar.retryLast() },
             onReviewVisualConsent: { bar.openVisualConsent?() },

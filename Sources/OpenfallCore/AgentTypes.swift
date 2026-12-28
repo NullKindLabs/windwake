@@ -72,6 +72,17 @@ public struct ScreenState: Equatable, Sendable {
       }
   }
 
+  /// True when what an approval was given for is still in front: the same controls, and the same text
+  /// in the fields. A chat app can show the next conversation with identical controls.
+  func stillMatchesApproval(for shown: ScreenState) -> Bool {
+    guard hasSameControls(as: shown) else { return false }
+    return zip(controls, shown.controls).allSatisfy { now, then in
+      // A terminal or log is a text area too, and never stands still.
+      !now.acceptsText || now.isSecure || now.value == then.value
+        || (now.kind == .area && min(now.value.count, then.value.count) > 2_000)
+    }
+  }
+
   static let maxCharacters = 18_000
 
   /// The screen as the model reads it. Values of secure fields never appear.
@@ -245,6 +256,28 @@ public enum AgentStep: Equatable, Sendable {
     }
   }
 
+  /// True when the step acts on what is in front, so an approval holds only for that screen.
+  var actsOnScreen: Bool {
+    switch self {
+    case .click, .type, .press, .scroll: true
+    default: false
+    }
+  }
+
+  private static let repeatableLabels: Set<String> = [
+    "retry", "try again", "refresh", "reload", "reload page", "refresh page", "rerun", "re-run",
+    "run again", "check again", "reconnect", "next", "next page", "previous", "previous page",
+    "load more", "show more", "see more",
+  ]
+
+  /// True for a control that is there to be pressed again and again, such as "Retry".
+  func isRepeatable(on screen: ScreenState) -> Bool {
+    guard case .click(let id) = self, let control = screen.control(id) else { return false }
+    let label = control.label.lowercased().trimmingCharacters(
+      in: .whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols))
+    return Self.repeatableLabels.contains(label)
+  }
+
   /// A short line for the card and the model's history, resolved against the screen it was made for.
   public func summary(on screen: ScreenState) -> String {
     func name(_ id: Int) -> String {
@@ -275,6 +308,13 @@ public enum AgentStep: Equatable, Sendable {
   func observe() async throws -> ScreenState
   /// Performs a step made for `screen`. Throws `Problem` when the target is gone or nothing was done.
   func perform(_ step: AgentStep, on screen: ScreenState) async throws
+  /// While the user has control nothing may be clicked, typed or brought to the front, and a step
+  /// that is under way must end.
+  func setUserHasControl(_ hasControl: Bool)
+}
+
+extension AgentWorld {
+  public func setUserHasControl(_ hasControl: Bool) {}
 }
 
 /// Coarse wait stage reported while a brain is preparing an inference reply.

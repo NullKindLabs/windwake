@@ -190,6 +190,7 @@ struct HomeWindow: View {
           sessionSnapshot: model.agentSessionSnapshot,
           isCard: false,
           isListening: { bar.isAnswering },
+          onResume: { model.agent.resume() },
           observationStatus: { model.agent.observationStatus },
           onRetry: {
             let goal = task.goal

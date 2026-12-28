@@ -77,6 +77,77 @@ struct VoiceDirectiveIntentTests {
     expectIntent("wait for the page to load", .appendClause)
   }
 
+  /// Said in a hurry, "stop" comes with company. All of it must stop the task.
+  func stopInOtherWords() {
+    for text in [
+      "stop stop", "Stop, stop, stop!", "stop that", "stop doing that", "stop right there",
+      "stop what you're doing", "no stop", "no, stop", "wait, stop", "okay stop now", "just stop",
+      "don't", "don't do that", "no, don't do that", "cancel this", "cancel everything", "abort",
+    ] {
+      expectIntent(text, .local(.stop))
+      var buffer = VoiceTurnBuffer()
+      expect(
+        buffer.ingestFinal(text, isUncertain: false, busy: true).action == .stopped,
+        "turn buffer stops on \(text)")
+      expect(SpeechSegmenter.isFastStopPhrase(text), "ends promptly: \(text)")
+    }
+    for text in [
+      "don't stop", "stop the music", "stop the video", "stop at the next page",
+      "tell Sam to stop", "search for bus stop", "stop sharing my screen",
+    ] {
+      expect(!SpokenRequest.isStopCommand(text), "not a stop: \(text)")
+      expect(VoiceDirectiveIntent.classify(text) != .local(.stop), "not a stop: \(text)")
+    }
+  }
+
+  /// "Wait" holds the running task, but only once it is all that was said.
+  func waitPausesARunningTask() {
+    func intent(
+      _ text: String, _ pathway: VoiceDirectivePathway = .finalTranscript,
+      _ host: VoiceDirectiveHostState = .active
+    ) -> VoiceDirectiveIntent {
+      VoiceDirectiveIntent.resolve(text, pathway: pathway, host: host).intent
+    }
+    for text in ["wait", "Wait.", "hold on", "okay, hold on", "hang on a second", "one moment"] {
+      expect(intent(text) == .local(.pause), "pauses: \(text)")
+      expect(intent(text, .stableClause) == .hold(.ambiguous), "may go on: \(text)")
+      expect(intent(text, .finalTranscript, .idle) == .hold(.ambiguous))
+      expect(intent(text, .finalTranscript, .confirming) == .hold(.confirmationPending))
+    }
+    expect(intent("no") == .hold(.ambiguous))
+    expect(intent("wait for the page to load") == .appendClause)
+  }
+
+  /// A correction throws away earlier follow-ups, so marker words inside content must not be one.
+  func markerWordsInsideContentAreNotCorrections() {
+    for text in [
+      "also tell Sam to wait for me at the gate", "tell Sam to wait",
+      "and tell Priya I would rather meet on Friday",
+      "then write that I actually finished the report", "and make that text bold",
+      "and open the wait list page", "then wait for the page and scroll down",
+      "open the page, wait for it to load, then scroll", "wait 5 seconds",
+      "tell her we use Figma instead of Sketch", "no problem, open Notes",
+      "don't forget to add milk", "also don't use emojis",
+    ] {
+      expectIntent(text, .appendClause)
+    }
+    for text in [
+      "open Notes, actually open Calendar", "search for Devansh no wait search for Rahul",
+      "tell Sam I'm late, wait, tell him I'm early", "send it to Rahul instead",
+      "okay, um, actually open Safari", "and actually open Safari",
+      "search for Rahul rather than Devansh", "I'd rather you open Notes",
+      "don't send that", "do not click the ad",
+    ] {
+      expectIntent(text, .correction)
+    }
+    for text in ["don't send that", "no, don't click the ad", "please do not buy it"] {
+      expect(VoiceDirectiveIntent.forbids(text), "forbids: \(text)")
+    }
+    for text in ["don't forget the milk", "don't stop", "tell him don't go", "\"don't send that\""] {
+      expect(!VoiceDirectiveIntent.forbids(text), "does not forbid: \(text)")
+    }
+  }
+
   func localControls() {
     for text in [
       "stop", "Stop.", "stop please", "please stop", "stop now", "stop it",
@@ -216,7 +287,7 @@ struct VoiceDirectiveIntentTests {
       ("and then search for Devansh", .appendClause),
       ("actually search for Rahul instead", .correction),
       ("stop", .local(.stop)),
-      ("wait", .hold(.ambiguous)),
+      ("no", .hold(.ambiguous)),
       ("yes", .blocked(.approval)),
     ]
     for pathway in [VoiceDirectivePathway.stableClause, .finalTranscript] {
@@ -340,6 +411,9 @@ struct VoiceDirectiveIntentTests {
 
   func all() throws {
     completeContinuationsAppendAndExplicitReplacementCorrects()
+    stopInOtherWords()
+    waitPausesARunningTask()
+    markerWordsInsideContentAreNotCorrections()
     localControls()
     quotedSpeechIsPayload()
     approvalAndUnsafeInputBlocked()

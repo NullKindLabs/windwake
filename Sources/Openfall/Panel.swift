@@ -637,7 +637,8 @@ struct Panel: View {
     .environment(\.colorScheme, .dark)
   }
 
-  var body: some View {
+  // `body` is in parts because the type checker gives up on one long chain.
+  private var palette: some View {
     ScrollView(.vertical) {
       VStack(alignment: .leading, spacing: 14) {
         header
@@ -660,6 +661,7 @@ struct Panel: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       AgentCard(
         loop: agent.loop,
+        onResume: { agent.resume() },
         observationStatus: { agent.observationStatus },
         onRetry: {
           let previous = agent.loop.goal
@@ -1136,6 +1138,10 @@ struct Panel: View {
         if abs(height - paletteHeight) > 0.5 { paletteHeight = height }
       }
     }
+  }
+
+  private var window: some View {
+    palette
     .scrollBounceBehavior(.basedOnSize)
     .frame(height: min(max(paletteHeight, 1), paletteMaxHeight), alignment: .top)
     // Draw into the hidden title bar's 32pt safe area without growing the window.
@@ -1163,6 +1169,10 @@ struct Panel: View {
       } message: { item in
         Text("Delete “\(item.name)”? This cannot be undone.")
       }
+  }
+
+  private var loadedWindow: some View {
+    window
       .onAppear {
         guard !loaded else { return }
         loaded = true
@@ -1300,6 +1310,10 @@ struct Panel: View {
           }
         #endif
       }
+  }
+
+  var body: some View {
+    loadedWindow
       .onDisappear {
         cancelVoice()
       }

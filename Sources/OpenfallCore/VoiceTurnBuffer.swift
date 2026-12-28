@@ -197,7 +197,7 @@ public struct VoiceTurnBuffer: Sendable {
 
     let incomingKey = incomingWords.joined(separator: " ")
     if Self.stopPhrases.contains(Self.stopCanonical(incomingWords))
-      || SpokenRequest.isTakenBack(trimmed)
+      || SpokenRequest.isTakenBack(trimmed) || SpokenRequest.isStopCommand(trimmed)
     {
       return stop()
     }

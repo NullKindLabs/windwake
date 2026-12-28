@@ -9,6 +9,7 @@ struct AgentCard: View {
   var sessionSnapshot: AgentSessionSnapshot? = nil
   var isCard = true
   var isListening: () -> Bool = { false }
+  var onResume: (() -> Void)?
   var observationStatus: () -> String = { "" }
   var onRetry: (() -> Void)?
   var onReviewVisualConsent: (() -> Void)?
@@ -114,6 +115,17 @@ struct AgentCard: View {
       Spacer(minLength: 0)
       HStack(spacing: 6) {
         if loop.state.isActive {
+          if loop.isPaused {
+            Button {
+              if let onResume { onResume() } else { loop.resume() }
+            } label: {
+              Label("Resume", systemImage: "play.fill")
+            }
+            .buttonStyle(WordButton(isMain: true))
+            .accessibilityLabel("Resume task")
+            .help("Let Windwake go on with this task")
+            .testButton("Agent Resume")
+          }
           Button {
             loop.stop("Stopped by user.")
           } label: {

@@ -282,7 +282,7 @@ public struct SpeechSegmenter: Sendable {
       let phrase = variant.joined(separator: " ")
       return stops.contains(phrase) || SpokenRequest.isTakenBack(phrase)
         || SpokenRequest.closesBar(phrase)
-    }
+    } || SpokenRequest.isStopCommand(text)
   }
 
   private var effectiveEndQuietFrames: Int {
@@ -620,6 +620,47 @@ public enum SpokenRequest: Equatable, Sendable {
     guard ["and", "then", "also"].contains(String(first)), words.count > first.count + 1 else { return nil }
     let start = last.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,!?;")))
     return start + " " + words.prefix(1).lowercased() + words.dropFirst()
+  }
+
+  private static let stopWords: Set<String> = ["stop", "halt", "abort"]
+  /// Words that can surround "stop" without giving it an object of its own.
+  private static let stopCompany: Set<String> = [
+    "please", "okay", "ok", "hey", "um", "uh", "oh", "no", "wait", "just", "now", "right", "there",
+    "here", "it", "that", "this", "immediately", "everything", "all", "windwake", "wind", "wake",
+    "openfall", "fall", "the", "task", "agent", "doing", "what", "you're", "you", "are", "i",
+    "said", "clicking", "typing", "scrolling", "moving", "working",
+  ]
+  private static let stopPhrases: Set<String> = [
+    "cancel", "cancel that", "cancel this", "cancel everything", "cancel task", "cancel the task",
+    "cancel this task", "never mind", "nevermind", "never mind that", "forget it", "don't",
+    "don't do that", "don't do it", "don't do this", "do not do that", "do not do it",
+    "that's enough", "enough",
+  ]
+
+  /// True when the words can only mean "stop what you are doing": "stop, stop", "stop right there",
+  /// "no, stop", "don't do that". Anything with an object of its own ("stop the video", "stop at the
+  /// next page", "don't stop") is an instruction and is not matched.
+  public static func isStopCommand(_ text: String) -> Bool {
+    var words = text.lowercased()
+      .replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
+      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+    guard !words.isEmpty, words.count <= 10 else { return false }
+    if words.contains(where: stopWords.contains) {
+      // "open" is only part of the name "open fall".
+      if let index = words.firstIndex(of: "open"), words.indices.contains(index + 1),
+        words[index + 1] == "fall"
+      {
+        words.remove(at: index)
+      }
+      if words.allSatisfy({ stopWords.contains($0) || stopCompany.contains($0) }) { return true }
+    }
+    let lead: Set<String> = ["please", "okay", "ok", "hey", "um", "uh", "oh", "no", "wait", "so", "well"]
+    while let first = words.first, lead.contains(first), words.count > 1 { words.removeFirst() }
+    while let last = words.last, ["please", "now", "it"].contains(last), words.count > 1 {
+      if stopPhrases.contains(words.joined(separator: " ")) { return true }
+      words.removeLast()
+    }
+    return stopPhrases.contains(words.joined(separator: " "))
   }
 
   /// True when a phrase said after a pause calls the whole request off.

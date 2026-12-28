@@ -118,7 +118,9 @@ struct AgentActionDeduplicator: Sendable {
     renderedScreen: String,
     afterTyping: Bool
   ) -> String? {
-    guard step.isOneShotSideEffect(on: screen, afterTyping: afterTyping) else { return nil }
+    guard step.isOneShotSideEffect(on: screen, afterTyping: afterTyping),
+      !step.isRepeatable(on: screen)
+    else { return nil }
     let digest = fnv1a64(renderedScreen)
     let actionPart: String
     switch step {

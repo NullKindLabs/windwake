@@ -380,6 +380,13 @@ enum ScreenReader {
   private var isUntouched = false
   private var tabs = true
 
+  /// The user is using the Mac: nothing may be posted or brought forward.
+  private var userHasControl = false
+  func setUserHasControl(_ hasControl: Bool) { userHasControl = hasControl }
+  private func requireControl() throws {
+    guard !userHasControl else { throw Problem("The user took control.") }
+  }
+
   /// Optional truthful observation status for UI surfaces (for example, "Reading Finder controls").
   var onStatus: ((String) -> Void)?
 
@@ -506,7 +513,7 @@ enum ScreenReader {
       let age = clock.now - start
       // Another app can take the front while this one comes forward. Try again, but do not
       // fight a user who went elsewhere.
-      if !app.isActive, retries < 3, next.elements.isEmpty, clock.now < end {
+      if !app.isActive, !userHasControl, retries < 3, next.elements.isEmpty, clock.now < end {
         retries += 1
         Self.bringForward(app)
         try await Task.sleep(for: .milliseconds(400))
@@ -623,7 +630,7 @@ enum ScreenReader {
     var asked: ContinuousClock.Instant?
     while !app.isActive {
       let now = ContinuousClock.now
-      if now >= end { return false }
+      if now >= end || userHasControl { return false }
       if asked.map({ now - $0 > .milliseconds(500) }) ?? true {
         Self.bringForward(app)
         asked = now
@@ -683,6 +690,7 @@ enum ScreenReader {
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    try requireControl()
     switch step {
     case .click, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
@@ -798,6 +806,7 @@ enum ScreenReader {
   }
 
   private func click(_ element: AXUIElement, in app: NSRunningApplication) throws {
+    try requireControl()
     if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success { return }
     // No press action: click the center of its Accessibility frame, never guessed coordinates,
     // and only if nothing of another app covers it.
@@ -811,6 +820,7 @@ enum ScreenReader {
         let event = CGEvent(
           mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
       else { throw Problem("That control cannot be clicked.") }
+      event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
       event.post(tap: .cghidEventTap)
     }
   }
@@ -974,6 +984,7 @@ enum ScreenReader {
     if !old.isEmpty { try await empty(element, old, of: app) }
     for chunk in Self.chunks(text) {
       try Task.checkCancellation()
+      try requireControl()
       guard app.isActive else { throw Problem("Focus moved away while typing.") }
       if chunk == "\n" {
         try post(36, [], to: app)
@@ -1062,6 +1073,7 @@ enum ScreenReader {
   }
 
   private func scroll(_ direction: String, in app: NSRunningApplication) throws {
+    try requireControl()
     guard let window = ScreenReader.window(of: app.processIdentifier),
       let rect = Self.frame(of: window), rect.width > 0, rect.height > 0,
       let event = CGEvent(
@@ -1076,10 +1088,12 @@ enum ScreenReader {
       throw Problem("Another window covers \(app.localizedName ?? "the app").")
     }
     event.location = point
+    event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
     event.post(tap: .cghidEventTap)
   }
 
   private func post(_ code: CGKeyCode, _ flags: CGEventFlags, to app: NSRunningApplication) throws {
+    try requireControl()
     guard app.isActive else { throw Problem("Focus moved away.") }
     for down in [true, false] {
       guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {

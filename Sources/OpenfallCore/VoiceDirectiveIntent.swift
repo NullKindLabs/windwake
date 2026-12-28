@@ -265,7 +265,7 @@ extension VoiceDirectiveIntent {
 
     // Replacement markers are evaluated outside quoted speech so `"actually … instead"` as a
     // payload remains a plain continuation.
-    switch replacementIntent(in: unquotedTokens) {
+    switch replacementIntent(in: clauseWords(unquotedTrimmed)) {
     case .replacement:
       return .correction
     case .unresolved:
@@ -336,6 +336,15 @@ extension VoiceDirectiveIntent {
         intent: .hold(reason))
     }
 
+    // "Wait", "hold on": the speaker wants the running task to hold still while they think. Only a
+    // finished utterance counts; a partial "wait" may still become "wait for the page to load".
+    if intent == .hold(.ambiguous), pathway == .finalTranscript, host.isTaskActive,
+      !host.isPaused, asksToHold(trimmed)
+    {
+      return VoiceDirectiveDecision(
+        id: id, text: trimmed, source: source, pathway: pathway, intent: .local(.pause))
+    }
+
     return VoiceDirectiveDecision(
       id: id, text: trimmed, source: source, pathway: pathway, intent: intent)
   }
@@ -404,11 +413,21 @@ extension VoiceDirectiveIntent {
     "that's all", "that is all", "i'm done", "we're done", "stop listening",
   ]
 
-  private static let ambiguousStandalonePhrases: Set<String> = [
-    "wait", "wait up", "wait a moment", "wait a second", "wait a minute", "hold on",
-    "hold", "one moment", "one second", "one sec", "just a moment", "just a second",
-    "hang on", "no", "nope", "nah", "sorry", "excuse me", "pardon",
+  private static let holdPhrases: Set<String> = [
+    "wait", "wait wait", "wait up", "wait a moment", "wait a second", "wait a sec",
+    "wait a minute", "hold on", "hold on a second", "hold on a sec", "hold on a minute", "hold",
+    "one moment", "one second", "one sec", "just a moment", "just a second", "just a sec",
+    "hang on", "hang on a second", "hang on a sec",
   ]
+
+  private static let ambiguousStandalonePhrases: Set<String> = holdPhrases.union([
+    "no", "nope", "nah", "sorry", "excuse me", "pardon",
+  ])
+
+  private static func asksToHold(_ text: String) -> Bool {
+    phraseVariants(canonicalTokens(unquotedText(text)), stripLeadingFillers: true)
+      .contains(where: holdPhrases.contains)
+  }
 
   private static let leadingFillers: Set<String> = [
     "please", "okay", "ok", "hey", "um", "uh", "so", "well",
@@ -479,7 +498,11 @@ extension VoiceDirectiveIntent {
     guard !unquotedTokens.isEmpty else { return nil }
     let base = canonicalTokens(unquotedTokens.joined(separator: " "))
     let variants = phraseVariants(base, stripLeadingFillers: true)
-    if variants.contains(where: localStopPhrases.contains) { return .stop }
+    if variants.contains(where: localStopPhrases.contains)
+      || SpokenRequest.isStopCommand(unquotedTokens.joined(separator: " "))
+    {
+      return .stop
+    }
     if variants.contains(where: localPausePhrases.contains) { return .pause }
     if variants.contains(where: localResumePhrases.contains) { return .resume }
     if variants.contains(where: localDismissPhrases.contains) { return .dismiss }
@@ -498,121 +521,196 @@ extension VoiceDirectiveIntent {
     case unresolved
   }
 
-  private struct MarkerPhrase {
-    let tokens: [String]
-    /// Markers that need new content after them ("I mean …"), versus trailing replacement
-    /// markers that replace content before them ("… instead").
-    let requiresContentAfter: Bool
+  /// One spoken word, and whether punctuation or the start of the utterance comes before it.
+  private struct ClauseWord {
+    let text: String
+    let isAfterBreak: Bool
   }
 
-  private static let markerPhrases: [MarkerPhrase] = [
-    MarkerPhrase(tokens: ["wait"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["wait", "no"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["no", "wait"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["wait", "actually"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["sorry", "i", "meant"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["sorry", "i", "mean"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["i", "meant"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["i", "mean", "to", "say"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["i", "mean"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["scratch", "that"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["forget", "that"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["forget", "it"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["correction"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["make", "that"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["change", "that", "to"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["change", "it", "to"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["let", "me", "change", "that", "to"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["actually"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["instead", "of"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["instead"], requiresContentAfter: false),
-    MarkerPhrase(tokens: ["rather"], requiresContentAfter: false),
-    MarkerPhrase(tokens: ["sorry"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["no"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["nope"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["nah"], requiresContentAfter: true),
-    MarkerPhrase(tokens: ["never", "mind"], requiresContentAfter: true),
+  /// `analysisTokens` with clause breaks kept. A hyphen inside a word is not a break.
+  private static func clauseWords(_ text: String) -> [ClauseWord] {
+    var words: [ClauseWord] = []
+    var isAfterBreak = true
+    for piece in text.split(whereSeparator: \.isWhitespace) {
+      let tokens = analysisTokens(String(piece))
+      guard !tokens.isEmpty else {
+        // A lone dash.
+        isAfterBreak = true
+        continue
+      }
+      for (offset, token) in tokens.enumerated() {
+        words.append(ClauseWord(text: token, isAfterBreak: offset == 0 && isAfterBreak))
+      }
+      isAfterBreak = piece.last.map { ".,;:!?…—–".contains($0) } ?? false
+    }
+    return words
+  }
+
+  /// Phrases that replace what was said before, when a clause starts with them. Longest first.
+  private static let correctionOpeners: [[String]] = [
+    ["let", "me", "change", "that", "to"],
+    ["i", "mean", "to", "say"],
+    ["sorry", "i", "meant"], ["sorry", "i", "mean"], ["change", "that", "to"],
+    ["change", "it", "to"], ["i", "would", "rather"],
+    ["wait", "no"], ["no", "wait"], ["wait", "actually"], ["i", "meant"], ["i", "mean"],
+    ["scratch", "that"], ["forget", "that"], ["forget", "it"], ["make", "that"],
+    ["never", "mind"], ["i'd", "rather"], ["instead", "of"], ["rather", "than"],
+    ["wait"], ["correction"], ["actually"], ["instead"], ["rather"], ["sorry"],
+    ["no"], ["nope"], ["nah"],
   ]
+
+  /// Markers clear enough to count in the middle of a clause without punctuation:
+  /// "search for Devansh no wait search for Rahul".
+  private static let strongMarkers: [[String]] = [
+    ["wait", "no"], ["no", "wait"], ["scratch", "that"], ["sorry", "i", "meant"], ["i", "meant"],
+  ]
+
+  /// Verbs whose object is a message or text. What follows is content, not control: "tell Sam to
+  /// wait", "write that I actually finished".
+  private static let dictationVerbs: Set<String> = [
+    "tell", "say", "write", "type", "message", "text", "reply", "respond", "email", "mail",
+    "send", "ask", "note", "post", "comment", "remind", "dictate",
+  ]
+
+  private static let additiveOpeners: Set<String> = ["also", "and", "then", "plus", "next"]
+
+  private static let clauseFillers: Set<String> = leadingFillers.union(["oh", "hmm", "just"])
+
+  /// "Make that text bold" edits what is on screen; "make that Notes" replaces the request.
+  private static let editFollowers: Set<String> = [
+    "text", "bold", "italic", "underlined", "bigger", "smaller", "larger", "shorter", "longer",
+    "darker", "lighter", "font", "line", "paragraph", "sentence", "title", "heading", "column",
+    "row", "cell", "image", "picture", "photo", "window", "list", "one", "public", "private",
+    "full",
+  ]
+
+  private static let waitFollowers: Set<String> = [
+    "for", "until", "till", "while", "a", "an", "the", "up", "second", "sec", "minute", "moment",
+    "please", "one", "two", "three", "four", "five", "ten", "few", "another", "about",
+  ]
+
+  private static func isNegated(_ tokens: [String]) -> Bool {
+    let count = tokens.first == "don't" ? 1 : tokens.starts(with: ["do", "not"]) ? 2 : 0
+    guard count > 0, tokens.count > count else { return false }
+    return !["forget", "worry", "stop", "mind", "know"].contains(tokens[count])
+  }
+
+  /// "Don't send that", "no, don't click it": something the running task must not do. Speech that
+  /// forbids is reviewed like any risky speech, so the task has to hold still until then.
+  public static func forbids(_ text: String) -> Bool {
+    let lead = clauseFillers.union(["no", "wait", "please"])
+    return isNegated(Array(analysisTokens(unquotedText(text)).drop(while: lead.contains)))
+  }
 
   private static func matches(
     _ phrase: [String], in tokens: [String], at index: Int
   ) -> Bool {
-    guard index + phrase.count <= tokens.count else { return false }
+    guard index >= 0, index + phrase.count <= tokens.count else { return false }
     return Array(tokens[index..<(index + phrase.count)]) == phrase
   }
 
-  private static let benignWaitFollowers: Set<String> = [
-    "for", "until", "till", "a", "an", "the", "up", "second", "sec", "minute", "moment",
-    "please",
-  ]
+  /// Whether the utterance replaces earlier instructions. A marker counts only where it can steer
+  /// the task: at the start of a clause, or as a trailing "instead". Inside a clause the same words
+  /// are usually content ("tell Sam to wait", "open the wait list"), and treating them as a
+  /// correction would throw away instructions the user still wants.
+  private static func replacementIntent(in words: [ClauseWord]) -> ReplacementIntent {
+    let tokens = words.map(\.text)
+    guard let last = tokens.last else { return .none }
 
-  private static func replacementIntent(in tokens: [String]) -> ReplacementIntent {
-    guard !tokens.isEmpty else { return .none }
-
-    // "wait for the page" is an instruction to wait, not a correction marker.
-    var markerIndices = Set<Int>()
-    var foundMarker = false
-
-    for (index, token) in tokens.enumerated() {
-      if token == "wait" {
-        if index == 0, tokens.count > 1, benignWaitFollowers.contains(tokens[1]) {
-          continue
-        }
-        if index == 0, tokens.count == 1 {
-          continue
-        }
-      }
-      for phrase in markerPhrases where matches(phrase.tokens, in: tokens, at: index) {
-        // Avoid matching "no" inside longer unrecognized phrases; it is only a correction
-        // opener at the boundary or alongside another marker word.
-        if phrase.tokens == ["no"] || phrase.tokens == ["nope"] || phrase.tokens == ["nah"] {
-          guard index == 0 else { continue }
-        }
-        if phrase.tokens == ["sorry"], index != 0 {
-          continue
-        }
-        foundMarker = true
-        for offset in 0..<phrase.tokens.count { markerIndices.insert(index + offset) }
-      }
+    // Where the first clause really starts: "okay, and then actually …".
+    var start = 0
+    while start < tokens.count - 1, clauseFillers.contains(tokens[start]) { start += 1 }
+    var isAdditive = false
+    while start < tokens.count - 1, additiveOpeners.contains(tokens[start]) {
+      isAdditive = true
+      start += 1
     }
 
-    guard foundMarker else { return .none }
-
-    let contentTokens = tokens.enumerated().compactMap { index, token -> String? in
-      guard !markerIndices.contains(index),
-        !correctionMarkerVocabulary.contains(token)
+    /// The opener at `index`, unless its next word shows that it means something else.
+    func opener(at index: Int) -> [String]? {
+      guard let phrase = correctionOpeners.first(where: { matches($0, in: tokens, at: index) })
       else { return nil }
-      return token
-    }
-    guard !contentTokens.isEmpty else { return .unresolved }
-
-    // A trailing unresolved "actually" ("search for Rahul actually") lacks a replacement.
-    // Trailing "instead"/"rather" with content before it is an explicit replacement.
-    if tokens.last == "actually" {
-      return .unresolved
-    }
-
-    // Markers that introduce replacement content need some non-marker word after them.
-    for (index, _) in tokens.enumerated() {
-      for phrase in markerPhrases where phrase.requiresContentAfter
-        && matches(phrase.tokens, in: tokens, at: index)
-      {
-        if phrase.tokens == ["no"] || phrase.tokens == ["nope"] || phrase.tokens == ["nah"],
-          index != 0
-        {
-          continue
-        }
-        if phrase.tokens == ["sorry"], index != 0 { continue }
-        let afterStart = index + phrase.tokens.count
-        let hasContentAfter = tokens[afterStart...].contains { token in
-          !correctionMarkerVocabulary.contains(token)
-        }
-        if !hasContentAfter {
-          // "instead of X" puts content after "of"; "actually X" puts content after "actually".
-          // A leading "no" with content before is never the marker; handled above.
-          return .unresolved
-        }
+      let next = index + phrase.count < tokens.count ? tokens[index + phrase.count] : nil
+      switch phrase {
+      case ["wait"]:
+        if let next, waitFollowers.contains(next) || next.allSatisfy(\.isNumber) { return nil }
+      case ["make", "that"]:
+        if let next, editFollowers.contains(next) { return nil }
+      case ["no"]:
+        if let next, ["problem", "worries", "rush", "need"].contains(next) { return nil }
+        if index != start { return nil }
+      case ["nope"], ["nah"], ["sorry"]:
+        if index != start { return nil }
+      default: break
       }
+      return phrase
+    }
+
+    let dictation = tokens.firstIndex(where: dictationVerbs.contains)
+    func isInDictation(_ index: Int) -> Bool { dictation.map { $0 < index } ?? false }
+
+    var markerIndices = Set<Int>()
+    var needsContentAfter: [Int] = []
+    var isReplacement = false
+    var index = 0
+    while index < tokens.count {
+      var isClauseStart = index == start || (words[index].isAfterBreak && index > start)
+      if !isClauseStart, index > start {
+        // "okay, um, actually": fillers and markers do not end the start of a clause.
+        var before = index - 1
+        while before > start, clauseFillers.contains(tokens[before]), !words[before].isAfterBreak {
+          before -= 1
+        }
+        isClauseStart =
+          markerIndices.contains(index - 1)
+          || (clauseFillers.contains(tokens[before]) && words[before].isAfterBreak)
+      }
+      var found: [String]?
+      if isClauseStart, let phrase = opener(at: index) {
+        let end = index + phrase.count
+        let isSetApart = end >= tokens.count || words[end].isAfterBreak
+        // "Tell Sam I'm late, actually very late" is still the message.
+        if !isInDictation(index) || isSetApart || strongMarkers.contains(phrase) { found = phrase }
+      } else if !isInDictation(index) {
+        found = strongMarkers.first { matches($0, in: tokens, at: index) }
+          ?? [["instead", "of"], ["rather", "than"]].first { matches($0, in: tokens, at: index) }
+      }
+      guard let phrase = found else {
+        index += 1
+        continue
+      }
+      isReplacement = true
+      for offset in 0..<phrase.count { markerIndices.insert(index + offset) }
+      if phrase != ["instead"], phrase != ["rather"] {
+        needsContentAfter.append(index + phrase.count)
+      }
+      index += phrase.count
+    }
+
+    if last == "instead" || last == "rather", !(isAdditive && dictation != nil) {
+      isReplacement = true
+      markerIndices.insert(tokens.count - 1)
+    }
+
+    // "Search for Rahul, actually" announces a change that has not been said yet.
+    if tokens.count > 1, dictation == nil {
+      let isWaiting =
+        last == "wait" && !["and", "then", "to", "please", "just"].contains(tokens[tokens.count - 2])
+      if last == "actually" || isWaiting || matches(["i", "mean"], in: tokens, at: tokens.count - 2) {
+        return .unresolved
+      }
+    }
+
+    // "Don't send that" contradicts what is running, so it must interrupt it.
+    if !isAdditive, !isReplacement, isNegated(Array(tokens[start...])) { return .replacement }
+
+    guard isReplacement else { return .none }
+    func isContent(_ index: Int) -> Bool {
+      !markerIndices.contains(index) && !correctionMarkerVocabulary.contains(tokens[index])
+    }
+    guard tokens.indices.contains(where: isContent) else { return .unresolved }
+    for end in needsContentAfter where !(end..<tokens.count).contains(where: isContent) {
+      return .unresolved
     }
     return .replacement
   }
