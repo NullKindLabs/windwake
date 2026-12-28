@@ -190,7 +190,34 @@ import SwiftUI
   private struct QueuedLocalAction {
     let route: BarRoute
     let request: String
+    /// The step of a phrase that is still being said, to note how it went.
+    var step: UUID?
   }
+  /// One phrase and what was already done for it while it was being said.
+  private struct LiveTurn {
+    struct Step {
+      enum Status { case waiting, done, failed }
+      let id = UUID()
+      let step: SpokenStep
+      var status = Status.waiting
+    }
+    /// Where the phrase began, so that reading it again gives the same steps.
+    let scene: SpokenScene
+    var steps: [Step] = []
+    /// Everything heard so far is such a step.
+    var isClear = false
+    /// Its last words were heard.
+    var isWhole = false
+    /// The latest attempt to hand the phrase to a task; an earlier one gives way to it.
+    var handover: UUID?
+    var kept: [SpokenStep] { steps.filter { $0.status != .failed }.map(\.step) }
+    var isWorking: Bool { steps.contains { $0.status == .waiting } }
+  }
+  @ObservationIgnored private var turns: [UUID: LiveTurn] = [:]
+  /// Phrases whose final text was dealt with; late live words of them do nothing.
+  @ObservationIgnored private var settledTurns: [UUID] = []
+  @ObservationIgnored private var scene: (value: SpokenScene, app: String?, at: ContinuousClock.Instant)?
+  @ObservationIgnored private var knownNames: (names: SpokenNames, sites: Int)?
   @ObservationIgnored private var localActionQueue: [QueuedLocalAction] = []
   @ObservationIgnored private var localActionWorker: Task<Void, Never>?
   @ObservationIgnored private var localActionGeneration = 0
@@ -418,10 +445,13 @@ import SwiftUI
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
     mic.onText = { [weak self] in self?.handleFinalTranscript($0) }
     mic.onPartialOutcome = { [weak self] outcome in self?.applyPartialOutcome(outcome) }
-    mic.hasCommittedClause = { [weak self] in
+    mic.hasCommittedClause = { [weak self] id in
       guard let self else { return false }
-      return self.early == nil && !self.handledSafeClauses.isEmpty
+      return self.early == nil
+        && (!self.handledSafeClauses.isEmpty || self.turns[id]?.steps.isEmpty == false)
     }
+    mic.onLive = { [weak self] in self?.followLive($0) }
+    mic.live.vocabulary = { [weak self] in self?.spokenNames.vocabulary ?? [] }
     mic.onFinalOutcome = { [weak self] outcome in
       self?.applyFinalOutcome(outcome)
       // Final clauses are display-only (`.finalTranscript`); never execute them here.
@@ -605,6 +635,8 @@ import SwiftUI
     if early != nil { stopActiveTask(reason: "Stopped before the end of your request.") }
     pauseStart()
     cancelPendingLocalActions()
+    turns.removeAll()
+    scene = nil
     isListening = false
     isOpen = false
     isDocked = false
@@ -701,6 +733,8 @@ import SwiftUI
     }
     pauseStart()
     cancelPendingLocalActions()
+    turns.removeAll()
+    scene = nil
     isListening = false
     isOpen = false
     isDocked = false
@@ -1040,6 +1074,8 @@ import SwiftUI
         isListening: isListening
       )
     )
+    // Only while the user means to talk to Windwake; waiting for the name needs no live words.
+    mic.usesLiveWords = needed && isListening && !isPatient
     if needed, !mic.isOn, !isCheck { mic.start() }
     if !needed, mic.isOn { mic.stop() }
   }
@@ -1325,7 +1361,10 @@ import SwiftUI
             clause.text, id: clause.id,
             safety: displayOnly ? .partialOnly : .safeClause,
             allowExecution: false)
-          if eligible, earlyDispatchSafeLocalAction(text: clause.text, id: clause.id) {
+          // `followLive` already did what this phrase asks for, or left it to a task.
+          if eligible, turns[clause.utteranceID] == nil,
+            earlyDispatchSafeLocalAction(text: clause.text, id: clause.id)
+          {
             let plan = lastEarlyLocalActionPlan
             handledSafeClauseIDs.insert(clause.id)
             let stepTexts = plan?.steps.map(\.sourceText) ?? [clause.text]
@@ -1388,29 +1427,277 @@ import SwiftUI
     startEarlyIfClear(heard: outcome.display?.text)
   }
 
+  // MARK: Steps while the user speaks
+
+  /// The names a spoken step may hold. Made again when the user's sites were read anew.
+  private var spokenNames: SpokenNames {
+    let book = sites()
+    if let knownNames, knownNames.sites == book.count { return knownNames.names }
+    let browsers = Desktop.apps.filter { ScreenReader.isBrowser($0.value) }.keys
+    let names = SpokenNames(
+      apps: Array(Desktop.apps.keys), browsers: Set(browsers), sites: book,
+      region: Locale.current.region?.identifier)
+    knownNames = (names, book.count)
+    return names
+  }
+
+  /// What the last phrase opened counts for the next one, as long as it is still in front.
+  private var sceneNow: SpokenScene {
+    let front = isCheck ? nil : NSWorkspace.shared.frontmostApplication
+    let name = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+      ? nil : installedName(of: front)
+    if let scene, scene.at.duration(to: .now) < .seconds(90), name == nil || name == scene.app {
+      return scene.value
+    }
+    return SpokenScene(browser: ScreenReader.isBrowser(front?.bundleIdentifier) ? name : nil)
+  }
+
+  /// Nothing else is going on that the words could be meant for.
+  private var followsSpeech: Bool {
+    !isPatient && early == nil && !isTaskActive && acceptsVoiceSafeClauses && text.isEmpty
+      && voiceDraftText == nil && !hasPendingVoiceTurnOrSpelling && pendingBusyInstructions.isEmpty
+  }
+
+  /// Does each plain step of a request as soon as it is said: "open Brave" opens it while the user
+  /// goes on with "and then go to Wikipedia". No model is asked. A step runs once the words after
+  /// it show that it is complete, or once the user is quiet and all their words are known.
+  func followLive(_ live: MicListener.LiveHearing) {
+    let id = live.utteranceID
+    guard followsSpeech, id != droppedUtteranceID, !settledTurns.contains(id),
+      // An earlier phrase that still waits for its meaning may go on in this one.
+      turns.allSatisfy({ $0.key == id || $0.value.isClear })
+    else { return }
+    var turn = turns[id] ?? LiveTurn(scene: sceneNow)
+    let words = WakePhrase.command(in: live.text) ?? live.text
+    var steps = SpokenSteps(words, names: spokenNames, scene: turn.scene)
+    if live.isLast, steps.isRevised,
+      let better = SpokenSteps.corrected(words, names: spokenNames, scene: turn.scene)
+    {
+      steps = better
+    }
+    turn.isClear = steps.rest == nil && !steps.items.isEmpty
+    turn.isWhole = live.isLast
+    turns[id] = turn
+    let ready = steps.items.filter { item in
+      if item.isClosed || live.isLast { return true }
+      // A search shows its words to a site, so it waits a little longer than opening something.
+      if case .search = item.step { return live.quietSeconds >= MicListener.sureSeconds }
+      return live.quietSeconds >= MicListener.settleSeconds
+    }
+    runSteps(SpokenSteps.remaining(ready, done: turn.steps.map(\.step)), of: id)
+    if turn.isClear { remember(steps.scene) }
+    if live.isLast, !turn.isClear, !steps.isRevised, !steps.isOpenEnded, startEarlyAgent != nil,
+      EarlyRequest.ending(of: words, isUncertain: false) == .complete,
+      !Self.requiresVoiceReview(words), BarRoute.route(
+        words, installedApps: Array(Desktop.apps.keys), sites: sites()) == .agent
+    {
+      // The final text takes a second or two. The task thinks meanwhile, and still types, sends
+      // and answers nothing before that text is there.
+      startTask(words, turn: id, isWhole: false)
+    }
+  }
+
+  private func remember(_ value: SpokenScene) {
+    let app = value.isInApp ? nil : value.browser
+    scene = value.isInApp ? nil : (value, app, .now)
+  }
+
+  private func runSteps(_ steps: [SpokenStep], of id: UUID) {
+    guard !steps.isEmpty, var turn = turns[id], turn.steps.count < 12 else { return }
+    for step in steps {
+      let next = LiveTurn.Step(step: step)
+      turn.steps.append(next)
+      turns[id] = turn
+      enqueueLocalAction(route: route(for: step), request: Self.title(of: step), step: next.id)
+    }
+    lastRequest = steps.map(Self.title).joined(separator: ", ")
+    opened = nil
+    message = "Opening…"
+  }
+
+  private func note(_ step: UUID?, _ status: LiveTurn.Step.Status) {
+    guard let step else { return }
+    for id in turns.keys {
+      if let index = turns[id]!.steps.firstIndex(where: { $0.id == step }) {
+        turns[id]!.steps[index].status = status
+      }
+    }
+  }
+
+  static func title(of step: SpokenStep) -> String {
+    switch step {
+    case .open(let app): return "Open \(app)"
+    case .visit(let name, _, _): return "Go to \(name)"
+    case .search(let query, let place, _, _):
+      return "Search \(place ?? "the web") for \(query)"
+    }
+  }
+
+  private func route(for step: SpokenStep) -> BarRoute {
+    func bundle(_ browser: String?, _ name: String) -> String? {
+      browser.flatMap { Desktop.apps[$0] } ?? sites().match("open " + name).best?.browser
+    }
+    switch step {
+    case .open(let app): return .open(app)
+    case .visit(let name, let url, let browser):
+      return .site(KnownSite(url: url, title: name, visits: 0, browser: bundle(browser, name)))
+    case .search(let query, let place, let url, let browser):
+      if place == nil, browser == nil { return .search(query) }
+      return .site(
+        KnownSite(
+          url: url, title: "\(place ?? "Web") search", visits: 0,
+          browser: bundle(browser, place ?? "")))
+    }
+  }
+
+  private func settleTurn(_ id: UUID) -> LiveTurn? {
+    settledTurns.append(id)
+    if settledTurns.count > 32 { settledTurns.removeFirst() }
+    return turns.removeValue(forKey: id)
+  }
+
+  /// Compares the final text with what was done while it was said. Only what is really new is left
+  /// to do. Returns false when the request is none of these steps' business.
+  private func finishLive(_ final: SpeechFinalUpdate, turn: LiveTurn?) -> Bool {
+    let done = turn?.kept ?? []
+    guard !isTaskActive else { return !done.isEmpty && suppressFinal() }
+    guard turn?.steps.isEmpty == false || followsSpeech else { return false }
+    if final.isRetracted {
+      guard !done.isEmpty else { return false }
+      cancelPendingLocalActions()
+      return suppressFinal("Cancelled. Earlier actions may have completed.")
+    }
+    let words = WakePhrase.command(in: final.text) ?? final.text
+    let start = turn?.scene ?? sceneNow
+    var steps = SpokenSteps(words, names: spokenNames, scene: start)
+    if steps.isRevised {
+      if let better = SpokenSteps.corrected(words, names: spokenNames, scene: start) {
+        steps = better
+      } else {
+        guard !done.isEmpty else { return false }
+        cancelPendingLocalActions()
+        text = words
+        return suppressFinal("Check what I heard before running. Earlier actions may have completed.")
+      }
+    }
+    guard !done.isEmpty || !steps.items.isEmpty else { return false }
+    let left = SpokenSteps.remaining(steps.items, done: done)
+    // The user saw every word done; that the other recognizer made something else of it is no request.
+    if let turn, turn.isWhole, turn.isClear, !done.isEmpty, left.isEmpty, steps.rest != nil,
+      steps.items.count <= done.count, !steps.isOpenEnded
+    {
+      return suppressFinal()
+    }
+    let isNew = !left.isEmpty || steps.rest != nil
+    if isNew, final.isUncertain {
+      guard !done.isEmpty else { return false }
+      text = words
+      return suppressFinal("Check what I heard before running.")
+    }
+    if let rest = steps.rest {
+      // Without a head start this is an ordinary request, which is shown for a moment first.
+      guard !done.isEmpty else { return false }
+      if steps.isOpenEnded {
+        pendingFinalTextDecision = .replace(Self.strippingLeadingContinuationConnectors(rest))
+        return true
+      }
+      guard !Self.requiresVoiceReview(words) else {
+        text = words
+        return suppressFinal("Review the remaining words before running.")
+      }
+    }
+    if !left.isEmpty || steps.rest != nil {
+      turns[final.utteranceID] = LiveTurn(
+        scene: start, steps: turn?.steps ?? [], isClear: steps.rest == nil, isWhole: true)
+      runSteps(left, of: final.utteranceID)
+    }
+    if steps.rest == nil {
+      remember(steps.scene)
+      forgetTurnWhenDone(final.utteranceID)
+    } else {
+      startTask(words, turn: final.utteranceID, isWhole: true)
+    }
+    return suppressFinal()
+  }
+
+  private func suppressFinal(_ message: String? = nil) -> Bool {
+    pendingFinalTextDecision = .suppress(message: message)
+    return true
+  }
+
+  private func forgetTurnWhenDone(_ id: UUID) {
+    guard turns[id] != nil else { return }
+    Task { @MainActor [weak self] in
+      for _ in 0..<400 {
+        guard let self, self.turns[id]?.isWorking == true else { break }
+        try? await Task.sleep(for: .milliseconds(25))
+      }
+      self?.turns[id] = nil
+    }
+  }
+
+  /// Hands the request to a task that knows what was done, once that is known.
+  private func startTask(_ request: String, turn id: UUID, isWhole: Bool) {
+    let handover = UUID()
+    turns[id]?.handover = handover
+    Task { @MainActor [weak self] in
+      for _ in 0..<400 {
+        guard let self, self.turns[id]?.isWorking == true else { break }
+        try? await Task.sleep(for: .milliseconds(20))
+      }
+      guard let self, let turn = self.turns[id], turn.handover == handover else { return }
+      if isWhole { self.turns[id] = nil }
+      guard self.followsSpeech else { return }
+      let front = NSWorkspace.shared.frontmostApplication
+      let isOwn = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+      let problem = self.begin(
+        EarlyRequest(clauses: [request]), front: isOwn ? nil : front, done: turn.kept.map(\.done))
+      if isWhole, problem == nil { return self.finishEarly(request) }
+      if isWhole, let problem {
+        self.text = request
+        self.message = problem
+      }
+    }
+  }
+
   /// Begins the task as soon as one clause of the request is certain. The task does what is easily
   /// undone and waits for the last word before it types, sends or answers anything.
   private func startEarlyIfClear(heard: String?) {
-    guard early == nil, let startEarlyAgent, let heard, let latest = utteranceClauses.last,
+    guard early == nil, startEarlyAgent != nil, let heard, let latest = utteranceClauses.last,
       !isTaskActive, !isPatient, acceptsVoiceSafeClauses, text.isEmpty, voiceDraftText == nil,
       !hasPendingVoiceTurnOrSpelling, pendingBusyInstructions.isEmpty,
       utteranceClauses.allSatisfy(Self.isCompleteExplicitlySafeClause),
       EarlyRequest.covers(heard, utteranceClauses)
     else { return }
-    let done = handledSafeClauses.map(\.text)
+    var done = handledSafeClauses.map(\.text)
+    if let id = activePartialUtteranceID, let turn = turns[id] {
+      // A task has to know what worked, and must not begin with what the bar does by itself.
+      let rest = SpokenSteps(heard, names: spokenNames, scene: turn.scene).rest ?? ""
+      guard !turn.isWorking, !turn.isClear,
+        (" " + Self.normalizedVoiceWords(rest).joined(separator: " ") + " ")
+          .contains(" " + Self.normalizedVoiceWords(latest).joined(separator: " ") + " "),
+        SpokenSteps(latest, names: spokenNames, scene: turn.scene).rest != nil
+      else { return }
+      done = turn.kept.map(\.done)
+    }
     // The bar does what it can by itself; a task is for the rest.
     guard !handledSafeClauses.contains(where: { $0.text == latest }),
       !VoiceStableClausePolicy.isLoneWordOrSpellingFragment(latest), route(latest) == .agent
     else { return }
-    let request = EarlyRequest(clauses: utteranceClauses)
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
+    _ = begin(EarlyRequest(clauses: utteranceClauses), front: front, done: done)
+  }
+
+  /// Starts a task that goes on listening. Returns why it cannot.
+  private func begin(_ request: EarlyRequest, front: NSRunningApplication?, done: [String]) -> String? {
+    guard let startEarlyAgent else { return "Windwake is closing." }
     early = request
     earlyNotice = nil
-    guard startEarlyAgent(request.text, installedName(of: front), done) == nil else {
+    if let problem = startEarlyAgent(request.text, installedName(of: front), done) {
       // Whatever is missing is told after the last word, as for any other request.
       early = nil
-      return
+      return problem
     }
     handledSafeClauses.removeAll()
     handledSafeClauseIDs.removeAll()
@@ -1424,6 +1711,7 @@ import SwiftUI
     message = workingMessage
     releaseKeyboard()
     updateMic()
+    return nil
   }
 
   private func forgetEarly() {
@@ -1516,6 +1804,7 @@ import SwiftUI
         return
       }
     }
+    let turn = outcome.final.flatMap { settleTurn($0.utteranceID) }
     if early != nil {
       // `heard` gets the words with those of the phrases before, and decides on all of them.
       activePartialUtteranceID = nil
@@ -1543,6 +1832,7 @@ import SwiftUI
       }
       return
     }
+    if finishLive(final, turn: turn) { return }
     pendingFinalUtteranceID = final.utteranceID
     pendingFinalIsUncertain = final.isUncertain
     pendingFinalEmittedClauseIDs = final.emittedClauseIDs
@@ -1821,8 +2111,8 @@ import SwiftUI
   }
 
   /// Serializes local actions so multi-clause or multi-step turns open apps in spoken order.
-  private func enqueueLocalAction(route: BarRoute, request: String) {
-    localActionQueue.append(QueuedLocalAction(route: route, request: request))
+  private func enqueueLocalAction(route: BarRoute, request: String, step: UUID? = nil) {
+    localActionQueue.append(QueuedLocalAction(route: route, request: request, step: step))
     startLocalActionWorkerIfNeeded()
   }
 
@@ -1844,6 +2134,11 @@ import SwiftUI
   }
 
   private func cancelPendingLocalActions() {
+    for id in turns.keys {
+      for index in turns[id]!.steps.indices where turns[id]!.steps[index].status == .waiting {
+        turns[id]!.steps[index].status = .failed
+      }
+    }
     localActionGeneration &+= 1
     localActionQueue.removeAll()
     localActionWorker?.cancel()
@@ -1879,6 +2174,7 @@ import SwiftUI
         ? nil : frontApp
       do {
         try await perform(item.route, front)
+        note(item.step, .done)
         guard localActionGeneration == generation else { return }
         let elapsed = Self.elapsedMilliseconds(since: started)
         if performance?.requestID == perfID {
@@ -1890,6 +2186,7 @@ import SwiftUI
           message = "Done. What next?"
         }
       } catch {
+        note(item.step, .failed)
         guard localActionGeneration == generation else { return }
         if performance?.requestID == perfID {
           finalizePerformance(outcomeLabel: "failed", active: false, requestID: perfID)
@@ -2973,6 +3270,7 @@ import SwiftUI
     switch route {
     case .open(let name):
       try await Desktop.perform(.open(name), target: "", pid: nil, expected: nil)
+      AgentPointer.shared.show(name, doing: "Open \(name)")
     case .search(let query):
       let url = try WebSearch.url(for: query)
       let inFront = front.flatMap {
@@ -2986,6 +3284,7 @@ import SwiftUI
       let opened = try await NSWorkspace.shared.open(
         [url], withApplicationAt: browser, configuration: config)
       DesktopWorld.bringForward(opened)
+      AgentPointer.shared.show(opened, doing: "Search for \(query)", atAddress: true)
     case .site(let site):
       let known = site.browser.flatMap {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
@@ -2998,6 +3297,7 @@ import SwiftUI
       let opened = try await NSWorkspace.shared.open(
         [site.url], withApplicationAt: browser, configuration: config)
       DesktopWorld.bringForward(opened)
+      AgentPointer.shared.show(opened, doing: site.title, atAddress: true)
     case .agent, .result: break
     }
   }
@@ -3207,7 +3507,8 @@ private struct QuickBarView: View {
           .help(speechState.setupDetail)
       }
       Spacer(minLength: 6)
-      if let perf = bar.performance {
+      // How an earlier request went says nothing about the task that is at work or waits now.
+      if let perf = bar.performance, perf.isActive || !bar.isTaskActive {
         Text(perf.compactSummary)
           .font(Look.mono(10, .medium))
           .foregroundStyle(Look.quiet)

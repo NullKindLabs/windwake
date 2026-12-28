@@ -92,6 +92,10 @@ struct SettingsForm: View {
         "Find my sites in the browser history",
         "“Open my dashboard” is matched on this Mac. For longer tasks the closest page names and addresses go to your AI provider.",
         $visited.isUsed)
+      toggle(
+        "Show Windwake’s pointer",
+        "A second pointer shows where Windwake clicks, types and scrolls. Yours stays free.",
+        Binding(get: { AgentPointer.shared.isOn }, set: { AgentPointer.shared.isOn = $0 }))
     }
     Section {
       LabeledContent {
@@ -117,7 +121,7 @@ struct SettingsForm: View {
           : "Windwake starts soon after you pause. Turn this on if it cuts you off.",
         $bar.isPatient)
     } footer: {
-      Text("While the bar is listening, talk nearby that sounds like a request can start one. Windwake starts as soon as part of a request is clear, and types, sends or answers nothing until you finish. Partial words are shown only as a draft. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
+      Text("While the bar is listening, talk nearby that sounds like a request can start one. Windwake opens apps, sites and searches as you say them, using the speech recognizer of macOS on this Mac. It types, sends or answers nothing until you finish. Partial words are shown only as a draft. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
         .foregroundStyle(.secondary)
     }
     SpeechSettingsSection(service: model.speech)

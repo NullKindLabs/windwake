@@ -382,10 +382,16 @@ enum ScreenReader {
 
   /// The user is using the Mac: nothing may be posted or brought forward.
   private var userHasControl = false
-  func setUserHasControl(_ hasControl: Bool) { userHasControl = hasControl }
+  func setUserHasControl(_ hasControl: Bool) {
+    userHasControl = hasControl
+    if hasControl { pointer?.remove() }
+  }
   private func requireControl() throws {
     guard !userHasControl else { throw Problem("The user took control.") }
   }
+
+  /// Shows where each step happens. Checks run without it.
+  var pointer: AgentPointer?
 
   /// Optional truthful observation status for UI surfaces (for example, "Reading Finder controls").
   var onStatus: ((String) -> Void)?
@@ -407,6 +413,7 @@ enum ScreenReader {
   }
 
   func end() {
+    pointer?.finish()
     last = nil
     fallbackSearchValues = [:]
     listen(to: nil)
@@ -705,7 +712,10 @@ enum ScreenReader {
           current = app
           listen(to: app)
           if ScreenReader.isBrowser(app.bundleIdentifier) { browser = nil }
-          if try await bringToFront(app, within: .milliseconds(500)) { return }
+          if try await bringToFront(app, within: .milliseconds(500)) {
+            pointer?.arrive(in: app, doing: "Open \(name)")
+            return
+          }
         }
         try await Task.sleep(for: .milliseconds(25))
       }
@@ -720,18 +730,21 @@ enum ScreenReader {
         try await focusSearchFallback(id, on: screen)
       } else {
         let (app, element) = try await target(id, on: screen)
-        try click(element, in: app)
+        try click(element, in: app, doing: Self.verb("Click", screen.control(id)))
       }
     case .type(let id, let text, let submit):
       if last?.searchFallbackID == id {
         try await typeViaSearchFallback(text, submit: submit, into: id, on: screen)
       } else {
         let (app, element) = try await target(id, on: screen)
+        pointer?.point(
+          at: Self.frame(of: element), doing: Self.verb("Type in", screen.control(id)), presses: true)
         try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
       }
     case .press(let key):
       let app = try await front(screen)
       guard let (code, flags) = Self.codes[key] else { throw Problem("That key is not available.") }
+      pointer?.point(at: Self.focusFrame(in: app), doing: "Press \(key.rawValue)")
       try post(code, flags, to: app)
     case .scroll(let direction):
       let app = try await front(screen)
@@ -752,6 +765,9 @@ enum ScreenReader {
       [url], withApplicationAt: browser, configuration: config)
     newPage = url
     listen(to: current)
+    if let current {
+      pointer?.arrive(in: current, doing: "Go to \(url.host() ?? "page")", atAddress: true)
+    }
   }
 
   /// Brings the task's app forward and proves it is the one the step was decided for.
@@ -805,8 +821,29 @@ enum ScreenReader {
     return (app, element)
   }
 
-  private func click(_ element: AXUIElement, in app: NSRunningApplication) throws {
+  private static func verb(_ verb: String, _ control: ScreenControl?) -> String {
+    guard let label = control?.label, !label.isEmpty else { return verb.split(separator: " ").first.map(String.init) ?? verb }
+    return verb + " " + label
+  }
+
+  /// Where the keys go: the field with the focus, else the window.
+  private static func focusFrame(in app: NSRunningApplication) -> CGRect? {
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, axTimeout)
+    if let focused = ScreenReader.element(
+      ScreenReader.attribute(root, kAXFocusedUIElementAttribute)), let rect = frame(of: focused),
+      rect.width > 0, rect.height > 0, rect.height < 400
+    {
+      return rect
+    }
+    return ScreenReader.window(of: app.processIdentifier).flatMap(frame(of:))
+  }
+
+  private func click(_ element: AXUIElement, in app: NSRunningApplication, doing label: String? = nil)
+    throws
+  {
     try requireControl()
+    if let label { pointer?.point(at: Self.frame(of: element), doing: label, presses: true) }
     if AXUIElementPerformAction(element, kAXPressAction as CFString) == .success { return }
     // No press action: click the center of its Accessibility frame, never guessed coordinates,
     // and only if nothing of another app covers it.
@@ -832,13 +869,24 @@ enum ScreenReader {
   }
 
   private func requireOwner(of point: CGPoint, _ app: NSRunningApplication) throws {
-    var hit: AXUIElement?
-    var pid: pid_t = 0
-    guard
-      AXUIElementCopyElementAtPosition(
-        AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
-      let hit, AXUIElementGetPid(hit, &pid) == .success, pid == app.processIdentifier
-    else { throw Problem("Another window covers that control.") }
+    func owner() -> pid_t? {
+      var hit: AXUIElement?
+      var pid: pid_t = 0
+      guard
+        AXUIElementCopyElementAtPosition(
+          AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+        let hit, AXUIElementGetPid(hit, &pid) == .success
+      else { return nil }
+      return pid
+    }
+    var found = owner()
+    // The pointer lets every click through, but Accessibility may still find its window first.
+    if found == ProcessInfo.processInfo.processIdentifier, let pointer, pointer.isVisible {
+      found = pointer.whileHidden(owner)
+    }
+    guard found == app.processIdentifier else {
+      throw Problem("Another window covers that control.")
+    }
   }
 
   /// Opens a known app's search with its bounded shortcut, waits for a control to focus, and
@@ -1087,6 +1135,7 @@ enum ScreenReader {
     guard let point = points.first(where: { (try? requireOwner(of: $0, app)) != nil }) else {
       throw Problem("Another window covers \(app.localizedName ?? "the app").")
     }
+    pointer?.point(at: point, doing: "Scroll \(direction)")
     event.location = point
     event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
     event.post(tap: .cghidEventTap)

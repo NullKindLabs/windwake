@@ -260,6 +260,14 @@ public struct SpeechSegmenter: Sendable {
     endRequested = true
   }
 
+  /// How long the speaker has been quiet inside the current phrase.
+  public var quietSeconds: Double { isSpeaking ? Double(quietRun) * Self.frameDurationSeconds : 0 }
+
+  /// What was recorded of the current phrase after its first `count` samples, its run-up included.
+  public func phrase(after count: Int) -> [Float] {
+    isSpeaking && count < speech.count ? Array(speech[count...]) : []
+  }
+
   /// True for short control phrases that must end promptly even when `pause` is fast.
   public static func isFastStopPhrase(_ text: String) -> Bool {
     let normalized = text.lowercased().replacingOccurrences(of: "’", with: "'")

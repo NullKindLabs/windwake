@@ -50,6 +50,34 @@ import OpenfallCore
   @ObservationIgnored var onFinalUpdate: ((SpeechFinalUpdate) -> Void)?
   /// Called when the provisional partial display is cleared, or started over for a new utterance.
   @ObservationIgnored var onPartialDisplayCleared: ((UUID?) -> Void)?
+  /// What was said so far, for steps that need no model. Told again when the speaker goes quiet.
+  @ObservationIgnored var onLive: ((LiveHearing) -> Void)?
+  struct LiveHearing {
+    let utteranceID: UUID
+    let text: String
+    /// How long the speaker has been quiet, once all their words are in `text`; zero until then.
+    let quietSeconds: Double
+    /// The phrase is over.
+    let isLast: Bool
+  }
+  /// Streams words from macOS while the bar listens. The slower Whisper partials are only used where
+  /// that is not possible.
+  @ObservationIgnored let live = LiveWords()
+  @ObservationIgnored var usesLiveWords = false {
+    didSet {
+      guard usesLiveWords != oldValue else { return }
+      if usesLiveWords { if isOn { live.warm() } } else { live.rest() }
+    }
+  }
+  /// The quiet after which an app or page may open, and after which a search is taken as complete.
+  /// Both are shorter than the pause that ends a phrase.
+  static let settleSeconds = 0.3
+  static let sureSeconds = 0.5
+  @ObservationIgnored private var liveFed = 0
+  @ObservationIgnored private var liveGivenUp: UUID?
+  @ObservationIgnored private var liveRevision = 0
+  @ObservationIgnored private var liveUpdate: LiveWords.Update?
+  @ObservationIgnored private var liveQuietStage = 0
   /// Off while only waiting for the name, where each phrase stands alone.
   @ObservationIgnored var joinsPhrases = false
   /// Fast quiet threshold that ends a phrase (short stop commands end here). Ongoing speech holds
@@ -106,7 +134,7 @@ import OpenfallCore
   /// Bounded rolling audio and reconciled text for joined multi-phrase transcription.
   @ObservationIgnored private var joinedAudio = SpeechJoinedAudioBuffer()
   /// Once a clause ran, never include its audio in another joined transcription.
-  @ObservationIgnored var hasCommittedClause: (() -> Bool)?
+  @ObservationIgnored var hasCommittedClause: ((UUID) -> Bool)?
   @ObservationIgnored private var waiting: [PendingPhrase] = []
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
@@ -150,6 +178,7 @@ import OpenfallCore
     self.injectedTranscriber = transcriber
     self.injectedPartialTranscriber = partialTranscriber
     reconfigureSegmenterTimings()
+    live.onUpdate = { [weak self] in self?.liveWordsChanged($0) }
   }
 
   /// Effective clause/grace timing profile currently used by the incremental tracker.
@@ -190,6 +219,7 @@ import OpenfallCore
     }
     lastProblem = nil
     if injectedTranscriber == nil { speech.prewarm() }
+    if usesLiveWords { live.warm() }
     isOn = true
     isStartingAudio = true
     isCapturing = false
@@ -223,6 +253,18 @@ import OpenfallCore
     }
   }
 
+  #if DEBUG
+    /// Listens to samples given to `receive` instead of the microphone.
+    func startWithoutMicrophone() {
+      speech.prewarm()
+      if usesLiveWords { live.warm() }
+      isOn = true
+      isCapturing = true
+      session += 1
+      segmenter = makeSegmenter()
+    }
+  #endif
+
   func stop() {
     if isOn, injectedTranscriber == nil { speech.releaseWarmWorkersSoon() }
     session += 1
@@ -234,6 +276,7 @@ import OpenfallCore
     forget()
     close()
     segmenter.reset()
+    live.rest()
   }
 
   private func close() {
@@ -377,16 +420,103 @@ import OpenfallCore
       case .started:
         // Said into a microphone that was open for long: the model may have been put away.
         if injectedTranscriber == nil { speech.prewarm() }
-        handleSpeechStarted(
-          utteranceID: segmenter.activeUtteranceID ?? segmenter.lastUtteranceID ?? UUID())
+        let id = segmenter.activeUtteranceID ?? segmenter.lastUtteranceID ?? UUID()
+        handleSpeechStarted(utteranceID: id)
+        beginLive(id)
       case .partial(let audio):
+        if followsLive(audio) { continue }
         handlePartialAudio(audio)
       case .ended(let phrase):
+        if live.utteranceID != nil {
+          if liveFed < phrase.count { live.feed(Array(phrase[liveFed...])) }
+          live.finish()
+        }
         handleSpeechEnded(phrase)
       case .dropped:
+        live.cancel()
         handleSpeechDropped()
       }
     }
+    feedLive()
+  }
+
+  // MARK: - Live Words
+
+  private func beginLive(_ id: UUID) {
+    liveFed = 0
+    liveRevision = 0
+    liveUpdate = nil
+    liveQuietStage = 0
+    if usesLiveWords { _ = live.begin(id) }
+  }
+
+  /// Hands on each sample of the phrase exactly once, the run-up before its first word included.
+  private func feedLive() {
+    guard let id = segmenter.activeUtteranceID else { return }
+    // Said before the recognizer was ready: it gets the phrase from its start and soon catches up.
+    if usesLiveWords, live.utteranceID == nil, live.isReady, liveGivenUp != id, live.begin(id) {
+      liveFed = 0
+    }
+    guard live.utteranceID == id else { return }
+    let more = segmenter.phrase(after: liveFed)
+    liveFed += more.count
+    live.feed(more)
+    let quiet = segmenter.quietSeconds
+    let stage = quiet >= Self.sureSeconds ? 2 : quiet >= Self.settleSeconds ? 1 : 0
+    guard stage != liveQuietStage else { return }
+    if stage == 1, liveQuietStage == 0 { live.settle() }
+    liveQuietStage = stage
+    if stage > 0 { tellLive() }
+  }
+
+  /// True while the words come from macOS, so that the big model is left alone until the phrase ends.
+  /// A recognizer that stays silent is given up for this phrase.
+  private func followsLive(_ audio: SpeechPartialAudio) -> Bool {
+    guard live.utteranceID == audio.utteranceID else { return false }
+    if live.hasWords || audio.elapsedSpeechSeconds < 3 { return true }
+    live.cancel()
+    liveGivenUp = audio.utteranceID
+    return false
+  }
+
+  private func liveWordsChanged(_ update: LiveWords.Update) {
+    guard !update.isLast else {
+      let text = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !text.isEmpty {
+        onLive?(
+          LiveHearing(
+            utteranceID: update.utteranceID, text: text, quietSeconds: Self.sureSeconds, isLast: true))
+      }
+      return
+    }
+    guard update.utteranceID == segmenter.activeUtteranceID, isOn else { return }
+    if liveUtteranceID != update.utteranceID {
+      liveUtteranceID = update.utteranceID
+      liveTracker.beginUtterance(id: update.utteranceID)
+    }
+    liveUpdate = update
+    tellLive()
+    liveRevision += 1
+    let quiet = liveQuiet
+    let outcome = liveTracker.ingestPartial(
+      update.text, utteranceID: update.utteranceID, revision: liveRevision,
+      modelID: "Apple", trailingSilenceSeconds: quiet, pauseProfile: activeIncrementalProfile)
+    deliver(outcome, text: update.text, isUncertain: false)
+  }
+
+  /// Zero while words are still on their way.
+  private var liveQuiet: Double {
+    guard let liveUpdate else { return 0 }
+    let spoken = Double(liveFed) / Double(SpeechSegmenter.sampleRate) - segmenter.quietSeconds
+    return liveUpdate.heardSeconds >= spoken - 0.25 ? segmenter.quietSeconds : 0
+  }
+
+  private func tellLive() {
+    guard let liveUpdate else { return }
+    onLive?(
+      LiveHearing(
+        utteranceID: liveUpdate.utteranceID, text: liveUpdate.text, quietSeconds: liveQuiet,
+        isLast: false))
   }
 
   // MARK: - Incremental Speech Handling
@@ -514,16 +644,9 @@ import OpenfallCore
       let result = await transcribePartialAudio(audio, sessionID: sessionID, epoch: epoch)
       guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
 
-      // If a newer window arrived while decoding, drop the now-obsolete result and move directly
-      // to the newest pending window instead of flickering stale text or wasting tracker work.
-      if pendingSupersedes(audio) || audio.revision < latestPartialRevision {
-        let newest = pendingPartial
-        pendingPartial = nil
-        SpeechWorkerMetrics.shared.recordPartialCoalesced()
-        next = newest
-        continue
-      }
-      if let result {
+      // A newer window nearly always arrives while a large model decodes. Its words come later still,
+      // so these are used now; only those of another phrase are thrown away.
+      if let result, liveUtteranceID == audio.utteranceID {
         ingestPartialResult(result, for: audio)
       }
       guard session == sessionID, partialEpoch == epoch, !Task.isCancelled else { break }
@@ -554,11 +677,20 @@ import OpenfallCore
       elapsedMs: result.elapsedMs,
       pauseProfile: activeIncrementalProfile
     )
+    // A window that no longer starts with the first word would read like another request.
+    if !audio.isBoundedWindow, !result.transcript.isUncertain, !outcome.ignoredStale {
+      onLive?(
+        LiveHearing(
+          utteranceID: audio.utteranceID, text: result.transcript.text,
+          quietSeconds: audio.trailingSilenceSeconds, isLast: false))
+    }
+    deliver(outcome, text: result.transcript.text, isUncertain: result.transcript.isUncertain)
+  }
+
+  private func deliver(_ outcome: SpeechPartialOutcome, text: String, isUncertain: Bool) {
     onPartialOutcome?(outcome)
     guard !outcome.ignoredStale else { return }
-    if segmenter.isSpeaking, !result.transcript.isUncertain,
-      SpeechSegmenter.isFastStopPhrase(result.transcript.text)
-    {
+    if segmenter.isSpeaking, !isUncertain, SpeechSegmenter.isFastStopPhrase(text) {
       segmenter.requestEnd()
     }
     if let display = outcome.display {
@@ -644,6 +776,8 @@ import OpenfallCore
     latestPartialRevision = 0
     latestPartialUtteranceID = nil
     liveTracker.reset(clearHistory: true)
+    live.cancel()
+    liveUpdate = nil
     cancelPartialPipeline()
     clearPartialDisplay()
   }
@@ -710,7 +844,7 @@ import OpenfallCore
           )
           let finalText = reconciliation.trackerInput
           let displayText = reconciliation.displayText
-          let committed = self.hasCommittedClause?() == true
+          let committed = self.hasCommittedClause?(phrase.utteranceID) == true
           if useJoin, self.joinsPhrases, !self.waiting.isEmpty, !committed {
             // Another phrase of this joined request is already queued. Keep the reconciled
             // full text and let the next combined decode emit one final outcome + onText pair,

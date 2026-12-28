@@ -20,6 +20,8 @@ import SwiftUI
         AppDelegate.onDidFinishLaunching = {
           Task {
             await EarlySmoke.runIfAsked()
+            await LiveSmoke.runIfAsked()
+            AgentPointer.savePictureIfAsked()
             await HomeSmoke.runIfAsked(model)
           }
         }

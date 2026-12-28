@@ -36,6 +36,7 @@ import SwiftUI
   init() {
     loop = AgentLoop(world: world)
     loop.captureHook = capture
+    world.pointer = .shared
     loop.onChange = { [weak self] in self?.changed($0) }
     loop.onSessionChange = { [weak self] in self?.onSessionChange?($0) }
     capture.onConsentDismissed = { [weak self] requestID in
@@ -117,7 +118,8 @@ import SwiftUI
       goal: goal, granted: named,
       brain: ProviderBrain(selection: selection, credentialProvider: credentialProvider),
       // Other sites only distract once the right one is open.
-      sites: match.best.map { [$0] } ?? match.close, opening: match.best,
+      // What the bar already opened is not opened again.
+      sites: match.best.map { [$0] } ?? match.close, opening: already.isEmpty ? match.best : nil,
       isHearing: isHearing, already: already)
     capture.beginTask(
       taskID: loop.activeTaskID,

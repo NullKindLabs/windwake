@@ -38,6 +38,18 @@
       var early: [(goal: String, already: [String])] = []
       var late: [String] = []
       var routes: [BarRoute] = []
+      var failsToOpen = false
+      /// "Safari" for an app, the host and query for a page.
+      var did: [String] {
+        routes.map {
+          switch $0 {
+          case .open(let app): return app
+          case .search(let query): return "web " + query
+          case .site(let site): return (site.url.host() ?? "") + (site.url.query().map { "?" + $0 } ?? "")
+          default: return "\($0)"
+          }
+        }
+      }
       private var tracker = SpeechIncrementalTracker()
       private var id = UUID()
       private var revision = 0
@@ -50,7 +62,10 @@
             installedCount: 1, activeModelID: "whisper-small-q5_1", modelDisplayName: "Whisper Small"))
         bar.task = loop
         bar.isAgentActive = { [loop] in loop.state.isActive }
-        bar.perform = { [weak self] route, _ in self?.routes.append(route) }
+        bar.perform = { [weak self] route, _ in
+          self?.routes.append(route)
+          if let self, self.failsToOpen { throw Problem("It did not open.") }
+        }
         bar.startAgent = { [weak self] goal, _ in
           self?.late.append(goal)
           self?.loop.start(goal: goal, granted: ["Microsoft Teams"], brain: Brain())
@@ -93,6 +108,24 @@
         }
       }
 
+      /// Live words, growing one by one, the way `MicListener` tells them.
+      func hearLive(_ words: String, ends: Bool = true) async {
+        id = UUID()
+        tracker.beginUtterance(id: id)
+        let all = words.split(separator: " ")
+        for count in 1...all.count {
+          let text = all.prefix(count).joined(separator: " ")
+          bar.followLive(.init(utteranceID: id, text: text, quietSeconds: 0, isLast: false))
+          bar.applyPartialOutcome(
+            tracker.ingestPartial(
+              text, utteranceID: id, revision: count, timestampSeconds: Double(count) * 0.4))
+          try? await Task.sleep(for: .milliseconds(8))
+        }
+        guard ends else { return }
+        bar.followLive(.init(utteranceID: id, text: words, quietSeconds: 0.5, isLast: true))
+        try? await Task.sleep(for: .milliseconds(60))
+      }
+
       func end(_ words: String, uncertain: Bool = false, joined: String? = nil) {
         let outcome = tracker.ingestFinal(
           words, utteranceID: id, isUncertain: uncertain, timestampSeconds: 30)
@@ -110,6 +143,93 @@
         loop.stop()
         bar.close()
       }
+    }
+
+    /// Plain steps run while the sentence is still being said, each of them once.
+    private static func steps(_ check: (Bool, String, Stage) -> Void) async throws {
+      let wiki = "en.wikipedia.org"
+      let all = "Hey open Safari and then go to Wikipedia and then search about cricket"
+
+      var stage = Stage()
+      await stage.hearLive("Hey open Safari and", ends: false)
+      _ = await stage.wait { !stage.routes.isEmpty }
+      check(stage.did == ["Safari"], "opens the app mid-sentence", stage)
+      stage.close()
+
+      stage = Stage()
+      await stage.hearLive(all, ends: false)
+      _ = await stage.wait { stage.routes.count == 2 }
+      check(stage.did == ["Safari", wiki], "goes on, but waits for the end of a search", stage)
+      stage.close()
+
+      stage = Stage()
+      await stage.hearLive(all)
+      _ = await stage.wait { stage.routes.count == 3 }
+      let done = ["Safari", wiki, wiki + "?search=cricket"]
+      check(stage.did == done, "does all three", stage)
+      // The other recognizer writes it differently.
+      stage.end("Okay, open Safari. And then go to Wikipedia, and then search about crickets.")
+      await stage.settle()
+      check(stage.did == done && stage.early.isEmpty && stage.late.isEmpty, "nothing twice", stage)
+      check(stage.bar.text.isEmpty && stage.bar.isListening, "ready for the next one", stage)
+      // The next phrase goes on where this one ended.
+      await stage.hearLive("Search for tennis")
+      _ = await stage.wait { stage.routes.count == 4 }
+      check(stage.did.last == wiki + "?search=tennis", "remembers the site", stage)
+      stage.close()
+
+      stage = Stage()
+      await stage.hearLive("Open Safari and then go to Wikipedia")
+      stage.end("Open Notes and then go to Wikipedia")
+      _ = await stage.wait { stage.routes.count == 3 }
+      check(stage.did == ["Safari", wiki, "Notes"], "puts right what was misheard", stage)
+      stage.close()
+
+      stage = Stage()
+      await stage.hearLive("Open Safari no open Notes")
+      _ = await stage.wait { !stage.routes.isEmpty }
+      stage.end("Open Safari, no, open Notes.")
+      await stage.settle()
+      check(stage.did == ["Notes"], "follows a change of mind", stage)
+      stage.close()
+
+      for words in ["Don't open Safari", "How do I open Safari", "Open Safari settings"] {
+        stage = Stage()
+        await stage.hearLive(words)
+        await stage.settle()
+        check(stage.routes.isEmpty, "leaves alone: " + words, stage)
+        stage.close()
+      }
+
+      // The rest is for a task, which knows what was done.
+      let whole = "Open Safari and then go to Wikipedia and tell me who founded it"
+      stage = Stage()
+      await stage.hearLive(whole)
+      _ = await stage.wait { !stage.early.isEmpty }
+      check(stage.did == ["Safari", wiki] && stage.early.count == 1, "one task for the rest", stage)
+      check(
+        stage.early[0].already == ["Opened Safari", "Opened Wikipedia (\(wiki)) in Safari"],
+        "the task knows what was done", stage)
+      stage.end(whole)
+      await stage.settle()
+      check(stage.did.count == 2 && stage.early.count == 1 && stage.late.isEmpty, "still one", stage)
+      check(!stage.loop.isHearing, "the task got the last word", stage)
+      stage.close()
+
+      // What did not work is never told as done.
+      stage = Stage()
+      stage.failsToOpen = true
+      await stage.hearLive("Open Safari and tell me what is new there")
+      _ = await stage.wait { !stage.early.isEmpty }
+      check(stage.early.first?.already == [], "a failed step is left to the task", stage)
+      stage.close()
+
+      stage = Stage()
+      stage.bar.isPatient = true
+      await stage.hearLive(all)
+      await stage.settle()
+      check(stage.routes.isEmpty, "patient mode waits for the end", stage)
+      stage.close()
     }
 
     static func runIfAsked() async {
@@ -207,6 +327,7 @@
       check(stage.early.isEmpty, "patient mode starts nothing early", stage)
       stage.close()
 
+      try? await steps(check)
       print("PASS early speech")
       exit(0)
     }

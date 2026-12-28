@@ -29,6 +29,21 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   committed clauses, punctuation or pause settlement, self-correction replacement, and risky
   continuation escalation. Incomplete fragments (`.incomplete` / `.nothing`) are not committed as
   stable clauses; they remain visible in the partial display until complete or finalized.
+- **Plain steps run while you speak, without a model:** in "open Brave and then go to Wikipedia and
+  then search for cricket", each part runs as soon as it is said. `LiveWords` streams words from the
+  recognizer that is part of macOS (`DictationTranscriber`, on this Mac; about half a second behind
+  the speaker). `SpokenSteps` reads the growing sentence as steps: open an app, go to a site, search.
+  `QuickBar.followLive` runs a step once the words after it show that it is complete, or once the
+  speaker is quiet (0.3 s to open something, 0.5 s to search) and all their words are known. It
+  starts nothing for a question, a story, a negation, an unknown name or a longer phrase such as "open
+  Brave settings". Because no model is asked, this is equally fast with every AI provider.
+- **Nothing is done twice:** each step of a phrase is kept with how it went. The final Whisper text is
+  read as steps too and compared by action, not by wording, so "Hey"/"Okay" or a misheard name does
+  not repeat anything. What is really new is done; what is no such step goes to one task, which is
+  told what already worked. A step that failed is never told as done.
+- **The big model rests meanwhile:** while macOS streams words, no Whisper partials are decoded. If
+  its recognizer is missing or silent, Whisper partials take over. macOS may fetch its recognizer
+  once from Apple where it is not installed; audio never leaves the Mac.
 - **Tasks start while you speak:** as soon as one clause of a request is certain, `QuickBar` starts the
   agent with it (`startEarlyAgent`) and hands over each further clause and at last the whole sentence
   (`hearMore`). Until the last word `AgentLoop.isHearing` is true: the loop opens apps and pages,
@@ -295,6 +310,20 @@ export PATH=/home/prakhar-pandey/dev/.tools/swift/usr/bin:$PATH
 scripts/check-voice-session.sh
 scripts/check-voice-offline.sh
 ```
+
+### How fast it is
+
+`Openfall --hear-wav FILE…` (debug build, inside an app bundle with the speech helper) plays
+recordings in real time through the real microphone code and recognizers, opens nothing, and prints
+when each step runs. On an M4 Pro with Whisper Large v3, for a synthetic voice:
+
+| Said, and when the part ended | Before | Now |
+| --- | --- | --- |
+| "Hey open Brave" 0.98 s | after the final text, about 6.6 s | 1.82 s |
+| "and then go to Wikipedia" 2.58 s | after that | 3.43 s |
+| "and then search about cricket" 4.21 s | after that | 4.71 s |
+
+The times are for starting the step; the app or page still needs its own time to appear.
 
 ## Known gaps / follow-ups
 

@@ -50,6 +50,8 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 ### Voice, or just type
 - **⌥Space** opens the bar over any app, including full-screen Spaces
 - Simple local commands (apps, known sites, web searches) work **without cloud setup**
+- They run **while you are still talking**: “open Brave and then go to Wikipedia and then search for cricket”
+- A second pointer shows where Windwake clicks and types (Settings → General)
 - Tasks run step by step with visible status, approvals, and **Stop**
 - Speech transcription runs locally and independently of reasoning and desktop observation
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name

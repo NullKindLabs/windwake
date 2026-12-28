@@ -378,7 +378,9 @@ enum KeyStore {
     let problem = agent.start(
       goal: request, target: front ?? "Finder", selection: selection,
       credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
-      usesTarget: front != nil && BarRoute.meansFrontApp(request), sites: visited.book,
+      // What was opened for this request a moment ago is what the rest of it is about.
+      usesTarget: front != nil && (BarRoute.meansFrontApp(request) || !already.isEmpty),
+      sites: visited.book,
       isHearing: isHearing, already: already)
     if problem == nil {
       lastRunOrigin = origin

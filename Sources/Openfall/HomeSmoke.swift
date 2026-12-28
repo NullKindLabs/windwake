@@ -9,7 +9,8 @@
   @MainActor enum HomeSmoke {
     /// A check that needs none of the user's own data.
     static let isAsked = CommandLine.arguments.contains {
-      $0 == "--home-pictures" || $0 == "--early-speech"
+      $0 == "--home-pictures" || $0 == "--early-speech" || $0 == "--hear-wav"
+        || $0 == "--pointer-picture"
     }
 
     static func runIfAsked(_ model: AppModel) async {
