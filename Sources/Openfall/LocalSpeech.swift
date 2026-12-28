@@ -2180,9 +2180,13 @@ final class SpeechWarmHelperProcess: @unchecked Sendable {
   func waitForExitIgnoringCancellation(timeout: TimeInterval) async -> Bool {
     if state.withLock({ reaped }) { return true }
     let semaphore = exitSemaphore
-    return await Task.detached(priority: .utility) {
-      semaphore.wait(timeout: .now() + max(0, timeout)) == .success
-    }.value
+    let deadline = DispatchTime.now() + max(0, timeout)
+    return await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        let result = semaphore.wait(timeout: deadline)
+        continuation.resume(returning: result == .success)
+      }
+    }
   }
 
   deinit {
