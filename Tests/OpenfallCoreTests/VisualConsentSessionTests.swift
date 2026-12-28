@@ -3024,8 +3024,9 @@ struct VisualConsentSessionTests {
       "revokePersistentVisualConsent()",
       "VisualPrivacyCopy.persistentScopeWarning",
       "VisualPrivacyCopy.persistentScopeExplanation(",
-      "Local only",
-      "Ask each time",
+      "Not now",
+      "Just this once",
+      "Always allow",
       "Allow persistently",
       "Allow for this session",
       "ViewThatFits(in: .horizontal)",
@@ -3047,8 +3048,9 @@ struct VisualConsentSessionTests {
     expect(sheet.contains(".frame(maxHeight: 420)"))
     expect(sheet.contains("Divider()\n      footer"))
     expect(sheet.contains(".frame(minWidth: 520, idealWidth: 580, maxWidth: 640)"))
-    expect(sheet.contains("Button(\"Local only\")"))
-    expect(sheet.contains("Button(\"Ask each time\")"))
+    expect(sheet.contains("Button(\"Not now\")"))
+    expect(sheet.contains("Button(\"Just this once\")"))
+    expect(sheet.contains("Button(\"Always allow\")"))
     expect(sheet.contains("Button(\"Allow persistently\")"))
     expect(sheet.contains("Button(\"Allow for this session\")"))
     expect(sheet.contains("grantConsentForPersistentApps("))

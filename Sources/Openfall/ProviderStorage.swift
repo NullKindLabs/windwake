@@ -80,6 +80,8 @@ enum KeychainAccessError: Error, Equatable, Sendable, LocalizedError, CustomStri
     }
   }
 
+  var isLocked: Bool { self == .interactionNotAllowed || isCancellationOrDenial }
+
   var isCancellationOrDenial: Bool {
     self == .userCanceled || self == .authorizationDenied
   }
@@ -89,17 +91,17 @@ enum KeychainAccessError: Error, Equatable, Sendable, LocalizedError, CustomStri
     case .itemNotFound:
       "No saved credential was found in Keychain."
     case .userCanceled:
-      "Keychain access was cancelled. Choose Retry Keychain Access to try again."
+      "The saved login is still locked. Unlock it, or sign in again."
     case .authorizationDenied:
-      "Keychain access was denied. Choose Retry Keychain Access to try again."
+      "macOS did not let Windwake read the saved login. Unlock it, or sign in again."
     case .interactionNotAllowed:
-      "Keychain approval needs Windwake to be active. Choose Retry Keychain Access when ready."
+      "macOS has locked the saved login, usually because Windwake was updated. Unlock it once, or sign in again."
     case .missingEntitlement:
       "This build cannot access the login Keychain. Rebuild with stable signing, then retry."
     case .notAvailable:
-      "The login Keychain is unavailable or locked. Unlock it, then choose Retry Keychain Access."
+      "The login Keychain is unavailable or locked. Unlock it, then try again."
     case .duplicateItem:
-      "A Keychain item already exists for this account. Choose Retry Keychain Access to update it."
+      "A Keychain item already exists for this account. Try again to update it."
     case .invalidStoredData:
       "The saved Keychain item could not be decoded as valid credentials and was left unchanged."
     case .unexpectedStatus(let status):
@@ -167,10 +169,18 @@ struct KeychainRawReadResult: Equatable, Sendable {
 /// Narrow seam over the legacy Keychain item operations used by ProviderStorage.
 /// It deliberately offers no ACL, access-group, accessibility, or migration operations.
 protocol KeychainBackend: Sendable {
+  /// Reads without ever showing a macOS prompt. An item saved by a build with another signature
+  /// answers `interactionNotAllowed`.
   func readData(for item: KeychainItem) -> KeychainRawReadResult
+  /// Reads, and lets macOS ask for the login password. Only after the user pressed a button.
+  func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult
   func updateData(for item: KeychainItem, data: Data) -> Int32
   func addData(for item: KeychainItem, data: Data) -> Int32
   func deleteItem(_ item: KeychainItem) -> Int32
+}
+
+extension KeychainBackend {
+  func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult { readData(for: item) }
 }
 
 #if canImport(Security)
@@ -183,7 +193,24 @@ protocol KeychainBackend: Sendable {
       ]
     }
 
+    /// Runs `body` with every Keychain prompt of this process switched off. The query flags for
+    /// this are ignored by the login Keychain, so it takes the older call.
+    private func withoutPrompts<Result>(_ body: () -> Result) -> Result {
+      var wasAllowed = DarwinBoolean(true)
+      SecKeychainGetUserInteractionAllowed(&wasAllowed)
+      SecKeychainSetUserInteractionAllowed(false)
+      defer { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
+      return body()
+    }
+
     func readData(for item: KeychainItem) -> KeychainRawReadResult {
+      let result = withoutPrompts { readDataAskingUser(for: item) }
+      // With prompts off, "not allowed for this signature" arrives as a failed authorization.
+      return result.status == KeychainOSStatus.authFailed
+        ? .failure(KeychainOSStatus.interactionNotAllowed) : result
+    }
+
+    func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult {
       var query = baseQuery(for: item)
       query[kSecReturnData as String] = true
       var result: CFTypeRef?
@@ -210,7 +237,23 @@ protocol KeychainBackend: Sendable {
     }
 
     func deleteItem(_ item: KeychainItem) -> Int32 {
-      Int32(SecItemDelete(baseQuery(for: item) as CFDictionary))
+      withoutPrompts {
+        let query = baseQuery(for: item)
+        let status = Int32(SecItemDelete(query as CFDictionary))
+        if status == KeychainOSStatus.success || status == KeychainOSStatus.itemNotFound {
+          return status
+        }
+        // `SecItemDelete` refuses an item that a build with another signature saved. The older
+        // call removes it, and does not ask either.
+        var find = query
+        find[kSecReturnRef as String] = true
+        var found: CFTypeRef?
+        let lookup = Int32(SecItemCopyMatching(find as CFDictionary, &found))
+        guard lookup == KeychainOSStatus.success, let found,
+          CFGetTypeID(found) == SecKeychainItemGetTypeID()
+        else { return lookup == KeychainOSStatus.itemNotFound ? lookup : status }
+        return Int32(SecKeychainItemDelete(unsafeDowncast(found, to: SecKeychainItem.self)))
+      }
     }
   }
 #endif
@@ -244,15 +287,22 @@ struct UnavailableKeychainBackend: KeychainBackend {
   }
 }
 
-/// Serializes legacy Keychain operations, coalesces concurrent identical reads in flight,
-/// and pauses automatic prompt-capable retries after denial/cancel or another Keychain failure
-/// until an explicit recovery call. It never stores credentials beyond an in-flight read.
+/// Serializes legacy Keychain operations and coalesces concurrent identical reads in flight.
+///
+/// macOS ties a saved login to the signature of the build that saved it. A build signed ad hoc has a
+/// new signature every time, so after an update every read used to ask for the login password, and
+/// saving again did not help: the item kept its old owner. So: nothing here prompts by itself, a
+/// save leaves an item that this build can read, and one read may prompt after `recover`, which only
+/// a button calls. It never stores credentials beyond an in-flight read.
 final class KeychainAccessCoordinator: @unchecked Sendable {
   static let shared = KeychainAccessCoordinator()
 
   private struct ItemState {
+    /// A read that failed. The next one waits for `recover`.
     var blockedError: KeychainAccessError?
     var lastError: KeychainAccessError?
+    /// The user asked to unlock the item, so one read may prompt.
+    var mayAsk = false
   }
 
   private final class ReadFlight {
@@ -290,8 +340,18 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
         let flight = ReadFlight()
         readFlights[item] = flight
         activeOperation = .read(item)
+        let mayAsk = itemStates[item]?.mayAsk == true
+        itemStates[item]?.mayAsk = false
         condition.unlock()
-        let outcome = Self.readOutcome(from: backend.readData(for: item))
+        var raw = backend.readData(for: item)
+        if mayAsk, raw.status == KeychainOSStatus.interactionNotAllowed {
+          raw = backend.readDataAskingUser(for: item)
+          // Saved again as this build's own, so that "Allow" is as good as "Always Allow".
+          if raw.status == KeychainOSStatus.success, let data = raw.data {
+            _ = Self.replace(item, with: data, using: backend)
+          }
+        }
+        let outcome = Self.readOutcome(from: raw)
         condition.lock()
         record(readOutcome: outcome, for: item)
         flight.result = outcome
@@ -308,27 +368,36 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
   func save(item: KeychainItem, data: Data, using backend: any KeychainBackend)
     -> KeychainWriteOutcome
   {
-    if let blocked = acquireWrite(item: item) {
-      return .failed(blocked)
-    }
-    let updateStatus = backend.updateData(for: item, data: data)
+    acquireWrite(item: item)
     let outcome: KeychainWriteOutcome
-    if updateStatus == KeychainOSStatus.success {
-      outcome = .success
-    } else if updateStatus == KeychainOSStatus.itemNotFound {
-      outcome = Self.writeOutcome(from: backend.addData(for: item, data: data))
+    if backend.readData(for: item).status == KeychainOSStatus.interactionNotAllowed {
+      // Updating would work, and would leave an item this build still cannot read.
+      outcome = Self.writeOutcome(from: Self.replace(item, with: data, using: backend))
     } else {
-      outcome = .failed(
-        KeychainAccessError(status: updateStatus) ?? .unexpectedStatus(updateStatus))
+      let updateStatus = backend.updateData(for: item, data: data)
+      outcome = Self.writeOutcome(
+        from: updateStatus == KeychainOSStatus.itemNotFound
+          ? backend.addData(for: item, data: data) : updateStatus)
     }
     finishWrite(item: item, outcome: outcome)
     return outcome
   }
 
-  func delete(item: KeychainItem, using backend: any KeychainBackend) -> KeychainWriteOutcome {
-    if let blocked = acquireWrite(item: item) {
-      return .failed(blocked)
+  /// Deletes and adds, which makes the item this build's own.
+  private static func replace(
+    _ item: KeychainItem, with data: Data, using backend: any KeychainBackend
+  ) -> Int32 {
+    let status = backend.deleteItem(item)
+    guard status == KeychainOSStatus.success || status == KeychainOSStatus.itemNotFound else {
+      return status
     }
+    let added = backend.addData(for: item, data: data)
+    // The old item is gone by now, so this is worth a second try.
+    return added == KeychainOSStatus.success ? added : backend.addData(for: item, data: data)
+  }
+
+  func delete(item: KeychainItem, using backend: any KeychainBackend) -> KeychainWriteOutcome {
+    acquireWrite(item: item)
     let status = backend.deleteItem(item)
     let outcome: KeychainWriteOutcome
     if status == KeychainOSStatus.success || status == KeychainOSStatus.itemNotFound {
@@ -358,10 +427,12 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
     return itemStates[item]?.blockedError != nil
   }
 
-  /// Explicit user recovery only: permits the next operation to prompt/try again.
+  /// Explicit user recovery only: permits the next read to prompt, once.
   func recover(_ item: KeychainItem) {
     condition.lock()
+    let wasLocked = itemStates[item]?.blockedError != nil
     clearState(for: item)
+    if wasLocked { itemStates[item]?.mayAsk = true }
     condition.broadcast()
     condition.unlock()
   }
@@ -381,19 +452,13 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
     condition.unlock()
   }
 
-  private func acquireWrite(item: KeychainItem) -> KeychainAccessError? {
+  /// Writes never prompt, so an earlier failed read does not hold them up: signing in again is how
+  /// a locked login gets fixed.
+  private func acquireWrite(item: KeychainItem) {
     condition.lock()
     defer { condition.unlock() }
-    while true {
-      if let blocked = itemStates[item]?.blockedError {
-        return blocked
-      }
-      if activeOperation == nil {
-        activeOperation = .write(item)
-        return nil
-      }
-      condition.wait()
-    }
+    while activeOperation != nil { condition.wait() }
+    activeOperation = .write(item)
   }
 
   private func finishWrite(item: KeychainItem, outcome: KeychainWriteOutcome) {
@@ -408,6 +473,7 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
     guard var state = itemStates[item] else { return }
     state.blockedError = nil
     state.lastError = nil
+    state.mayAsk = false
     itemStates[item] = state
   }
 
@@ -425,14 +491,16 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
     case .success:
       clearState(for: item)
     case .failed(let error):
-      record(error: error, for: item)
+      record(error: error, for: item, blocksReads: false)
     }
   }
 
-  private func record(error: KeychainAccessError, for item: KeychainItem) {
-    var state = itemStates[item] ?? ItemState(blockedError: nil, lastError: nil)
+  private func record(
+    error: KeychainAccessError, for item: KeychainItem, blocksReads: Bool = true
+  ) {
+    var state = itemStates[item] ?? ItemState()
     state.lastError = error
-    if error.requiresExplicitRecovery {
+    if blocksReads, error.requiresExplicitRecovery {
       state.blockedError = error
     }
     itemStates[item] = state

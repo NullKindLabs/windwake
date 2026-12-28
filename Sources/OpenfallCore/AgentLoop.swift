@@ -373,6 +373,9 @@ public enum AgentPrompt {
   /// True while the active session is paused at a safe boundary or while waiting for user input.
   /// `state.isActive` remains true while paused so existing callers keep the task visible.
   public private(set) var isPaused = false
+  /// The user is still saying the request. What is easily undone is done meanwhile; anything that
+  /// writes, sends, asks or ends the task waits for the last word.
+  public private(set) var isHearing = false
   /// Human-readable reason shown while `isPaused` is true.
   public private(set) var pausedReason: String?
   /// True while paused because the user took the mouse or keyboard.
@@ -407,6 +410,19 @@ public enum AgentPrompt {
 
   /// Which steps wait for the user. May change while a task runs.
   @ObservationIgnored public var approvals: () -> Approvals = { .all }
+  /// What the pending confirmation could be allowed for beyond this one step.
+  public private(set) var approvalOffer: ApprovalOffer?
+  public struct ApprovalOffer: Equatable, Sendable {
+    public let approval: StandingApproval
+    /// "Always" may be offered, not only "for this task".
+    public let canLast: Bool
+  }
+  public enum ApprovalScope: Sendable { case once, task, always }
+  /// The user chose "Always allow". The host keeps it and gives it back through `approvals`.
+  @ObservationIgnored public var onStandingApproval: ((StandingApproval) -> Void)?
+  @ObservationIgnored private var taskApprovals: Set<StandingApproval> = []
+  /// The user clicked, typed or scrolled in another app while a confirmation was waiting.
+  @ObservationIgnored private var userActedWhileConfirming = false
   /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
   @ObservationIgnored public var captureHook: (any VisualCaptureHook)?
   /// Bounded-context budget applied on each `start(...)`.
@@ -572,6 +588,13 @@ public enum AgentPrompt {
   @ObservationIgnored private var question: (id: UUID, continuation: CheckedContinuation<QuestionOutcome, Never>)?
   @ObservationIgnored private var visualConsent: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
   @ObservationIgnored private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
+  @ObservationIgnored private var hearingWaiters: [CheckedContinuation<Void, Never>] = []
+  /// Counts how often the goal grew while it was being said.
+  @ObservationIgnored private var goalRevision = 0
+  @ObservationIgnored private var hearingDeadline: Task<Void, Never>?
+  /// How long a task waits for more of a request that never ends.
+  @ObservationIgnored public var hearingTimeout: Duration = .seconds(60)
+  @ObservationIgnored private var activeSites: [KnownSite] = []
 
   private enum PlanOutcome: Sendable {
     case replied(raw: String, tokens: Int)
@@ -637,10 +660,11 @@ public enum AgentPrompt {
 
   /// Starts a task. Apps in `granted` were named by the user, so acting there needs no first-use question.
   /// `sites` are the user's own pages that fit the goal; `opening` is where it clearly begins, so
-  /// that the first step needs no model.
+  /// that the first step needs no model. With `isHearing` the goal is only what was said so far, and
+  /// `hear` brings the rest; `already` is what was done for it before the task began.
   public func start(
     goal: String, granted: [String], brain: any AgentBrain, sites: [KnownSite] = [],
-    opening: KnownSite? = nil
+    opening: KnownSite? = nil, isHearing: Bool = false, already: [String] = []
   ) {
     if state.isActive {
       stopTask("Replaced by a new task.", endSession: false)
@@ -661,6 +685,13 @@ public enum AgentPrompt {
     activeTaskID = taskID
     activeGranted = allowed
     context.reset(baseGoal: goal, budget: contextBudget)
+    for done in already {
+      context.appendHistory("Already done before you began: \(ScreenState.clean(done, 120))")
+    }
+    activeSites = sites
+    goalRevision = 0
+    self.isHearing = isHearing
+    watchHearing()
     inputDedup.reset()
     actionDedup.reset()
     queuedDirectives = []
@@ -674,6 +705,8 @@ public enum AgentPrompt {
     pausedReason = nil
     needsImmediateReplan = false
     needsReobserve = false
+    taskApprovals = []
+    approvalOffer = nil
     isPerformingAction = false
     activeActionRun = nil
     visualPreparationRun = nil
@@ -698,8 +731,93 @@ public enum AgentPrompt {
     state = .thinking
     task = Task { [weak self] in
       await self?.run(
-        goal: goal, granted: allowed, brain: brain, run: run, taskID: taskID, sites: sites,
+        goal: goal, granted: allowed, brain: brain, run: run, taskID: taskID,
         opening: opening)
+    }
+  }
+
+  /// More of the request a task began with while it was still being said. `text` is all of it so far.
+  ///
+  /// Words that only add to the goal leave the work so far alone. When the earlier ones were
+  /// misheard, everything planned for them is dropped. Returns false when no task is listening.
+  @discardableResult
+  public func hear(
+    _ text: String, isComplete: Bool, isCorrected: Bool = false, granted: [String] = [],
+    sites: [KnownSite] = []
+  ) -> Bool {
+    guard state.isActive, isHearing else { return false }
+    let whole = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !whole.isEmpty, whole != context.baseGoal {
+      let isMore = !isCorrected && Self.continues(whole, context.baseGoal)
+      context.replaceGoal(whole)
+      baseGoal = context.baseGoal
+      effectiveGoal = context.effectiveGoal
+      goal = effectiveGoal
+      goalRevision += 1
+      activeGranted.formUnion(granted.filter { !AgentPolicy.isBlocked(app: $0) })
+      if !sites.isEmpty { activeSites = sites }
+      if !isMore {
+        context.appendHistory("The request was misheard or changed at first. GOAL is right now.")
+        needsImmediateReplan = true
+        correctionEpoch &+= 1
+        interruptActivePlan(countAsDiscarded: true)
+      }
+      contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+    }
+    if isComplete { isHearing = false }
+    watchHearing()
+    wakeHearing()
+    notifySessionChange()
+    return true
+  }
+
+  /// True when the words of `earlier` all come back in `whole`, in the same order.
+  nonisolated static func continues(_ whole: String, _ earlier: String) -> Bool {
+    var rest = AgentPolicy.words(whole)[...]
+    for word in AgentPolicy.words(earlier) {
+      guard let found = rest.firstIndex(of: word) else { return false }
+      rest = rest[(found + 1)...]
+    }
+    return true
+  }
+
+  private func wakeHearing() {
+    let waiters = hearingWaiters
+    hearingWaiters = []
+    for waiter in waiters { waiter.resume() }
+  }
+
+  /// A request whose end never comes must not hold a task open for good.
+  private func watchHearing() {
+    hearingDeadline?.cancel()
+    hearingDeadline = nil
+    guard isHearing else { return }
+    let timeout = hearingTimeout
+    hearingDeadline = Task { [weak self] in
+      try? await Task.sleep(for: timeout)
+      guard !Task.isCancelled, let self, self.isHearing else { return }
+      self.stop("Stopped: the end of your request never came. Say it again.")
+    }
+  }
+
+  private func endHearing() {
+    isHearing = false
+    watchHearing()
+    wakeHearing()
+  }
+
+  /// Steps that may not run on half a sentence, because the rest can change what they should be.
+  private func needsWholeRequest(_ step: AgentStep, on screen: ScreenState, needsApproval: Bool)
+    -> Bool
+  {
+    if needsApproval { return true }
+    switch step {
+    case .answer, .ask, .type: return true
+    case .press(let key): return ![.tab, .up, .down, .left, .right, .find, .address, .newTab].contains(key)
+    // As if the user had asked for nothing: what counts as serious waits, asked for or not.
+    case .click: return AgentPolicy.serious(step, on: screen, goal: "") != nil
+    case .open(let app): return approvals().everyday && !activeGranted.contains(app)
+    case .search, .url, .scroll, .wait: return false
     }
   }
 
@@ -789,6 +907,7 @@ public enum AgentPrompt {
         // safe boundary and included in subsequent planning prompts.
         needsImmediateReplan = true
         correctionEpoch &+= 1
+        endHearing()
         // Discard a stale unexecuted action approval (never a visual consent prompt).
         if let waiting = confirmation {
           confirmation = nil
@@ -845,6 +964,7 @@ public enum AgentPrompt {
       _ = interruptActivePlan(countAsDiscarded: true)
     }
     inferenceStage = nil
+    wakeHearing()
     notifySessionChange()
     return true
   }
@@ -863,6 +983,11 @@ public enum AgentPrompt {
     userHasControl = true
     world.setUserHasControl(true)
     return pause(reason)
+  }
+
+  /// Tells an open confirmation that the screen may no longer be the one it was shown for.
+  public func noteUserInput() {
+    if case .confirming = state { userActedWhileConfirming = true }
   }
 
   private func endUserControl() {
@@ -914,6 +1039,7 @@ public enum AgentPrompt {
     pausedDirectiveResetPending = false
     queuedDirectives = []
     pendingDirectives = []
+    endHearing()
     if let last = log.indices.last, log[last].outcome == .running {
       log[last].outcome = .failed("Stopped")
     }
@@ -968,6 +1094,16 @@ public enum AgentPrompt {
     lastNotifiedSession = nil
     state = .idle
     notifySessionChange()
+  }
+
+  /// Allows the step that waits, and with `task` or `always` others of its kind in the same app.
+  public func allow(_ scope: ApprovalScope) {
+    guard case .confirming = state, confirmation != nil else { return }
+    if scope != .once, let offer = approvalOffer, offer.approval.kind != .paying {
+      taskApprovals.insert(offer.approval)
+      if scope == .always, offer.canLast { onStandingApproval?(offer.approval) }
+    }
+    respond(true)
   }
 
   public func respond(_ approved: Bool) {
@@ -1189,8 +1325,12 @@ public enum AgentPrompt {
 
   private func isCurrent(_ run: Int) -> Bool { run == runID && !Task.isCancelled }
 
-  private func confirm(_ step: String, _ reason: String) async -> ConfirmationOutcome {
+  private func confirm(
+    _ step: String, _ reason: String, offer: ApprovalOffer? = nil
+  ) async -> ConfirmationOutcome {
     let id = UUID()
+    approvalOffer = offer
+    userActedWhileConfirming = false
     return await withCheckedContinuation { continuation in
       confirmation = (id: id, continuation: continuation)
       pendingConfirmationID = id
@@ -1245,10 +1385,11 @@ public enum AgentPrompt {
 
   private func run(
     goal: String, granted: Set<String>, brain: any AgentBrain, run: Int, taskID: UUID,
-    sites: [KnownSite], opening: KnownSite?
+    opening: KnownSite?
   ) async {
     defer {
       if run == runID {
+        endHearing()
         let endReason: String
         switch state {
         case .finished: endReason = "Task finished."
@@ -1275,6 +1416,7 @@ public enum AgentPrompt {
     var planned: [AgentStep] = []
     var plannedGeneration: UInt64 = 0
     var plannedNextBatchIndex = 1
+    var plannedGoalRevision = 0
     let clock = ContinuousClock()
     let taskStarted = clock.now
     func seconds(since start: ContinuousClock.Instant) -> Double {
@@ -1385,37 +1527,48 @@ public enum AgentPrompt {
 
       /// An approval is for what the user saw. They may have switched chat, tab or window since, or
       /// changed their mind, so everything is checked again right before the step runs.
-      func approvalHolds(_ summary: String, step: AgentStep, epoch: UInt64) async throws -> Bool {
-        func drop(_ outcome: String, _ history: String) -> Bool {
+      ///
+      /// Returns the step as it is to run now, or nil when it must not.
+      func approvalHolds(
+        _ summary: String, step: AgentStep, epoch: UInt64
+      ) async throws -> AgentStep? {
+        func drop(_ outcome: String, _ history: String) -> AgentStep? {
           log.append(Entry(id: log.count, text: summary, outcome: .failed(outcome)))
           context.appendHistory("\(history): \(summary)")
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
-          return false
+          return nil
         }
+        var step = step
         var isChecked = !step.actsOnScreen
         while true {
           if isPaused {
             state = .thinking
-            guard await waitIfPaused(run: run) else { return false }
+            guard await waitIfPaused(run: run) else { return nil }
           }
           guard epoch == correctionEpoch else {
             return drop("Superseded by correction", "Not performed, superseded by your correction")
           }
-          if isChecked, !needsReobserve { return true }
+          if isChecked, !needsReobserve { return step }
           let wasPaused = needsReobserve
           needsReobserve = false
           let shown = screen
           let refreshed = try await world.observe()
-          guard isCurrent(run) else { return false }
+          guard isCurrent(run) else { return nil }
           screen = refreshed
           screenText = refreshed.rendered
-          guard refreshed.stillMatchesApproval(for: shown) else {
+          guard
+            let current = refreshed.approvedStep(
+              step, shownOn: shown, userActed: wasPaused || userActedWhileConfirming)
+          else {
             typed = nil
             let when = wasPaused ? "while paused" : "while waiting for approval"
             return drop(
               "Screen changed \(when)", "Not performed because the screen changed \(when)")
           }
+          // Steps planned after this one still carry the old numbers.
+          if !refreshed.hasSameControls(as: shown) { planned = [] }
+          step = current
           isChecked = true
         }
       }
@@ -1478,7 +1631,8 @@ public enum AgentPrompt {
             var visualNote: String?
             var authorizedFrame: AuthorizedVisualFrame?
             // Deterministic launch-only goals need no pixels (and must not trigger Live prompts).
-            if isShown, let hook = captureHook, shouldPrepareVisualContext() {
+            // Nor does anything that might ask, while the user is still speaking.
+            if isShown, !isHearing, let hook = captureHook, shouldPrepareVisualContext() {
               let selection = (brain as? any VisualAgentBrain)?.selection
               let outcome = await prepareVisualContext(
                 hook: hook,
@@ -1618,11 +1772,16 @@ public enum AgentPrompt {
               discardStalePlanning()
               continue
             }
+            let goalRevisionAtPrompt = goalRevision
+            let hearingNote =
+              isHearing
+              ? "The user is still speaking, so GOAL may go on. Do the next step of what it says so far."
+              : nil
             let promptUser = context.buildUserPrompt(
               screen: visible,
               renderedScreen: text,
-              sites: sites,
-              transientObservationNote: visualNote
+              sites: activeSites,
+              transientObservationNote: [visualNote, hearingNote].compactMap { $0 }.joined(separator: " ")
             )
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
             let appliedDirectiveRevisionAtPrompt = directives.last?.revision ?? 0
@@ -1653,7 +1812,7 @@ public enum AgentPrompt {
                 let fallbackUser = context.buildUserPrompt(
                   screen: visible,
                   renderedScreen: text,
-                  sites: sites,
+                  sites: activeSites,
                   transientObservationNote:
                     "Visual upload cancelled or revoked before sending; continuing with Accessibility only."
                 )
@@ -1741,6 +1900,7 @@ public enum AgentPrompt {
             step = candidate
             planned = Array(parsedReply.steps.dropFirst())
             plannedGeneration = generation
+            plannedGoalRevision = goalRevisionAtPrompt
             plannedNextBatchIndex = 1
           } catch let problem as Problem {
             guard isCurrent(run) else { return }
@@ -1758,6 +1918,45 @@ public enum AgentPrompt {
           discardStalePlanning()
           planned = []
           continue
+        }
+
+        if isHearing || plannedGoalRevision != goalRevision {
+          var needsApproval = false
+          var approvals = approvals()
+          approvals.standing.formUnion(taskApprovals)
+          if case .confirm = AgentPolicy.decide(
+            step, on: visible, goal: context.policyUserWords, granted: activeGranted,
+            known: activeSites, approvals: approvals)
+          {
+            needsApproval = true
+          }
+          if needsWholeRequest(step, on: visible, needsApproval: needsApproval) {
+            while isHearing, plannedGoalRevision == goalRevision,
+              !isStalePlanning(plannedGeneration)
+            {
+              await withCheckedContinuation { hearingWaiters.append($0) }
+              guard isCurrent(run) else { return }
+            }
+            guard plannedGoalRevision == goalRevision, !isStalePlanning(plannedGeneration) else {
+              // It was decided for half the request.
+              discardStalePlanning()
+              planned = []
+              continue
+            }
+            if step.actsOnScreen {
+              // The screen had time to change.
+              let refreshed = try await world.observe()
+              guard isCurrent(run) else { return }
+              let isSame = refreshed.approvedStep(step, shownOn: screen, userActed: false) == step
+              screen = refreshed
+              screenText = refreshed.rendered
+              guard isSame else {
+                planned = []
+                typed = nil
+                continue
+              }
+            }
+          }
         }
 
         if case .answer(let answerText) = step {
@@ -1820,10 +2019,13 @@ public enum AgentPrompt {
         }
 
         var requiredConfirmation = false
-        let approvals = approvals()
+        // The same step, with the numbers of the screen it runs on.
+        var actual = step
+        var approvals = approvals()
+        approvals.standing.formUnion(taskApprovals)
         switch AgentPolicy.decide(
           judged.0, on: judged.1, goal: context.policyUserWords, granted: activeGranted,
-          known: sites, approvals: approvals)
+          known: activeSites, approvals: approvals)
         {
         case .allow: break
         case .refuse(let reason):
@@ -1848,7 +2050,15 @@ public enum AgentPrompt {
             notifySessionChange()
             continue
           }
-          let response = await confirm(summary, reason)
+          let offer: ApprovalOffer? =
+            approvals.everyday
+            ? nil
+            : AgentPolicy.serious(judged.0, on: judged.1, goal: context.policyUserWords).map {
+              let approval = StandingApproval(app: judged.1.app, kind: $0.kind)
+              return ApprovalOffer(
+                approval: approval, canLast: approval.canLast(isBrowser: judged.1.isBrowser))
+            }
+          let response = await confirm(summary, reason, offer: offer)
           guard isCurrent(run) else { return }
           switch response {
           case .cancelled:
@@ -1877,11 +2087,13 @@ public enum AgentPrompt {
             }
             continue
           case .approved(let approvedEpoch):
-            guard try await approvalHolds(summary, step: step, epoch: approvedEpoch) else {
+            guard let held = try await approvalHolds(summary, step: step, epoch: approvedEpoch)
+            else {
               guard isCurrent(run) else { return }
               state = .thinking
               continue
             }
+            actual = held
           }
         }
 
@@ -1910,7 +2122,7 @@ public enum AgentPrompt {
             case .declined:
               approved = false
             case .approved(let approvedEpoch):
-              guard try await approvalHolds(summary, step: step, epoch: approvedEpoch) else {
+              guard try await approvalHolds(summary, step: step, epoch: approvedEpoch) != nil else {
                 guard isCurrent(run) else { return }
                 state = .thinking
                 continue
@@ -1952,7 +2164,7 @@ public enum AgentPrompt {
         activeActionRun = run
         isPerformingAction = true
         markFirstActionIfNeeded()
-        do { try await world.perform(step, on: screen) } catch is CancellationError {
+        do { try await world.perform(actual, on: screen) } catch is CancellationError {
           finishAction(run: run)
           return
         } catch { problem = error.localizedDescription }

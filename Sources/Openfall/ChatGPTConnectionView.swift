@@ -4,6 +4,8 @@ import SwiftUI
 /// Connect, consent explanation, account switcher, reconnect, and disconnect UI for Sign in with ChatGPT.
 struct ChatGPTConnectionView: View {
   @Bindable var providers: ProviderController
+  /// Off where the page already shows them.
+  var showsKeychainNotices = true
   @State private var acknowledgedConsent = false
 
   var body: some View {
@@ -14,8 +16,8 @@ struct ChatGPTConnectionView: View {
         consentCard
       }
 
-      ForEach(providers.chatGPTKeychainNotices) { notice in
-        keychainRecoveryNotice(notice)
+      if showsKeychainNotices {
+        ForEach(providers.chatGPTKeychainNotices) { KeychainNoticeCard(notice: $0, providers: providers) }
       }
 
       if let status = providers.chatGPTStatus, !status.isEmpty {
@@ -80,37 +82,6 @@ struct ChatGPTConnectionView: View {
     .background(Look.fill, in: RoundedRectangle(cornerRadius: 8))
   }
 
-  private func keychainRecoveryNotice(
-    _ notice: ProviderController.KeychainRecoveryNotice
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(alignment: .top, spacing: 6) {
-        Image(systemName: "exclamationmark.triangle")
-          .font(Look.ours(11.5, .semibold))
-          .foregroundStyle(Look.amber)
-        VStack(alignment: .leading, spacing: 2) {
-          if let label = notice.accountLabel, !label.isEmpty {
-            Text(label)
-              .font(Look.ours(11.5, .semibold))
-              .foregroundStyle(Look.ink)
-          }
-          Text(notice.message)
-            .font(Look.ours(11.5))
-            .foregroundStyle(Look.ink)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      Button("Retry Keychain Access") {
-        providers.retryKeychainAccess(notice)
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-    }
-    .padding(9)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Look.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-  }
-
   private func connectedCard(_ profile: SIWCProfile) -> some View {
     let hasKeychainIssue = providers.hasChatGPTKeychainIssue(for: profile.id)
     return VStack(alignment: .leading, spacing: 8) {
@@ -130,8 +101,8 @@ struct ChatGPTConnectionView: View {
             [
               profile.accountRef.planLabel,
               hasKeychainIssue
-                ? (profile.isSignedIn ? "Keychain access needs attention" : "Keychain cleanup pending")
-                : (profile.isSignedIn ? "Tokens in Keychain" : "Registration saved"),
+                ? (profile.isSignedIn ? "Saved login is locked" : "Signed out")
+                : (profile.isSignedIn ? "Signed in" : "Registration saved"),
               profile.shortClientLabel,
             ].compactMap { $0 }.joined(separator: " · ")
           )

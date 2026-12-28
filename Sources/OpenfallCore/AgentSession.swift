@@ -201,6 +201,15 @@ struct AgentBoundedContext: Sendable {
     self = AgentBoundedContext(baseGoal: baseGoal, budget: budget)
   }
 
+  /// The whole request, once more of it has been heard than the task began with.
+  mutating func replaceGoal(_ goal: String) {
+    baseGoal = Self.truncate(goal, limit: budget.maxGoalCharacters)
+    promptGoal = baseGoal
+    policyUserWords = directives.reduce(
+      Self.truncate(goal, limit: budget.maxPolicyWordsCharacters)
+    ) { Self.appendBounded($0, line: $1.text, limit: budget.maxPolicyWordsCharacters) }
+  }
+
   /// Effective active goal summary for UI display.
   var effectiveGoal: String {
     guard !directives.isEmpty else { return promptGoal }

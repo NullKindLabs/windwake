@@ -137,7 +137,7 @@ def main() -> int:
         "ad hoc",
         "cdhash",
         "kSecUseDataProtectionKeychain",
-        "Retry Keychain Access",
+        "Unlock saved login",
         "WINDWAKE_SIGN_IDENTITY",
         "Limits without certificates",
         "Required integration hooks",

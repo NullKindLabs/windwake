@@ -83,6 +83,47 @@ public struct ScreenState: Equatable, Sendable {
     }
   }
 
+  /// `step`, as it may run on this screen after it was approved on `shown`; nil when the approval no
+  /// longer covers it.
+  ///
+  /// Apps such as Teams never stand still: a message comes in, somebody starts typing, a counter
+  /// goes up. None of that is what the user was asked about. It counts only when the user has used
+  /// the Mac meanwhile, because then they may have gone to another chat with the same controls.
+  func approvedStep(_ step: AgentStep, shownOn shown: ScreenState, userActed: Bool) -> AgentStep? {
+    if stillMatchesApproval(for: shown) { return step }
+    guard !userActed, app == shown.app, Self.topic(window) == Self.topic(shown.window),
+      drafts == shown.drafts
+    else { return nil }
+    switch step {
+    case .click(let id): return counterpart(of: id, on: shown).map { .click($0) }
+    case .type(let id, let text, let submit):
+      return counterpart(of: id, on: shown).map { .type(id: $0, text: text, submit: submit) }
+    default: return step
+    }
+  }
+
+  /// A window title without its count of unread messages.
+  private static func topic(_ window: String) -> String {
+    window.replacing(/^\s*[\(\[]\d+\+?[\)\]]\s*/, with: "")
+  }
+
+  private var drafts: [String] {
+    controls.filter { $0.acceptsText && !$0.isSecure && !($0.kind == .area && $0.value.count > 2_000) }
+      .map { "\($0.kind.rawValue)|\($0.label)|\($0.value)" }.sorted()
+  }
+
+  /// The control here that `id` was on `shown`. New rows above shift the numbers, so it goes by name,
+  /// and only when the name means one control on both.
+  private func counterpart(of id: Int, on shown: ScreenState) -> Int? {
+    guard let then = shown.control(id) else { return nil }
+    func isSame(_ control: ScreenControl) -> Bool {
+      control.kind == then.kind && control.label == then.label && control.isSecure == then.isSecure
+    }
+    let matches = controls.filter(isSame)
+    guard matches.count == 1, shown.controls.filter(isSame).count == 1 else { return nil }
+    return matches[0].id
+  }
+
   static let maxCharacters = 18_000
 
   /// The screen as the model reads it. Values of secure fields never appear.

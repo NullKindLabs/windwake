@@ -28,6 +28,10 @@ Sections 4–5 controller/view wiring plus the final app-level session lifecycle
 - Bundle IDs are pinned when known (`VisualApprovedApp` normalizes case/whitespace). An unpinned candidate cannot weaken an existing pinned app name; adding a pinned bundle replaces an older unpinned entry for the same app name.
 - `VisualApprovedApp` and `VisualSessionTargetBinding` normalize/filter during `Codable` decode (tampered extra display keys, whitespace/case, or missing normalized fields cannot widen scope).
 
+### Always allow
+
+`ScreenCaptureController.alwaysSharesWith` keeps the one AI account that the user chose with **Always allow** in the sheet, or with "Send pictures to … without asking" in Settings → Screen. For that account the `.provider` grant is renewed before a picture is needed, so the sheet does not come up again, also after a restart. It belongs to that exact account: another account, provider or key asks. Turning it off, revoking all sharing or disconnecting the account ends it. Everything in the next section still applies.
+
 ### What is always blocked or unchanged
 
 - Accessibility mode: grants rejected (`.accessibilityMode`); gate returns `.accessibilityMode`; existing consent expires immediately.

@@ -63,6 +63,8 @@ import SwiftUI
     let accountLabel: String?
     let message: String
     let requiresExplicitRecovery: Bool
+    /// The login is there, and macOS wants the user's password before handing it over.
+    var isLocked = false
 
     var id: String {
       switch target {
@@ -111,7 +113,7 @@ import SwiftUI
     init(pendingCleanup profile: SIWCProfile, removed: Bool) {
       self.error = nil
       self.message =
-        "Keychain cleanup did not finish. Saved credentials may remain in Keychain; choose Retry Keychain Access to remove them."
+        "The old login may still be in your Keychain. Try again to remove it."
       self.requiresExplicitRecovery = true
       self.retry = .deleteTokens(profile: profile, removed: removed)
       self.accountLabel = profile.accountRef.displayLabel
@@ -135,7 +137,8 @@ import SwiftUI
       target: .openCode,
       accountLabel: "OpenCode key",
       message: error.safeMessage,
-      requiresExplicitRecovery: error.requiresExplicitRecovery || OpenCodeKeyStore.needsRecovery
+      requiresExplicitRecovery: error.requiresExplicitRecovery || OpenCodeKeyStore.needsRecovery,
+      isLocked: error.isLocked
     )
   }
 
@@ -186,7 +189,8 @@ import SwiftUI
       message: state.message,
       requiresExplicitRecovery: state.requiresExplicitRecovery
         || pendingChatGPTCleanups[profileID] != nil
-        || (chatGPTKeychainStore?.requiresKeychainRecovery(profileID: profileID) ?? false)
+        || (chatGPTKeychainStore?.requiresKeychainRecovery(profileID: profileID) ?? false),
+      isLocked: pendingChatGPTCleanups[profileID] == nil && state.error?.isLocked == true
     )
   }
 
@@ -304,6 +308,7 @@ import SwiftUI
       key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
     }
     loadSavedOpenCodeKey()
+    if !isTestHost { resumePendingChatGPTCleanups() }
     // Initial account state was already synchronized in init; refreshCatalog below reloads the
     // cache/fresh catalog once without cancelling a redundant cached sync task.
     if !isTestHost {
@@ -905,7 +910,9 @@ import SwiftUI
       generation: generation)
   }
 
-  private func finishChatGPTAccountCleanup(profile: SIWCProfile, removed: Bool) {
+  private func finishChatGPTAccountCleanup(
+    profile: SIWCProfile, removed: Bool, isQuiet: Bool = false
+  ) {
     let profileID = profile.id
     if let current = chatGPTProfiles.first(where: { $0.id == profileID }), current.isSignedIn {
       // This intent predates a newer signed-in session; never delete the newer credentials.
@@ -924,14 +931,16 @@ import SwiftUI
       profile: profile,
       removed: removed,
       expectedFingerprint: expectedFingerprint,
-      generation: generation)
+      generation: generation,
+      isQuiet: isQuiet)
   }
 
   private func launchChatGPTCleanup(
     profile: SIWCProfile,
     removed: Bool,
     expectedFingerprint: String?,
-    generation: UInt64
+    generation: UInt64,
+    isQuiet: Bool = false
   ) {
     let profileID = profile.id
     let account = profile.accountRef
@@ -978,7 +987,7 @@ import SwiftUI
       }
 
       let revoked = await manager.revoke(operation)
-      guard self.cleanupGenerations[profileID] == generation else { return }
+      guard self.cleanupGenerations[profileID] == generation, !isQuiet else { return }
       self.chatGPTStatus = self.chatGPTCleanupStatus(
         revoked: revoked,
         removed: removed,
@@ -995,20 +1004,20 @@ import SwiftUI
       if removed {
         switch revoked {
         case true:
-          return "Removed and revoked remotely. Saved credentials remain in Keychain; choose Retry Keychain Access to remove them."
+          return "Removed and revoked, but the old login is still in your Keychain."
         case false:
-          return "Removed locally. Remote revocation could not be confirmed, and saved credentials remain in Keychain; choose Retry Keychain Access."
+          return "Removed here, but not confirmed by OpenAI, and the old login is still in your Keychain."
         case nil:
-          return "Removed locally. Saved credentials remain in Keychain; choose Retry Keychain Access to remove them."
+          return "Removed here, but the old login is still in your Keychain."
         }
       }
       switch revoked {
       case true:
-        return "Signed out and revoked. Local credentials remain in Keychain; choose Retry Keychain Access to remove them."
+        return "Signed out and revoked, but the old login is still in your Keychain."
       case false:
-        return "Signed out locally. Remote revocation could not be confirmed, and local credentials remain in Keychain; choose Retry Keychain Access."
+        return "Signed out here, but not confirmed by OpenAI, and the old login is still in your Keychain."
       case nil:
-        return "Signed out locally. Local credentials remain in Keychain; choose Retry Keychain Access to remove them."
+        return "Signed out here, but the old login is still in your Keychain."
       }
     }
     if removed {
@@ -1103,10 +1112,13 @@ import SwiftUI
     if loaded.count != decoded.count {
       persistPendingChatGPTCleanups()
     }
-    for pending in loaded.values where chatGPTKeychainStates[pending.profile.id] == nil {
-      chatGPTKeychainStates[pending.profile.id] = ChatGPTKeychainState(
-        pendingCleanup: pending.profile,
-        removed: pending.removed)
+  }
+
+  /// Finishes sign-outs that an earlier version could not. Deleting needs no prompt, so nobody has
+  /// to hear about it unless it fails again.
+  private func resumePendingChatGPTCleanups() {
+    for pending in pendingChatGPTCleanups.values {
+      finishChatGPTAccountCleanup(profile: pending.profile, removed: pending.removed, isQuiet: true)
     }
   }
 
@@ -1151,7 +1163,7 @@ import SwiftUI
       keychainStore.recoverAllKeychainAccess()
       chatGPTSignInKeychainMessage = nil
       chatGPTError = nil
-      chatGPTStatus = "Keychain access reset. Choose Continue with ChatGPT to try again."
+      chatGPTStatus = "Choose Continue with ChatGPT to try again."
       return
     }
     let pending = chatGPTKeychainStates.removeValue(forKey: profileID)
@@ -1354,7 +1366,7 @@ import SwiftUI
             self.chatGPTStatus = nil
           } else if isKeychainSaveFailure {
             self.chatGPTSignInKeychainMessage =
-              "ChatGPT could not save credentials to Keychain. Choose Retry Keychain Access, then continue signing in."
+              "The new login could not be saved in your Keychain. Try again, then continue signing in."
             self.chatGPTError = nil
             self.chatGPTStatus = nil
           } else if let typedKeychainError {

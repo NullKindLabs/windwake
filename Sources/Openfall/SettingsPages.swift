@@ -1,25 +1,53 @@
 import OpenfallCore
 import SwiftUI
 
-enum SettingsPage: String, CaseIterable {
+enum SettingsPage: String, CaseIterable, Identifiable {
   case general = "General"
   case voice = "Voice"
   case ai = "AI"
   case permissions = "Permissions"
+  case screen = "Screen"
+
+  var id: Self { self }
+  var symbol: String {
+    switch self {
+    case .general: "gearshape"
+    case .voice: "waveform"
+    case .ai: "sparkle"
+    case .permissions: "hand.raised"
+    case .screen: "macwindow"
+    }
+  }
 }
 
-/// The standard settings window, ⌘,.
+/// The settings window, ⌘,. Pages on the left, the chosen one on the right. A page scrolls: the
+/// window never grows with what is on it, so it fits every screen.
 struct SettingsView: View {
   @Bindable var model: AppModel
+  static let size = CGSize(width: 780, height: 560)
+  static let smallest = CGSize(width: 640, height: 400)
 
   var body: some View {
-    TabView(selection: $model.settingsPage) {
-      Tab(SettingsPage.general.rawValue, systemImage: "gearshape", value: .general) { SettingsForm(model: model, page: .general) }
-      Tab(SettingsPage.voice.rawValue, systemImage: "waveform", value: .voice) { SettingsForm(model: model, page: .voice) }
-      Tab(SettingsPage.ai.rawValue, systemImage: "sparkle", value: .ai) { SettingsForm(model: model, page: .ai) }
-      Tab(SettingsPage.permissions.rawValue, systemImage: "hand.raised", value: .permissions) { SettingsForm(model: model, page: .permissions) }
+    NavigationSplitView(columnVisibility: .constant(.all)) {
+      List(
+        selection: Binding<SettingsPage?>(
+          get: { model.settingsPage }, set: { if let page = $0 { model.settingsPage = page } })
+      ) {
+        ForEach(SettingsPage.allCases) { page in
+          Label(page.rawValue, systemImage: page.symbol).tag(page)
+        }
+      }
+      .toolbar(removing: .sidebarToggle)
+      .navigationSplitViewColumnWidth(180)
+    } detail: {
+      SettingsForm(model: model, page: model.settingsPage)
+        // Each page starts at its top.
+        .id(model.settingsPage)
+        .navigationTitle(model.settingsPage.rawValue)
     }
-    .frame(width: 560)
+    .frame(
+      minWidth: Self.smallest.width, idealWidth: Self.size.width, maxWidth: .infinity,
+      minHeight: Self.smallest.height, idealHeight: Self.size.height, maxHeight: .infinity)
     .tint(Look.falls)
     .onAppear { model.checkPermissions() }
   }
@@ -37,10 +65,10 @@ struct SettingsForm: View {
       case .voice: voice
       case .ai: ai
       case .permissions: permissions
+      case .screen: screen
       }
     }
     .formStyle(.grouped)
-    .fixedSize(horizontal: false, vertical: true)
   }
 
   private func toggle(_ title: String, _ detail: String, _ value: Binding<Bool>) -> some View {
@@ -89,7 +117,7 @@ struct SettingsForm: View {
           : "Windwake starts soon after you pause. Turn this on if it cuts you off.",
         $bar.isPatient)
     } footer: {
-      Text("While the bar is listening, talk nearby that sounds like a request can start one. Partial words are shown only as a draft and are never run until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
+      Text("While the bar is listening, talk nearby that sounds like a request can start one. Windwake starts as soon as part of a request is clear, and types, sends or answers nothing until you finish. Partial words are shown only as a draft. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
         .foregroundStyle(.secondary)
     }
     SpeechSettingsSection(service: model.speech)
@@ -97,6 +125,13 @@ struct SettingsForm: View {
 
   @ViewBuilder private var ai: some View {
     @Bindable var providers = model.providers
+    if !providers.activeKeychainNotices.isEmpty {
+      Section {
+        ForEach(providers.activeKeychainNotices) {
+          KeychainNoticeCard(notice: $0, providers: providers)
+        }
+      }
+    }
     Section {
       Picker(selection: $providers.provider) {
         ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
@@ -136,7 +171,7 @@ struct SettingsForm: View {
           }
         }
       } else {
-        ChatGPTConnectionView(providers: model.providers)
+        ChatGPTConnectionView(providers: model.providers, showsKeychainNotices: false)
       }
     } footer: {
       if model.providers.provider == .go {
@@ -151,7 +186,8 @@ struct SettingsForm: View {
     Section("Model") {
       ModelPickerView(
         providers: model.providers,
-        isTaskRunning: model.agent.loop.state.isActive
+        isTaskRunning: model.agent.loop.state.isActive,
+        showsKeychainNotices: false
       )
     }
 
@@ -200,13 +236,28 @@ struct SettingsForm: View {
         "When off, Windwake uses the apps and pages your request needs without asking.",
         $model.approvals.everyday)
       toggle(
-        "Ask before something serious",
-        "Before paying, and before sending, deleting or running something you did not ask for.",
+        "Ask before sending, deleting or paying",
+        "Only when your request did not ask for it, and always before paying. When off, Windwake never stops to ask.",
         Binding { model.approvals.serious || model.approvals.everyday } set: { model.approvals.serious = $0 })
         .disabled(model.approvals.everyday)
     } footer: {
       Text("Password fields, password managers, terminals and System Settings stay off limits either way.")
         .foregroundStyle(.secondary)
+    }
+    if model.approvals.serious, !model.approvals.standing.isEmpty {
+      Section("Always allowed") {
+        ForEach(
+          model.approvals.standing.sorted { ($0.app, $0.kind.rawValue) < ($1.app, $1.kind.rawValue) },
+          id: \.self
+        ) { approval in
+          LabeledContent {
+            Button("Remove") { model.approvals.standing.remove(approval) }.controlSize(.small)
+          } label: {
+            Text(approval.app)
+            Text(approval.kind.title.prefix(1).uppercased() + approval.kind.title.dropFirst())
+          }
+        }
+      }
     }
     Section {
       LabeledContent {
@@ -226,6 +277,9 @@ struct SettingsForm: View {
         Text("Used while the bar listens.")
       }
     }
+  }
+
+  @ViewBuilder private var screen: some View {
     if model.capture.activeSessionID != nil {
       CaptureSettingsSection(
         capture: model.capture,

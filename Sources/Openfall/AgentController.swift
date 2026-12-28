@@ -90,7 +90,8 @@ import SwiftUI
   func start(
     goal: String, target: String, selection: ModelSelection,
     credentialProvider: @escaping @Sendable () async throws -> ProviderCredential,
-    fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook()
+    fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook(),
+    isHearing: Bool = false, already: [String] = []
   ) -> String? {
     guard AXIsProcessTrusted() else {
       _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -116,7 +117,8 @@ import SwiftUI
       goal: goal, granted: named,
       brain: ProviderBrain(selection: selection, credentialProvider: credentialProvider),
       // Other sites only distract once the right one is open.
-      sites: match.best.map { [$0] } ?? match.close, opening: match.best)
+      sites: match.best.map { [$0] } ?? match.close, opening: match.best,
+      isHearing: isHearing, already: already)
     capture.beginTask(
       taskID: loop.activeTaskID,
       targetAppName: usesTarget || named.contains(target) ? target : named.first,
@@ -150,12 +152,25 @@ import SwiftUI
     return nil
   }
 
+  /// More of a request that is still being said, for the task that began with its first words.
+  func hear(_ goal: String, isComplete: Bool, isCorrected: Bool, sites: SiteBook) -> Bool {
+    let match = sites.match(goal)
+    return loop.hear(
+      goal, isComplete: isComplete, isCorrected: isCorrected,
+      granted: AgentPolicy.appsNamed(in: goal, installed: Array(Desktop.apps.keys)),
+      sites: match.best.map { [$0] } ?? match.close)
+  }
+
   /// Esc stops the task. Any other real use of the mouse or keyboard hands the Mac back.
   private func userDid(_ input: UserTakeoverDetector.Input, isOwn: Bool, at time: Double) {
     if input == .key(isEscape: true), !isOwn {
       // Stopping removes the monitor that is calling, so let it return first.
       Task { self.stop("Stopped with Esc.") }
       return
+    }
+    // The pointer alone is only on its way to the card.
+    if !isOwn, input == .click || input == .scroll(isMomentum: false) || input == .key(isEscape: false) {
+      loop.noteUserInput()
     }
     guard takeover.register(input, isOwn: isOwn, at: time) else { return }
     loop.yieldToUser()

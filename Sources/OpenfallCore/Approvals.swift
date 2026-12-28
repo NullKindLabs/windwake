@@ -1,20 +1,56 @@
 import Foundation
 
+/// What makes a step hard to undo.
+public enum SeriousKind: String, Codable, CaseIterable, Sendable {
+  case paying, sending, deleting, resetting, running, installing, typing
+
+  /// Reads after "Always allow" and "Allow".
+  public var title: String {
+    switch self {
+    case .paying: "paying"
+    case .sending: "sending"
+    case .deleting: "deleting"
+    case .resetting: "resetting"
+    case .running: "starting and stopping things"
+    case .installing: "installing and granting access"
+    case .typing: "typing on pages"
+    }
+  }
+}
+
+/// "Do not ask me about this again": one kind of step in one app.
+public struct StandingApproval: Hashable, Codable, Sendable {
+  public let app: String
+  public let kind: SeriousKind
+  public init(app: String, kind: SeriousKind) {
+    self.app = app
+    self.kind = kind
+  }
+  /// Money is asked about every time, and one browser stands for every site there is.
+  public func canLast(isBrowser: Bool) -> Bool { kind != .paying && !isBrowser }
+}
+
 /// When the agent stops for the user's OK.
 public struct Approvals: Equatable, Sendable {
   /// Before each new app, site and unusual step.
   public var everyday: Bool
   /// Before paying, and before sending, deleting or running something the request did not ask for.
   public var serious: Bool
-  public init(everyday: Bool = false, serious: Bool = true) {
+  /// What the user has allowed for good, or for the running task.
+  public var standing: Set<StandingApproval>
+  public init(
+    everyday: Bool = false, serious: Bool = true, standing: Set<StandingApproval> = []
+  ) {
     self.everyday = everyday
     self.serious = serious
+    self.standing = standing
   }
   public static let all = Approvals(everyday: true, serious: true)
 }
 
 /// A kind of step that is hard to undo.
 private struct SeriousAction {
+  let kind: SeriousKind
   /// What its buttons say.
   let labels: Set<String>
   /// What a request says when it wants this.
@@ -27,16 +63,19 @@ extension AgentPolicy {
     "reserve", "transfer",
   ]
   private static let sending = SeriousAction(
+    kind: .sending,
     labels: [
       "send", "submit", "post", "publish", "share", "reply", "tweet", "comment", "invite", "forward",
     ],
     requests: [
       "send", "submit", "post", "publish", "share", "reply", "respond", "tweet", "comment", "invite",
-      "forward", "message", "text", "email", "mail", "tell", "ask",
+      "forward", "message", "text", "email", "mail", "tell", "ask", "dm", "ping", "greet",
+      "congratulate", "thank", "notify", "inform",
     ])
   private static let actions: [SeriousAction] = [
     sending,
     SeriousAction(
+      kind: .deleting,
       labels: [
         "delete", "remove", "erase", "trash", "discard", "uninstall", "empty", "overwrite", "wipe",
         "replace",
@@ -45,8 +84,9 @@ extension AgentPolicy {
         "delete", "remove", "erase", "trash", "discard", "uninstall", "empty", "overwrite", "wipe",
         "replace", "clear", "clean",
       ]),
-    SeriousAction(labels: ["reset"], requests: ["reset", "restore"]),
+    SeriousAction(kind: .resetting, labels: ["reset"], requests: ["reset", "restore"]),
     SeriousAction(
+      kind: .running,
       labels: [
         "run", "rerun", "re-run", "trigger", "retry", "execute", "deploy", "merge", "rollback",
         "release", "start", "restart", "stop", "kill",
@@ -56,6 +96,7 @@ extension AgentPolicy {
         "start", "restart", "stop", "kill", "launch",
       ]),
     SeriousAction(
+      kind: .installing,
       labels: ["authorize", "approve", "grant", "install"],
       requests: ["authorize", "approve", "grant", "install", "allow", "update"]),
   ]
@@ -63,7 +104,7 @@ extension AgentPolicy {
   private static let nouns: Set<String> = [
     "post", "reply", "comment", "share", "run", "release", "merge", "start", "stop", "message",
     "text", "email", "mail", "tell", "ask", "update", "tweet", "trash", "empty", "clean", "clear",
-    "forward", "trigger", "launch",
+    "forward", "trigger", "launch", "ping", "dm",
   ]
   private static let composing: Set<String> = [
     "write", "type", "enter", "fill", "draft", "compose", "create", "add", "translate", "rewrite",
@@ -83,7 +124,8 @@ extension AgentPolicy {
       let previous = index > 0 ? parts[index - 1] : ""
       if ["don't", "not", "never", "without", "dont"].contains(previous) { continue }
       // "Tell me" and "ask me" want an answer, not a message to somebody.
-      if ["tell", "ask", "text", "email", "message"].contains(word), index + 1 < parts.count,
+      if ["tell", "ask", "text", "email", "message", "notify", "inform", "ping"].contains(word),
+        index + 1 < parts.count,
         ["me", "us"].contains(parts[index + 1].trimmingCharacters(in: .punctuationCharacters))
       { continue }
       let isStart = previous.isEmpty || previous.last.map { ",.;:".contains($0) } == true
@@ -91,6 +133,48 @@ extension AgentPolicy {
     }
     return false
   }
+
+  /// True when the request wants something said to somebody: "send it", and also "say hi to him",
+  /// "wish her luck", "let Sam know", "drop them a note".
+  public static func wantsToSend(in goal: String) -> Bool {
+    if wants(sending.requests, in: goal) { return true }
+    let clauses = goal.lowercased().replacingOccurrences(of: "’", with: "'")
+      .split { ".;!?\n".contains($0) }
+    return clauses.contains { clause in
+      let said = clause.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+      return said.indices.contains { index in
+        let before = index > 0 ? said[index - 1] : ""
+        if ["don't", "dont", "not", "never", "without"].contains(before) { return false }
+        if before == "to", index > 1, ["how", "not"].contains(said[index - 2]) { return false }
+        let rest = Array(said[(index + 1)...].prefix(24))
+        guard let next = rest.first, !["me", "us"].contains(next) else { return false }
+        switch said[index] {
+        case "say":
+          // "Say what is next to the button" asks for an answer.
+          guard !questionWords.contains(next) else { return false }
+          return !chatWords.isDisjoint(with: rest)
+            || rest.indices.dropLast().contains {
+              $0 > 0 && rest[$0] == "to" && !["me", "us"].contains(rest[$0 + 1])
+            }
+        case "wish": return rest.count > 1 && !["i", "you"].contains(before)
+        case "let": return rest.dropFirst().prefix(4).contains("know")
+        case "write": return ["to", "him", "her", "them", "back"].contains(next)
+        case "drop", "leave", "shoot", "give":
+          return !Set(rest.prefix(6)).isDisjoint(
+            with: ["message", "text", "note", "line", "reply", "comment", "email", "dm"])
+        default: return false
+        }
+      }
+    }
+  }
+  private static let chatWords: Set<String> = [
+    "chat", "channel", "thread", "group", "conversation", "teams", "slack", "whatsapp", "messages",
+    "discord", "telegram",
+  ]
+  private static let questionWords: Set<String> = [
+    "what", "which", "whether", "how", "why", "who", "whose", "where", "when", "if", "nothing",
+    "something", "anything",
+  ]
 
   /// `judge`, with the questions the user switched off left out. What is off limits stays so.
   public static func decide(
@@ -117,8 +201,11 @@ extension AgentPolicy {
       }
     default: return .allow
     }
-    if approvals.serious, let reason = seriousReason(step, on: screen, goal: goal) {
-      return .confirm(reason)
+    if approvals.serious, let serious = serious(step, on: screen, goal: goal),
+      serious.kind == .paying
+        || !approvals.standing.contains(StandingApproval(app: screen.app, kind: serious.kind))
+    {
+      return .confirm(serious.reason)
     }
     return .allow
   }
@@ -128,6 +215,12 @@ extension AgentPolicy {
   }
 
   static func seriousReason(_ step: AgentStep, on screen: ScreenState, goal: String) -> String? {
+    serious(step, on: screen, goal: goal)?.reason
+  }
+
+  static func serious(
+    _ step: AgentStep, on screen: ScreenState, goal: String
+  ) -> (kind: SeriousKind, reason: String)? {
     switch step {
     case .click(let id):
       guard let control = screen.control(id), !control.acceptsText else { return nil }
@@ -140,16 +233,18 @@ extension AgentPolicy {
         // A link opens a page. Few do more, and they say so.
         guard label.count <= 4 else { return nil }
         if !said.isDisjoint(with: paying), !said.isDisjoint(with: ["now", "place", "confirm"]) {
-          return "This may spend money."
+          return (.paying, "This may spend money.")
         }
       } else if !said.isDisjoint(with: paying),
         said.isDisjoint(with: ["history", "details", "status", "number", "summary"])
       {
-        return "This may spend money."
+        return (.paying, "This may spend money.")
       }
       for action in actions where !said.isDisjoint(with: action.labels) {
-        if !wants(action.requests, in: goal) {
-          return "This may be hard to undo, and your request did not ask for it."
+        let isWanted =
+          action.kind == .sending ? wantsToSend(in: goal) : wants(action.requests, in: goal)
+        if !isWanted {
+          return (action.kind, "This may be hard to undo, and your request did not ask for it.")
         }
       }
       return nil
@@ -160,11 +255,14 @@ extension AgentPolicy {
       let isSearch =
         control.isSearch || !Set(words(control.label)).isDisjoint(with: ["search", "filter", "find"])
       let isOwn = comesFromGoal(text, goal: goal)
-      if wants(sending.requests, in: goal) || (isOwn && !(submit && isMessage(control))) { return nil }
-      if submit { return isSearch ? nil : "Return may send this text, and your request did not ask for that." }
+      if wantsToSend(in: goal) || (isOwn && !(submit && isMessage(control))) { return nil }
+      if submit {
+        return isSearch
+          ? nil : (.sending, "Return may send this text, and your request did not ask for that.")
+      }
       // Pages can read a field as it is typed.
       if screen.isBrowser, !isSearch, !wants(composing, in: goal) {
-        return "This text is not from your request, and the page can read it."
+        return (.typing, "This text is not from your request, and the page can read it.")
       }
       return nil
     case .press(.enter):
@@ -172,8 +270,9 @@ extension AgentPolicy {
       let hasDraft = screen.controls.contains {
         $0.acceptsText && !$0.isBrowserUI && !$0.value.isEmpty && ($0.kind == .area || isMessage($0))
       }
-      return hasDraft && !wants(sending.requests, in: goal)
-        ? "Return may send what is written here, and your request did not ask for that." : nil
+      return hasDraft && !wantsToSend(in: goal)
+        ? (.sending, "Return may send what is written here, and your request did not ask for that.")
+        : nil
     default: return nil
     }
   }

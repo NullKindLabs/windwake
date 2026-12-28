@@ -37,6 +37,12 @@ import SwiftUI
   @ObservationIgnored var startAgent: ((_ goal: String, _ front: String?) -> String?)?
   @ObservationIgnored var stopAgent: (() -> Void)?
   @ObservationIgnored var isAgentActive: (() -> Bool)?
+  /// Starts a task on the part of a request that is certain while the user is still speaking.
+  /// `already` is what the bar did for it by itself. Without it, tasks start after the last word.
+  @ObservationIgnored var startEarlyAgent:
+    ((_ goal: String, _ front: String?, _ already: [String]) -> String?)?
+  /// Gives that task all the words so far, and tells it when they are the last.
+  @ObservationIgnored var hearMore: ((_ goal: String, _ isComplete: Bool, _ isCorrected: Bool) -> Bool)?
   /// Integration hook (v0.0.5 steering): accepts a live redirect instruction while a task runs.
   /// Returns `nil` when accepted, or a user-facing error message if rejected (instruction stays queued).
   @ObservationIgnored var steerAgent: ((_ instruction: String) -> String?)?
@@ -138,6 +144,13 @@ import SwiftUI
   }
   @ObservationIgnored private var handledSafeClauseIDs: Set<UUID> = []
   @ObservationIgnored private var handledSafeClauses: [HandledSafeClause] = []
+  /// The request whose task began before its last word, until that word is known.
+  private(set) var early: EarlyRequest?
+  @ObservationIgnored private var earlyNotice: String?
+  @ObservationIgnored private var earlyFinal: (isRetracted: Bool, isCorrection: Bool, isUncertain: Bool)?
+  /// Its task was stopped mid-sentence, so what is left of the sentence starts nothing.
+  @ObservationIgnored private var droppedUtteranceID: UUID?
+  @ObservationIgnored private var utteranceClauses: [String] = []
   @ObservationIgnored private var activePartialUtteranceID: UUID?
   @ObservationIgnored private var pendingFinalTextDecision: FinalTextDecision?
   /// Finalized fragments from busy and idle speech accumulate in one bounded, deduplicated turn.
@@ -405,7 +418,10 @@ import SwiftUI
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
     mic.onText = { [weak self] in self?.handleFinalTranscript($0) }
     mic.onPartialOutcome = { [weak self] outcome in self?.applyPartialOutcome(outcome) }
-    mic.hasCommittedClause = { [weak self] in self?.handledSafeClauses.isEmpty == false }
+    mic.hasCommittedClause = { [weak self] in
+      guard let self else { return false }
+      return self.early == nil && !self.handledSafeClauses.isEmpty
+    }
     mic.onFinalOutcome = { [weak self] outcome in
       self?.applyFinalOutcome(outcome)
       // Final clauses are display-only (`.finalTranscript`); never execute them here.
@@ -422,6 +438,7 @@ import SwiftUI
     mic.onProblem = { [weak self] in
       guard let self else { return }
       self.message = FailureDiagnostics.sanitize($0)
+      if self.early != nil, self.text.isEmpty { self.reviewEarly() }
       // One failed phrase is no reason to stop; a missing microphone or speech runtime is.
       if (!self.mic.isOn || !self.isVoiceReady), !self.isCheck {
         self.isListening = false
@@ -585,6 +602,7 @@ import SwiftUI
   /// Hides the overlay and stops foreground listening WITHOUT stopping an active task
   /// or discarding queued instructions.
   func dismiss() {
+    if early != nil { stopActiveTask(reason: "Stopped before the end of your request.") }
     pauseStart()
     cancelPendingLocalActions()
     isListening = false
@@ -613,6 +631,10 @@ import SwiftUI
   /// Explicitly stops the active task and wired cancellation/capture hooks.
   /// Never hides the bar if it is currently open so the cancelled outcome stays visible.
   func stopActiveTask(reason: String = "Stopped by user.") {
+    if early != nil {
+      droppedUtteranceID = activePartialUtteranceID
+      forgetEarly()
+    }
     let previousNotice = busyNotice
     pauseStart()
     cancelPendingLocalActions()
@@ -774,7 +796,8 @@ import SwiftUI
   }
 
   private var workingMessage: String {
-    canSteer
+    if early != nil { return earlyNotice ?? "Working… I’m still listening." }
+    return canSteer
       ? "Working… Type or speak to redirect, or Stop to halt."
       : "Working… Stop halts it; new requests stay queued."
   }
@@ -1005,7 +1028,7 @@ import SwiftUI
     }
     let needed = voiceReady && (listensForName || isListening)
     // During a task every phrase stands alone, so that "stop" or redirects stay distinct.
-    let isBusy = isTaskActive
+    let isBusy = isTaskActive && early == nil
     mic.joinsPhrases = isAnswering || (isListening && !isBusy)
     mic.configurePauses(
       profile: isPatient ? .patient : .balanced,
@@ -1047,6 +1070,9 @@ import SwiftUI
   /// The microphone button.
   func silence() {
     wantsVoice = false
+    if early != nil, text.isEmpty {
+      stopActiveTask(reason: "Stopped before the end of your request.")
+    }
     voiceUnavailableNotice = false
     pauseStart()
     endListening()
@@ -1127,6 +1153,7 @@ import SwiftUI
         finalizePerformance(outcomeLabel: "cancelled", active: false)
       }
     }
+    if !state.isActive { forgetEarly() }
     // Words said for one thing never count for the next.
     if !state.isActive { observationStatus = "" }
     if hasQuestion != hadQuestion || !state.isActive { mic.forget() }
@@ -1144,6 +1171,7 @@ import SwiftUI
   }
 
   private func heardNothing() {
+    if early != nil, text.isEmpty { return reviewEarly() }
     if isActivelyListening, !isStarting { message = "Didn’t catch that. Still listening, say it again" }
   }
 
@@ -1274,6 +1302,15 @@ import SwiftUI
         updatePartialTranscript(
           clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
         message = reason.message
+      case .appendClause where early != nil && isTaskActive:
+        guard acceptsVoiceSafeClauses, Self.isCompleteExplicitlySafeClause(clause.text),
+          !VoiceStableClausePolicy.isLoneWordOrSpellingFragment(clause.text)
+        else { continue }
+        early?.add(clause.text)
+        if let request = early?.text { _ = hearMore?(request, false, false) }
+      case .correction where early != nil && isTaskActive:
+        // The finished sentence says what it corrects.
+        continue
       case .appendClause:
         let displayOnly = deferStableClause
         if isTaskActive {
@@ -1326,6 +1363,12 @@ import SwiftUI
   /// Provisional text is display-only; only explicitly safe, finalized stable clauses may execute.
   func applyPartialOutcome(_ outcome: SpeechPartialOutcome) {
     guard !outcome.ignoredStale else { return }
+    if let dropped = droppedUtteranceID {
+      guard let id = outcome.display?.utteranceID ?? outcome.stableClauses.last?.utteranceID,
+        id != dropped
+      else { return }
+      droppedUtteranceID = nil
+    }
     if let utteranceID = outcome.display?.utteranceID
       ?? outcome.stableClauses.last?.utteranceID,
       utteranceID != activePartialUtteranceID
@@ -1333,6 +1376,7 @@ import SwiftUI
       activePartialUtteranceID = utteranceID
       handledSafeClauseIDs.removeAll()
       handledSafeClauses.removeAll()
+      utteranceClauses.removeAll()
       pendingFinalTextDecision = nil
       pendingFinalAllowsBareLocalContinuation = false
       lastEarlyLocalActionPlan = nil
@@ -1340,12 +1384,150 @@ import SwiftUI
     }
     if let display = outcome.display { applyPartialDisplay(display) }
     applyStableClauses(outcome.stableClauses)
+    for clause in outcome.stableClauses where !clause.isFinal { utteranceClauses.append(clause.text) }
+    startEarlyIfClear(heard: outcome.display?.text)
+  }
+
+  /// Begins the task as soon as one clause of the request is certain. The task does what is easily
+  /// undone and waits for the last word before it types, sends or answers anything.
+  private func startEarlyIfClear(heard: String?) {
+    guard early == nil, let startEarlyAgent, let heard, let latest = utteranceClauses.last,
+      !isTaskActive, !isPatient, acceptsVoiceSafeClauses, text.isEmpty, voiceDraftText == nil,
+      !hasPendingVoiceTurnOrSpelling, pendingBusyInstructions.isEmpty,
+      utteranceClauses.allSatisfy(Self.isCompleteExplicitlySafeClause),
+      EarlyRequest.covers(heard, utteranceClauses)
+    else { return }
+    let done = handledSafeClauses.map(\.text)
+    // The bar does what it can by itself; a task is for the rest.
+    guard !handledSafeClauses.contains(where: { $0.text == latest }),
+      !VoiceStableClausePolicy.isLoneWordOrSpellingFragment(latest), route(latest) == .agent
+    else { return }
+    let request = EarlyRequest(clauses: utteranceClauses)
+    let app = NSWorkspace.shared.frontmostApplication
+    let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
+    early = request
+    earlyNotice = nil
+    guard startEarlyAgent(request.text, installedName(of: front), done) == nil else {
+      // Whatever is missing is told after the last word, as for any other request.
+      early = nil
+      return
+    }
+    handledSafeClauses.removeAll()
+    handledSafeClauseIDs.removeAll()
+    lastRequest = request.text
+    let started = ContinuousClock.now
+    runStartedAt = started
+    performance = PerformanceFeedback(
+      routeLabel: agentOrigin().shortLabel
+        ?? Self.routeLabel(for: .agent, origin: currentAgentOrigin),
+      isActive: true, dispatchDelayMs: 0)
+    message = workingMessage
+    releaseKeyboard()
+    updateMic()
+  }
+
+  private func forgetEarly() {
+    early = nil
+    earlyNotice = nil
+    earlyFinal = nil
+  }
+
+  /// A phrase ended while its task was already at work.
+  private func endEarlyPhrase(_ spoken: String) {
+    guard var request = early else { return }
+    let flags = earlyFinal
+    earlyFinal = nil
+    pauseStart()
+    let names = reconcileVoiceNames(spoken)
+    let whole = request.end(
+      names.text, isUncertain: flags?.isUncertain == true || names.requiresReview)
+    early = request
+    clearActiveVoiceTurn()
+    if flags?.isRetracted == true { return takeBackEarly() }
+    var ending = EarlyRequest.ending(of: whole, isUncertain: request.isUncertain)
+    if case .incomplete = names.status { ending = .unfinished }
+    switch ending {
+    case .takenBack: takeBackEarly()
+    case .complete: finishEarly(whole, isCorrected: flags?.isCorrection == true)
+    case .perhapsComplete:
+      _ = hearMore?(whole, false, flags?.isCorrection == true)
+      setVoiceDraft(whole)
+      beginStart(
+        after: .milliseconds(
+          VoiceDispatchTiming.startDelayMs(
+            routeDelayMs: 0, isComplete: false, isPatient: isPatient)))
+    case .unfinished:
+      setVoiceDraft(whole)
+      earlyNotice = "Go on, I’m listening…"
+      message = workingMessage
+    case .review: reviewEarly()
+    }
+  }
+
+  private func takeBackEarly() {
+    stopActiveTask(reason: "Cancelled.")
+    droppedUtteranceID = nil
+    message = "Cancelled. Earlier actions may have completed."
+  }
+
+  /// The task keeps waiting until the user has looked at what was heard.
+  private func reviewEarly() {
+    guard let early else { return }
+    setVoiceDraft(early.text)
+    earlyNotice = "Check what I heard, then press Return."
+    message = workingMessage
+    mic.forget()
+  }
+
+  private func finishEarly(_ request: String, isCorrected: Bool = false) {
+    let taken = hearMore?(request, true, isCorrected) == true
+    forgetEarly()
+    clearVoiceDraft()
+    text = ""
+    lastRequest = request
+    guard taken else {
+      // The task ended meanwhile, so the request is like any other.
+      text = request
+      voiceDraftText = request
+      beginStart(after: .zero)
+      return
+    }
+    message = workingMessage
+    updateMic()
+  }
+
+  private func installedName(of app: NSRunningApplication?) -> String? {
+    guard let app else { return nil }
+    return Desktop.apps.first {
+      $0.value.caseInsensitiveCompare(app.bundleIdentifier ?? "") == .orderedSame
+    }?.key
   }
 
   /// Clears provisional display after a finalized utterance and prepares safe-clause dedup for the
   /// final transcript that `MicListener` emits immediately after this callback.
   func applyFinalOutcome(_ outcome: SpeechFinalOutcome) {
     clearPartialTranscript()
+    utteranceClauses.removeAll()
+    if let dropped = droppedUtteranceID {
+      droppedUtteranceID = nil
+      if outcome.final.map({ $0.utteranceID == dropped }) ?? true {
+        activePartialUtteranceID = nil
+        pendingFinalTextDecision = .suppress(message: nil)
+        return
+      }
+    }
+    if early != nil {
+      // `heard` gets the words with those of the phrases before, and decides on all of them.
+      activePartialUtteranceID = nil
+      pendingFinalTextDecision = nil
+      if let final = outcome.final {
+        earlyFinal = (
+          final.isRetracted, earlyFinal?.isCorrection == true || final.isCorrection,
+          earlyFinal?.isUncertain == true || final.isUncertain
+        )
+      }
+      return
+    }
     pendingFinalTextDecision = nil
     pendingFinalAllowsBareLocalContinuation = false
     let handled = handledSafeClauses
@@ -1773,6 +1955,17 @@ import SwiftUI
       || SpokenRequest.closesBar(command ?? "", isAnswer: hasQuestion)
     {
       return close()
+    }
+    if early != nil {
+      let ended = VoiceDirectiveIntent.classify(command ?? spoken, isFinal: true)
+      if isTaskActive {
+        if case .local(let control) = ended {
+          _ = executeLocalVoiceControl(control, id: finalUtteranceID ?? UUID(), text: spoken)
+          return
+        }
+        return endEarlyPhrase(spoken)
+      }
+      forgetEarly()
     }
     if isTaskActive {
       let candidate = command ?? spoken
@@ -2275,7 +2468,8 @@ import SwiftUI
       voiceDraftText = words
       message = state == .unfinished ? "Go on, I’m listening…" : ""
       if state != .unfinished {
-        let routeMs = Self.durationMilliseconds(route(words).delay(isPatient: isPatient))
+        let routeMs = Self.durationMilliseconds(
+          EarlyRequest.delay(of: route(words), for: words, isPatient: isPatient))
         let delayMs = VoiceDispatchTiming.startDelayMs(
           routeDelayMs: routeMs,
           isComplete: state == .complete,
@@ -2617,6 +2811,7 @@ import SwiftUI
       message = "Please use fewer than 1,000 characters."
       return
     }
+    if early != nil, isTaskActive { return finishEarly(request) }
     if isTaskActive {
       let disposition = submitBusyInstruction(
         request, source: isSpokenRequest ? .voice : .typed)
@@ -2686,10 +2881,7 @@ import SwiftUI
         }
       }
     case .agent:
-      let name = front.flatMap { app in
-        Desktop.apps.first { $0.value.caseInsensitiveCompare(app.bundleIdentifier ?? "") == .orderedSame }?
-          .key
-      }
+      let name = installedName(of: front)
       if let problem = startAgent?(request, name) {
         if problem.lowercased().contains("running") {
           // Race with an active task starting: keep the instruction instead of dropping it.

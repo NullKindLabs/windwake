@@ -29,6 +29,21 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   committed clauses, punctuation or pause settlement, self-correction replacement, and risky
   continuation escalation. Incomplete fragments (`.incomplete` / `.nothing`) are not committed as
   stable clauses; they remain visible in the partial display until complete or finalized.
+- **Tasks start while you speak:** as soon as one clause of a request is certain, `QuickBar` starts the
+  agent with it (`startEarlyAgent`) and hands over each further clause and at last the whole sentence
+  (`hearMore`). Until the last word `AgentLoop.isHearing` is true: the loop opens apps and pages,
+  searches, scrolls and makes harmless clicks, but anything that types, presses Return, answers, asks,
+  needs an approval or is hard to undo waits. When later words change earlier ones, everything planned
+  for them is dropped. "Never mind", Stop and a closed bar end the task and drop the rest of the
+  sentence; unclear or risky words are shown first and go on with Return. Nothing starts early in
+  patient mode, when the sentence begins with something risky, or while the microphone only waits for
+  the name. `EarlyRequest` holds the rules; `Openfall --early-speech` (debug build) plays them through
+  the real bar, tracker and loop.
+- **Memory:** nearly all of it is the speech model, in its own process (Whisper Large v3: 1.6 GB, now
+  1.3 GB; Small: 430 MB, now 350 MB). `build-speech-helper.sh` loads it without the second decoding
+  state that nothing used. The model loads when the microphone opens and goes 20 seconds after it
+  closes, or after 90 seconds without speech. A partial that is cancelled because the sentence ended no
+  longer costs a new process and a new load of the model, unless waiting for it would take longer.
 - **Safe partial/final dedup:** Already-emitted clauses are not emitted again on repeated partials
   or when the final transcript matches them (`SpeechFinalUpdate.duplicateSuppressed`, empty
   `stableClauses`). Prefix extensions on final emit only `uncommittedTail`. Identical final

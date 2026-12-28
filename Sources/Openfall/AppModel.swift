@@ -16,7 +16,7 @@ enum KeyStore {
   struct Activity: Identifiable {
     enum Outcome { case running, done, failed, stopped }
     let id = UUID()
-    let request: String
+    var request: String
     let date = Date()
     var outcome: Outcome
     var result: String
@@ -122,6 +122,8 @@ enum KeyStore {
     didSet {
       UserDefaults.standard.set(approvals.everyday, forKey: "asksEveryday")
       UserDefaults.standard.set(approvals.serious, forKey: "asksSerious")
+      UserDefaults.standard.set(
+        try? JSONEncoder().encode(approvals.standing), forKey: "standingApprovals")
     }
   }
 
@@ -133,7 +135,9 @@ enum KeyStore {
     let defaults = UserDefaults.standard
     approvals = Approvals(
       everyday: defaults.bool(forKey: "asksEveryday"),
-      serious: defaults.object(forKey: "asksSerious") as? Bool ?? true)
+      serious: defaults.object(forKey: "asksSerious") as? Bool ?? true,
+      standing: defaults.data(forKey: "standingApprovals")
+        .flatMap { try? JSONDecoder().decode(Set<StandingApproval>.self, from: $0) } ?? [])
     // The initial permission properties above already sampled TCC once at launch.
     lastPermissionCheck = ContinuousClock.now
   }
@@ -186,6 +190,7 @@ enum KeyStore {
     visited.refresh()
     bar.task = agent.loop
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
+    agent.loop.onStandingApproval = { [weak self] in self?.approvals.standing.insert($0) }
     agent.isListening = { [bar] in bar.isAnswering }
     agent.onChange = { [weak self] in self?.changed($0) }
     agent.onObservationStatus = { [weak self] status in
@@ -344,22 +349,42 @@ enum KeyStore {
       }
     }
     bar.startAgent = { [weak self] request, front in
+      self?.startFromBar(request, front: front) ?? "Windwake is closing."
+    }
+    bar.startEarlyAgent = { [weak self] request, front, already in
       guard let self else { return "Windwake is closing." }
-      guard let selection = providers.selectionSnapshot() else {
-        return providers.startBlockerMessage() ?? "Configure an AI provider and model in Settings → AI."
+      return startFromBar(request, front: front, isHearing: true, already: already)
+    }
+    bar.hearMore = { [weak self] request, isComplete, isCorrected in
+      guard let self,
+        agent.hear(
+          request, isComplete: isComplete, isCorrected: isCorrected, sites: visited.book)
+      else { return false }
+      if let index = activity.firstIndex(where: { $0.outcome == .running }) {
+        activity[index].request = request
       }
-      let origin = TaskOrigin.remoteProvider(selection.provider.shortName)
-      let problem = agent.start(
-        goal: request, target: front ?? "Finder", selection: selection,
-        credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
-        usesTarget: front != nil && BarRoute.meansFrontApp(request), sites: visited.book)
-      if problem == nil {
-        lastRunOrigin = origin
-        record(request, .running, "", origin: origin)
-      }
-      return problem
+      return true
     }
     bar.activate()
+  }
+
+  private func startFromBar(
+    _ request: String, front: String?, isHearing: Bool = false, already: [String] = []
+  ) -> String? {
+    guard let selection = providers.selectionSnapshot() else {
+      return providers.startBlockerMessage() ?? "Configure an AI provider and model in Settings → AI."
+    }
+    let origin = TaskOrigin.remoteProvider(selection.provider.shortName)
+    let problem = agent.start(
+      goal: request, target: front ?? "Finder", selection: selection,
+      credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
+      usesTarget: front != nil && BarRoute.meansFrontApp(request), sites: visited.book,
+      isHearing: isHearing, already: already)
+    if problem == nil {
+      lastRunOrigin = origin
+      record(request, .running, "", origin: origin)
+    }
+    return problem
   }
 
   func record(

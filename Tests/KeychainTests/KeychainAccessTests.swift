@@ -37,11 +37,14 @@ struct KeychainAccessTests {
     testErrorClassificationIsDistinctAndSafe()
     testDenialAndCancellationStopLoopsUntilRecovery()
     testUpdateDeniedDoesNotAddOrDeleteExistingItem()
-    testDeleteDeniedPreservesExistingItemAndBlocksRetry()
+    testDeleteDeniedPreservesExistingItemAndCanRunAgain()
     testConcurrentIdenticalReadsCoalesceWithoutPersistentCache()
     testConcurrentFailedReadsShareFailureAndBlock()
     testDifferentItemsAreSerialized()
     testInvalidStoredDataDoesNotBlockOrDelete()
+    testLoginOfAnOlderBuildNeverPromptsByItself()
+    testUnlockAsksOnceAndKeepsTheLoginReadable()
+    testSigningInAgainReplacesALockedLogin()
     testPendingCleanupPreferenceDataRoundTrips()
     print("KeychainAccessTests: \(passed) assertions passed")
   }
@@ -61,6 +64,31 @@ struct KeychainAccessTests {
     private var deleteCalls = 0
     private var lastItem: KeychainItem?
     private var recordedItems: [KeychainItem] = []
+    /// Items saved by a build with another signature: updating works, reading needs the user.
+    private var foreign: Set<KeychainItem> = []
+    private var askedCalls = 0
+    var userAnswer: Int32 = KeychainOSStatus.success
+
+    func seedFromOtherBuild(_ data: Data, for item: KeychainItem) {
+      lock.lock()
+      stored[item] = data
+      foreign.insert(item)
+      lock.unlock()
+    }
+
+    var prompts: Int {
+      lock.lock()
+      defer { lock.unlock() }
+      return askedCalls
+    }
+
+    func readDataAskingUser(for item: KeychainItem) -> KeychainRawReadResult {
+      lock.lock()
+      defer { lock.unlock() }
+      askedCalls += 1
+      guard userAnswer == KeychainOSStatus.success else { return .failure(userAnswer) }
+      return stored[item].map { .success($0) } ?? .failure(KeychainOSStatus.itemNotFound)
+    }
 
     func seed(_ data: Data, for item: KeychainItem) {
       lock.lock()
@@ -127,7 +155,9 @@ struct KeychainAccessTests {
         return .failure(status)
       }
       let data = stored[item]
+      let isForeign = foreign.contains(item)
       lock.unlock()
+      if isForeign, data != nil { return .failure(KeychainOSStatus.interactionNotAllowed) }
       if let data { return .success(data) }
       return .failure(KeychainOSStatus.itemNotFound)
     }
@@ -185,6 +215,7 @@ struct KeychainAccessTests {
         return KeychainOSStatus.itemNotFound
       }
       stored.removeValue(forKey: item)
+      foreign.remove(item)
       lock.unlock()
       return KeychainOSStatus.success
     }
@@ -328,12 +359,12 @@ struct KeychainAccessTests {
       OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator),
       .found(secret),
       "OpenCode load returns saved value")
-    checkEqual(backend.counts.read, 2, "load calls backend once")
+    checkEqual(backend.counts.read, 3, "one read to check the save, one for the load")
     checkEqual(
       OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator),
       .found(secret),
       "sequential load returns saved value")
-    checkEqual(backend.counts.read, 3, "no token/key cache retains values after completion")
+    checkEqual(backend.counts.read, 4, "no token/key cache retains values after completion")
 
     let oldData = backend.data(for: item)
     checkEqual(
@@ -388,7 +419,7 @@ struct KeychainAccessTests {
 
     checkEqual(store.loadTokensResult(profileID: profileID), .found(bundle), "saved token bundle loads")
     checkEqual(store.loadTokens(profileID: profileID), bundle, "legacy token load returns bundle")
-    checkEqual(backend.counts.read, 4, "every load re-reads backend; no persistent bundle cache")
+    checkEqual(backend.counts.read, 5, "every load re-reads backend; no persistent bundle cache")
 
     let beforeUpdateCounts = backend.counts
     checkEqual(store.saveTokensResult(bundle, profileID: profileID), .success, "token update succeeds")
@@ -490,16 +521,6 @@ struct KeychainAccessTests {
         .failed(expected),
         "second load is suppressed with same failure")
       checkEqual(backend.counts.read, 1, "suppressed load does not call Security again")
-      checkEqual(
-        OpenCodeKeyStore.saveResult("sk-not-stored", backend: backend, coordinator: coordinator),
-        .failed(expected),
-        "write is suppressed after denial/cancel")
-      checkEqual(backend.counts.update, 0, "suppressed save does not call Security")
-      checkEqual(
-        OpenCodeKeyStore.removeResult(backend: backend, coordinator: coordinator),
-        .failed(expected),
-        "delete is suppressed after denial/cancel")
-      checkEqual(backend.counts.delete, 0, "suppressed delete does not call Security")
       checkEqual(coordinator.lastError(for: item), expected, "last error recorded")
       checkEqual(coordinator.requiresRecovery(for: item), true, "recovery required")
 
@@ -525,11 +546,6 @@ struct KeychainAccessTests {
     checkEqual(store.loadTokens(profileID: profileID), nil, "legacy ChatGPT load returns nil on denial")
     checkEqual(backend.counts.read, 1, "ChatGPT denial suppresses automatic retries")
     checkEqual(store.requiresKeychainRecovery(profileID: profileID), true, "ChatGPT recovery flag set")
-    checkEqual(
-      store.saveTokensResult(SIWCTokenBundle(accessToken: "secret-fixture"), profileID: profileID),
-      .failed(.authorizationDenied),
-      "ChatGPT save suppressed after denial")
-    checkEqual(backend.counts.update, 0, "ChatGPT denied save does not touch item")
     store.recoverKeychainAccess(profileID: profileID)
     checkEqual(store.requiresKeychainRecovery(profileID: profileID), false, "ChatGPT explicit recovery clears gate")
     checkEqual(store.loadTokensResult(profileID: profileID), .notFound, "ChatGPT retry after recovery works")
@@ -554,21 +570,14 @@ struct KeychainAccessTests {
     checkEqual(backend.data(for: item), original, "existing credential preserved after denial")
     checkEqual(
       OpenCodeKeyStore.saveResult("replacement-2", backend: backend, coordinator: coordinator),
-      .failed(.authorizationDenied),
-      "automatic save retry blocked")
-    checkEqual(backend.counts.update, 1, "blocked save does not prompt again")
-
-    coordinator.recover(item)
-    checkEqual(
-      OpenCodeKeyStore.saveResult("replacement-3", backend: backend, coordinator: coordinator),
       .success,
-      "explicit recovery allows save retry")
-    checkEqual(backend.counts.update, 2, "recovered save updates existing item")
-    checkEqual(backend.counts.add, 0, "recovered save still updates in place")
-    checkEqual(backend.data(for: item), Data("replacement-3".utf8), "existing item updated in place")
+      "a save never prompts, so the next one simply runs")
+    checkEqual(backend.counts.update, 2, "the next save updates existing item")
+    checkEqual(backend.counts.add, 0, "the next save still updates in place")
+    checkEqual(backend.data(for: item), Data("replacement-2".utf8), "existing item updated in place")
   }
 
-  private static func testDeleteDeniedPreservesExistingItemAndBlocksRetry() {
+  private static func testDeleteDeniedPreservesExistingItemAndCanRunAgain() {
     let backend = FakeKeychainBackend()
     let coordinator = KeychainAccessCoordinator()
     let item = OpenCodeKeyStore.item
@@ -584,16 +593,9 @@ struct KeychainAccessTests {
     checkEqual(backend.data(for: item), existing, "cancelled delete preserves existing credential")
     checkEqual(
       OpenCodeKeyStore.removeResult(backend: backend, coordinator: coordinator),
-      .failed(.userCanceled),
-      "repeated delete is suppressed after cancellation")
-    checkEqual(backend.counts.delete, 1, "suppressed delete does not prompt again")
-
-    coordinator.recover(item)
-    checkEqual(
-      OpenCodeKeyStore.removeResult(backend: backend, coordinator: coordinator),
       .success,
-      "explicit recovery allows delete")
-    checkEqual(backend.data(for: item), nil, "recovered delete removes item")
+      "a delete never prompts, so the next one simply runs")
+    checkEqual(backend.data(for: item), nil, "the next delete removes item")
   }
 
   private static func testConcurrentIdenticalReadsCoalesceWithoutPersistentCache() {
@@ -742,6 +744,69 @@ struct KeychainAccessTests {
     checkEqual(backend.counts.read, 2, "decode failure did not create a prompt gate")
     coordinator.recover(item)
     checkEqual(coordinator.lastError(for: item), nil, "explicit recovery clears recorded decode failure")
+  }
+
+  private static func testLoginOfAnOlderBuildNeverPromptsByItself() {
+    let (backend, coordinator) = (FakeKeychainBackend(), KeychainAccessCoordinator())
+    let item = OpenCodeKeyStore.item
+    backend.seedFromOtherBuild(Data("old-key".utf8), for: item)
+    for _ in 0..<5 {
+      checkEqual(
+        OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator),
+        .failed(.interactionNotAllowed), "a locked login reports that it is locked")
+    }
+    checkEqual(backend.prompts, 0, "background reads never prompt")
+    checkEqual(
+      OpenCodeKeyStore.removeResult(backend: backend, coordinator: coordinator), .success,
+      "a locked login can be removed")
+    checkEqual(backend.data(for: item), nil, "the locked login is gone")
+    checkEqual(backend.prompts, 0, "removing never prompts")
+    checkEqual(
+      OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator), .notFound,
+      "removing clears the lock state")
+  }
+
+  private static func testUnlockAsksOnceAndKeepsTheLoginReadable() {
+    let (backend, coordinator) = (FakeKeychainBackend(), KeychainAccessCoordinator())
+    let item = OpenCodeKeyStore.item
+    backend.seedFromOtherBuild(Data("old-key".utf8), for: item)
+    backend.userAnswer = KeychainOSStatus.userCanceled
+    coordinator.recover(item)
+    _ = OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator)
+    checkEqual(backend.prompts, 0, "recovery without a failed read grants no prompt")
+
+    coordinator.recover(item)
+    for _ in 0..<3 {
+      checkEqual(
+        OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator),
+        .failed(.userCanceled), "a refused prompt is reported")
+    }
+    checkEqual(backend.prompts, 1, "one press of the button is one prompt")
+    checkEqual(backend.data(for: item), Data("old-key".utf8), "a refused prompt keeps the login")
+
+    backend.userAnswer = KeychainOSStatus.success
+    coordinator.recover(item)
+    for _ in 0..<3 {
+      checkEqual(
+        OpenCodeKeyStore.loadResult(backend: backend, coordinator: coordinator),
+        .found("old-key"), "an unlocked login stays readable")
+    }
+    checkEqual(backend.prompts, 2, "after unlocking, reads need no prompt")
+  }
+
+  private static func testSigningInAgainReplacesALockedLogin() {
+    let (backend, coordinator) = (FakeKeychainBackend(), KeychainAccessCoordinator())
+    let store = ChatGPTKeychainStore(backend: backend, coordinator: coordinator)
+    let id = "profile-fixture-locked"
+    backend.seedFromOtherBuild(Data("old".utf8), for: ChatGPTKeychainStore.item(profileID: id))
+    _ = store.loadTokensResult(profileID: id)
+    let fresh = SIWCTokenBundle(accessToken: "fresh-fixture")
+    checkEqual(store.saveTokensResult(fresh, profileID: id), .success, "a new login is saved")
+    checkEqual(
+      store.loadTokensResult(profileID: id), .found(fresh),
+      "and can be read back, which updating the old item would not allow")
+    checkEqual(backend.counts.update, 0, "a locked item is replaced, not updated")
+    checkEqual(backend.prompts, 0, "signing in again never prompts")
   }
 
   private static func testPendingCleanupPreferenceDataRoundTrips() {

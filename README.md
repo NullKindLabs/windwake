@@ -69,7 +69,7 @@ Windwake (formerly Openfall) opens your apps and sites, reads window controls th
 <td width="50%" valign="top">
 
 ### Firm limits in code
-- Paying always asks; sending, deleting and running ask unless your request said so
+- Paying always asks; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
 - Password fields (`AXSecureTextField`), password managers, terminals and System Settings are **off limits**
 - Policy rules live in `AgentPolicy`, not in the model prompt
 - Untrusted page text is separated inside `SCREEN … (end of SCREEN)`

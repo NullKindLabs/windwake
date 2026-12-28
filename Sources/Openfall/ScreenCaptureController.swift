@@ -12,6 +12,7 @@ import OpenfallCore
 @MainActor @Observable final class ScreenCaptureController: VisualCaptureHook {
   private static let policyKey = "windwake.capture.policy.v1"
   private static let persistentConsentKey = "windwake.capture.persistentConsent.v1"
+  private static let alwaysSharesKey = "windwake.capture.alwaysSharesWith.v1"
 
   var policy: CapturePolicy {
     didSet {
@@ -151,6 +152,12 @@ import OpenfallCore
   private(set) var lastError: String?
   private(set) var consentSummary: String = "Remote visual upload off"
   var showsReplaySheet = false
+  /// The one AI account that gets pictures of the screen without a question, or nil to ask. It holds
+  /// for every app, model and mode of that account; another account has to be allowed anew. What is
+  /// excluded, and anything with a password field, is still never sent.
+  private(set) var alwaysSharesWith: String? {
+    didSet { defaults.set(alwaysSharesWith, forKey: Self.alwaysSharesKey) }
+  }
 
   @ObservationIgnored let consentStore = VisualConsentStore()
   @ObservationIgnored let replayStore: ScreenReplayStore
@@ -191,6 +198,7 @@ import OpenfallCore
     self.replayStore = replayStore
     self.defaults = defaults
     self.policy = Self.loadPolicy(defaults: defaults)
+    self.alwaysSharesWith = defaults.string(forKey: Self.alwaysSharesKey)
     self.permissionGranted = ScreenCaptureService.preflightPermission()
     self.replays = replayStore.list()
     if let restored = Self.loadPersistedPersistentConsent(policy: policy, defaults: defaults) {
@@ -702,7 +710,47 @@ import OpenfallCore
     clearPendingConsent(notifyDismissed: true)
   }
 
+  /// True when `selection`, or else the chosen model's account, gets pictures without a question.
+  func alwaysShares(with selection: ModelSelection? = nil) -> Bool {
+    guard let account = (selection ?? currentSelection())?.account else { return false }
+    return alwaysSharesWith == account.profileKey
+  }
+
+  /// "Always allow", from the prompt or from Settings. Also answers a prompt that is waiting.
+  @discardableResult
+  func setAlwaysShares(_ isOn: Bool) -> Bool {
+    guard isOn else {
+      if alwaysSharesWith != nil { revokeAllConsent() }
+      return true
+    }
+    guard let selection = currentSelection() else {
+      lastError = "Choose an AI model first."
+      return false
+    }
+    alwaysSharesWith = selection.account.profileKey
+    lastError = nil
+    if selection.model.isVerified, selection.model.capabilities.supportsImageInput,
+      policy.mode.usesScreenCapture
+    {
+      grantConsentForCurrentProviderModel()
+    }
+    return true
+  }
+
+  /// Consent records belong to one model. The user's "always" does not, so it is renewed here,
+  /// right before consent is looked at.
+  private func renewAlwaysShare(for selection: ModelSelection?) {
+    guard let selection, alwaysShares(with: selection), policy.mode.usesScreenCapture,
+      selection.model.isVerified, selection.model.capabilities.supportsImageInput,
+      !consentStore.matchesTaskOrProvider(
+        selection: selection, taskID: nil, targetScopeKey: policy.target.scopeKey)
+    else { return }
+    consentStore.grantForProvider(selection: selection)
+    refreshConsentSummary()
+  }
+
   func revokeAllConsent() {
+    if alwaysSharesWith != nil { alwaysSharesWith = nil }
     consentGeneration &+= 1
     stateGeneration &+= 1
     visualConsentPromptTracker.resetAll()
@@ -723,6 +771,7 @@ import OpenfallCore
     let prior = consentStore.current()
     let affectedConsent = prior?.account == account
     let affectedPending = pendingConsentSelection?.account == account
+    if alwaysSharesWith == account.profileKey { alwaysSharesWith = nil }
     consentStore.revokeAccount(account)
     if affectedConsent || affectedPending || lastAuthorizedConsumedOnce {
       visualConsentPromptTracker.resetAll()
@@ -1836,6 +1885,7 @@ import OpenfallCore
 
     _ = expireConsentIfSelectionChanged(selection: selection)
     _ = expireConsentIfPolicyChanged(policySnapshot)
+    renewAlwaysShare(for: selection)
     let planningScopeKey = currentTarget.scopeKey ?? policySnapshot.target.scopeKey
     let hasVision = selection.map { $0.model.isVerified && $0.model.capabilities.supportsImageInput } ?? false
     let expectedSource: CaptureFrameSource? = {

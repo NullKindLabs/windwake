@@ -170,9 +170,18 @@ struct CaptureSettingsSection: View {
           Text("Used only in Screenshot, Live, or Adaptive mode. Audio is never captured.")
         }
 
+        Toggle(
+          isOn: Binding(
+            get: { capture.alwaysShares() }, set: { capture.setAlwaysShares($0) })
+        ) {
+          Text("Send pictures to \(providers.provider.shortName) without asking")
+          Text("Every app and model of this account. Never password fields, password managers, terminals or what you exclude below.")
+        }
+        .disabled(providers.activeSelection == nil)
+
         targetControls
         exclusionControls
-        remoteConsentControls
+        DisclosureGroup("Allow only some apps, or only for now") { remoteConsentControls }
         replayControls
         localVsSampledDisclosure
       } else {
@@ -397,7 +406,7 @@ struct CaptureSettingsSection: View {
         .controlSize(.small)
         .disabled(!capture.permissionGranted)
       }
-      Text("Sampled still frames are sent only after explicit approval for the checked scope. Local only is the default; each preview offers Local only, Ask each time, Session, and Persistent choices.")
+      Text("Sampled still frames are sent only after explicit approval for the checked scope. Each preview offers Not now, Just this once, and Always allow; More choices has the narrower ones.")
         .font(Look.ours(11))
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -750,6 +759,7 @@ struct VisualConsentSheet: View {
   @State private var boundRequestID: UUID?
   @State private var selectedSessionAppKeys: Set<String> = []
   @State private var didInitializeSessionSelection = false
+  @State private var showsMore = false
 
   private var effectiveSelection: ModelSelection? {
     capture.pendingConsentSelection ?? selection
@@ -826,8 +836,15 @@ struct VisualConsentSheet: View {
               .foregroundStyle(Look.amber)
               .fixedSize(horizontal: false, vertical: true)
           }
-          approvalSelectionSection
-          privacyDisclosure
+          DisclosureGroup("More choices", isExpanded: $showsMore) {
+            VStack(alignment: .leading, spacing: 12) {
+              approvalSelectionSection
+              narrowerButtons
+              privacyDisclosure
+            }
+            .padding(.top, 8)
+          }
+          .font(Look.ours(12, .medium))
           if let error = capture.lastError, !error.isEmpty {
             Text(error)
               .font(Look.ours(11.5))
@@ -874,7 +891,9 @@ struct VisualConsentSheet: View {
 
   private var header: some View {
     HStack(spacing: 12) {
-      Label("Send captured image?", systemImage: "viewfinder")
+      Label(
+        "Let \(effectiveSelection?.provider.shortName ?? "the AI") see \(capture.pendingPreviewFrame?.targetAppName ?? "this window")?",
+        systemImage: "viewfinder")
         .font(Look.ours(16, .semibold))
         .foregroundStyle(Look.ink)
       Spacer(minLength: 8)
@@ -1005,7 +1024,7 @@ struct VisualConsentSheet: View {
   private var footer: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text(
-        "Local only keeps this capture on this Mac. Ask each time sends only this preview and asks again next time. Session shares checked apps until this session ends. Persistent shares only checked apps across tasks and sessions for this provider, account, model, mode, and target until you revoke it."
+        "Always allow stops asking for this account, in every app. Password fields, password managers, terminals and excluded apps are never sent. Turn it off in Settings → Screen."
       )
       .font(Look.ours(10.5))
       .foregroundStyle(.secondary)
@@ -1027,21 +1046,40 @@ struct VisualConsentSheet: View {
     if includeLeadingSpacer {
       Spacer(minLength: 0)
     }
-    Button("Local only") {
+    Button("Not now") {
       denyOnce()
     }
     .buttonStyle(WordButton())
     .keyboardShortcut(.cancelAction)
-    .accessibilityHint("Keeps this capture on this Mac and sends nothing.")
-    Button("Ask each time") {
+    .accessibilityHint("Sends nothing. The task goes on with what your apps say in words.")
+    Button("Just this once") {
       resolve {
         capture.grantConsentOnceForPendingFrame()
       }
     }
-    .buttonStyle(WordButton(isMain: true))
+    .buttonStyle(WordButton())
     .keyboardShortcut(.defaultAction)
     .disabled(effectiveSelection == nil || !capture.canGrantOnceForPendingFrame)
-    .accessibilityHint("Sends only this previewed frame, then asks again next time.")
+    .accessibilityHint("Sends only this picture, then asks again next time.")
+    Button("Always allow") {
+      resolve {
+        capture.setAlwaysShares(true)
+      }
+    }
+    .buttonStyle(WordButton(isMain: true))
+    .disabled(!supportsVisualGrant)
+    .accessibilityHint("Stops asking for this account. Excluded and sensitive apps are never sent.")
+  }
+
+  /// For those who want less than "always": the checked apps, this session, or this task.
+  @ViewBuilder private var narrowerButtons: some View {
+    Button("Allow for this task") {
+      resolve {
+        capture.grantConsentForCurrentTask()
+      }
+    }
+    .buttonStyle(WordButton())
+    .disabled(effectiveSelection == nil || !capture.canGrantForCurrentTask)
     if capture.activeSessionID != nil {
       Button("Allow for this session") {
         let approvedApps = chosenSessionApps
@@ -1074,13 +1112,6 @@ struct VisualConsentSheet: View {
     .buttonStyle(WordButton())
     .disabled(!canGrantPersistent)
     .accessibilityHint("Persists sharing for only the checked apps, scoped to this provider, account, model, observation mode, and capture target. Revocable at any time; excluded apps stay blocked.")
-    Button("Allow for this task") {
-      resolve {
-        capture.grantConsentForCurrentTask()
-      }
-    }
-    .buttonStyle(WordButton())
-    .disabled(effectiveSelection == nil || !capture.canGrantForCurrentTask)
   }
 
   private func initializeSessionSelectionIfNeeded() {

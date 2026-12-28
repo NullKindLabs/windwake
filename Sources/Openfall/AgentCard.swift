@@ -424,10 +424,28 @@ struct AgentCard: View {
       .accessibilityLabel(approvalSpokenLabel(details))
 
       HStack(spacing: 8) {
-        Text("Nothing runs until you choose")
-          .font(Look.ours(11))
-          .foregroundStyle(Look.quiet)
+        if let offer = loop.approvalOffer, offer.approval.kind != .paying {
+          let what = offer.approval.kind.title
+          let label = offer.canLast ? "Always allow \(what)" : "Allow \(what) for this task"
+          Button(label) {
+            guard case .confirming = loop.state else { return }
+            loop.allow(offer.canLast ? .always : .task)
+          }
+          .buttonStyle(.plain)
+          .font(Look.ours(12, .medium))
+          .foregroundStyle(Look.falls)
           .lineLimit(1)
+          .truncationMode(.tail)
+          .help(
+            offer.canLast
+              ? "Stops asking about \(what) in \(offer.approval.app). Undo it in Settings → Permissions."
+              : "Stops asking about \(what) in \(offer.approval.app) until this task ends.")
+          .accessibilityHint(
+            offer.canLast
+              ? "Performs this step, and stops asking about \(what) in \(offer.approval.app)."
+              : "Performs this step, and stops asking about \(what) until this task ends.")
+          .testButton("Agent Always Allow")
+        }
         Spacer(minLength: 6)
         Button("Don’t allow") {
           guard case .confirming = loop.state else { return }
