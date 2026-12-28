@@ -59,6 +59,7 @@ struct VoiceIncrementalTests {
     testTrackerBoundedAndContinuation()
     testTrackerCorrectionsRetractionsAndSafety()
     testTrackerPauseProfilesAndHistory()
+    testSemanticBoundaryClausesWithoutSilence()
 
     if failures > 0 {
       print("\(failures) voice incremental check(s) failed")
@@ -914,5 +915,211 @@ struct VoiceIncrementalTests {
       repeatedFinal.final?.duplicateSuppressed == true,
       "absorbed history suppresses cross-tracker duplicate final"
     )
+  }
+
+  // MARK: - Semantic boundary clauses without silence
+
+  static func testSemanticBoundaryClausesWithoutSilence() {
+    // Progressive consistent partials with no punctuation and zero trailing silence emit each
+    // complete safe clause at its semantic boundary before speech ends.
+    var tracker = SpeechIncrementalTracker()
+    let id = UUID()
+    let first = tracker.ingestPartial("Open Calculator", utteranceID: id, revision: 1)
+    check(first.stableClauses.isEmpty, "semantic: single hypothesis not stable")
+    let second = tracker.ingestPartial(
+      "Open Calculator and then open Notes", utteranceID: id, revision: 2
+    )
+    check(
+      second.stableClauses.map(\.text) == ["Open Calculator"],
+      "semantic: first clause emitted without silence",
+      "clauses=\(second.stableClauses.map(\.text))"
+    )
+    let firstClause = second.stableClauses.first
+    check(
+      firstClause?.safety == .safe && firstClause?.isSafeToAct == true,
+      "semantic: first clause safe to act"
+    )
+    check(
+      firstClause?.isFinal == false && firstClause?.isCorrection == false,
+      "semantic: first clause mid-speech flags"
+    )
+    check(
+      second.display?.committedPrefix == "Open Calculator",
+      "semantic: committed prefix after first clause"
+    )
+    check(
+      second.display?.liveTail == "and then open Notes",
+      "semantic: live tail after first clause"
+    )
+
+    let third = tracker.ingestPartial(
+      "Open Calculator and then open Notes and then open Safari", utteranceID: id, revision: 3
+    )
+    check(
+      third.stableClauses.map(\.text) == ["and then open Notes"],
+      "semantic: second clause emitted at next boundary",
+      "clauses=\(third.stableClauses.map(\.text))"
+    )
+    let secondClause = third.stableClauses.first
+    check(
+      secondClause?.isSafeToAct == true && secondClause?.isFinal == false,
+      "semantic: second clause safe mid-speech"
+    )
+    check(
+      third.display?.liveTail == "and then open Safari",
+      "semantic: third clause remains live tail until agreed",
+      "tail=\(third.display?.liveTail ?? "nil")"
+    )
+
+    // The last clause also settles once the complete hypothesis is consistent (no silence).
+    let fourth = tracker.ingestPartial(
+      "Open Calculator and then open Notes and then open Safari", utteranceID: id, revision: 4
+    )
+    check(
+      fourth.stableClauses.map(\.text) == ["and then open Safari"],
+      "semantic: tail clause emitted from consistent partial",
+      "clauses=\(fourth.stableClauses.map(\.text))"
+    )
+    let thirdClause = fourth.stableClauses.first
+    check(
+      thirdClause?.isSafeToAct == true && thirdClause?.isFinal == false,
+      "semantic: tail clause safe mid-speech"
+    )
+    let clauses = [firstClause, secondClause, thirdClause].compactMap { $0 }
+    check(
+      clauses.map(\.sequenceIndex) == [0, 1, 2],
+      "semantic: ordered sequence indices",
+      "indices=\(clauses.map(\.sequenceIndex))"
+    )
+    check(
+      clauses.allSatisfy {
+        $0.utteranceID == id && !$0.isFinal && !$0.isCorrection && $0.safety == .safe
+      },
+      "semantic: clauses remain ordered safe mid-speech"
+    )
+
+    let repeated = tracker.ingestPartial(
+      "Open Calculator and then open Notes and then open Safari", utteranceID: id, revision: 5
+    )
+    check(repeated.stableClauses.isEmpty, "semantic: repeated full partial does not duplicate clauses")
+    let final = tracker.ingestFinal(
+      "Open Calculator and then open Notes and then open Safari", utteranceID: id, timestampSeconds: 900
+    )
+    check(final.final?.duplicateSuppressed == true, "semantic: final dedups emitted clauses")
+    check(
+      final.final?.emittedClauseIDs == clauses.map(\.id),
+      "semantic: final preserves ordered clause IDs"
+    )
+    check(final.stableClauses.isEmpty, "semantic: final emits no duplicate clauses")
+    check(
+      final.final?.uncommittedTail.isEmpty == true,
+      "semantic: final tail empty after all clauses emitted"
+    )
+
+    // A full consistent hypothesis can emit every semantic clause in one partial pass.
+    var burst = SpeechIncrementalTracker()
+    let burstID = UUID()
+    let full = "Open Calculator and then open Notes and then open Safari"
+    _ = burst.ingestPartial(full, utteranceID: burstID, revision: 1)
+    let burstSecond = burst.ingestPartial(full, utteranceID: burstID, revision: 2)
+    check(
+      burstSecond.stableClauses.map(\.text)
+        == ["Open Calculator", "and then open Notes", "and then open Safari"],
+      "semantic: consistent full partial emits all ordered clauses",
+      "clauses=\(burstSecond.stableClauses.map(\.text))"
+    )
+    check(
+      burstSecond.stableClauses.map(\.sequenceIndex) == [0, 1, 2],
+      "semantic: burst clauses ordered"
+    )
+
+    // If the tail has not been repeated yet, the final pass emits only the uncommitted tail.
+    var tailTracker = SpeechIncrementalTracker()
+    let tailID = UUID()
+    _ = tailTracker.ingestPartial("Open Calculator", utteranceID: tailID, revision: 1)
+    _ = tailTracker.ingestPartial(
+      "Open Calculator and then open Notes", utteranceID: tailID, revision: 2
+    )
+    let tailFinal = tailTracker.ingestFinal(
+      "Open Calculator and then open Notes and then open Safari", utteranceID: tailID,
+      timestampSeconds: 910
+    )
+    check(tailFinal.final?.duplicateSuppressed == false, "semantic: final tail not duplicate")
+    check(
+      tailFinal.stableClauses.map(\.text) == ["and then open Notes and then open Safari"],
+      "semantic: final emits uncommitted tail only",
+      "clauses=\(tailFinal.stableClauses.map(\.text))"
+    )
+    check(tailFinal.final?.emittedClauseIDs.count == 1, "semantic: tail final references emitted clause")
+    check(tailFinal.stableClauses.first?.sequenceIndex == 1, "semantic: tail final continues sequence order")
+    check(tailFinal.stableClauses.first?.isFinal == true, "semantic: tail final marked final")
+
+    // Risky continuations never emit a safe prefix or safe clause without silence.
+    var risky = SpeechIncrementalTracker()
+    let riskyID = UUID()
+    let risky1 = risky.ingestPartial("Open Notes and then delete all", utteranceID: riskyID, revision: 1)
+    check(risky1.stableClauses.isEmpty, "semantic: risky single hypothesis not stable")
+    let risky2 = risky.ingestPartial("Open Notes and then delete all", utteranceID: riskyID, revision: 2)
+    check(
+      risky2.stableClauses.isEmpty,
+      "semantic: risky continuation emits no stable clause without silence"
+    )
+    var riskyPunct = SpeechIncrementalTracker()
+    let riskyPunctID = UUID()
+    _ = riskyPunct.ingestPartial("Open Notes. Delete all.", utteranceID: riskyPunctID, revision: 1)
+    let riskyPunct2 = riskyPunct.ingestPartial(
+      "Open Notes. Delete all.", utteranceID: riskyPunctID, revision: 2
+    )
+    check(
+      !riskyPunct2.stableClauses.contains { $0.isSafeToAct },
+      "semantic: risky multi-clause emits no safe clause"
+    )
+
+    // Corrections and spelling fragments are deferred rather than committed as safe clauses.
+    var correction = SpeechIncrementalTracker()
+    let correctionID = UUID()
+    _ = correction.ingestPartial("Open Safari actually open Notes", utteranceID: correctionID, revision: 1)
+    let correction2 = correction.ingestPartial(
+      "Open Safari actually open Notes", utteranceID: correctionID, revision: 2
+    )
+    check(correction2.stableClauses.isEmpty, "semantic: correction language defers stable clauses")
+    _ = correction.ingestPartial(
+      "Open Safari, wait no, open Notes", utteranceID: correctionID, revision: 3, trailingSilenceSeconds: 0.5
+    )
+    let correction3 = correction.ingestPartial(
+      "Open Safari, wait no, open Notes", utteranceID: correctionID, revision: 4, trailingSilenceSeconds: 0.5
+    )
+    check(
+      !correction3.stableClauses.contains { $0.isSafeToAct },
+      "semantic: explicit correction never emits safe prefix"
+    )
+
+    var spelling = SpeechIncrementalTracker()
+    let spellingID = UUID()
+    _ = spelling.ingestPartial("Devansh. D-E-V-A-N-S-H.", utteranceID: spellingID, revision: 1)
+    let spelling2 = spelling.ingestPartial(
+      "Devansh. D-E-V-A-N-S-H.", utteranceID: spellingID, revision: 2
+    )
+    check(spelling2.stableClauses.isEmpty, "semantic: spelling fragments not emitted mid-speech")
+    var spellingPrefix = SpeechIncrementalTracker()
+    let spellingPrefixID = UUID()
+    let spellingPhrase = "Search for Devansh. D-E-V-A-N-S-H. And then open Notes."
+    _ = spellingPrefix.ingestPartial(spellingPhrase, utteranceID: spellingPrefixID, revision: 1)
+    let spellingPrefix2 = spellingPrefix.ingestPartial(
+      spellingPhrase, utteranceID: spellingPrefixID, revision: 2
+    )
+    check(
+      spellingPrefix2.stableClauses.isEmpty,
+      "semantic: hypothesis containing a spelling fragment defers earlier clauses"
+    )
+    var lone = SpeechIncrementalTracker()
+    let loneID = UUID()
+    _ = lone.ingestPartial(
+      "Devansh", utteranceID: loneID, revision: 1, trailingSilenceSeconds: 0.5
+    )
+    let lone2 = lone.ingestPartial(
+      "Devansh", utteranceID: loneID, revision: 2, trailingSilenceSeconds: 0.5
+    )
+    check(lone2.stableClauses.isEmpty, "semantic: lone name not emitted mid-speech")
   }
 }

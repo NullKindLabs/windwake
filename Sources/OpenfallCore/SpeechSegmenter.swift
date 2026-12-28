@@ -1313,7 +1313,8 @@ public struct SpeechIncrementalTracker: Sendable {
         !Self.endsWithHardPunctuation(lastCommitted.clause.text)
       {
         // Speaker continued the previously emitted unpunctuated clause (e.g. "Open Notes" + "and delete all").
-        // Wait for agreement before replacing, or emit revised combined clause immediately if risky/negated.
+        // A strong semantic connector ("and then", "then", or "and <command>") starts a new
+        // clause instead of revising the previous one, unless the continuation is risky/negated.
         let combinedSafety = SpeechClauseSafetyClassifier.classify(
           stitched,
           isUncertain: isUncertain,
@@ -1321,42 +1322,48 @@ public struct SpeechIncrementalTracker: Sendable {
           isRetracted: false,
           maxCharacters: config.maxClauseCharacters
         )
-        let shouldReviseNow: Bool
-        if case .risky = combinedSafety { shouldReviseNow = true }
-        else { shouldReviseNow = wordAgreementCount >= config.requiredAgreement }
-        if shouldReviseNow {
-          let revised = makeClause(
+        let remainderWords = Array(workingWords.dropFirst(committedWords.count))
+        let isSemanticContinuation = Self.startsWithSemanticBoundary(remainderWords)
+        let isRiskyContinuation: Bool
+        if case .risky = combinedSafety { isRiskyContinuation = true } else { isRiskyContinuation = false }
+        if !isSemanticContinuation || isRiskyContinuation {
+          // Wait for agreement before replacing, or emit revised combined clause immediately if
+          // risky/negated.
+          let shouldReviseNow = isRiskyContinuation || wordAgreementCount >= config.requiredAgreement
+          if shouldReviseNow {
+            let revised = makeClause(
+              utteranceID: utteranceID,
+              text: stitched,
+              rawText: cleaned,
+              isUncertain: isUncertain,
+              isFinal: false,
+              isCorrection: true,
+              replacesClauseID: lastCommitted.clause.id,
+              isRetracted: false,
+              modelID: modelID,
+              usedFallback: usedFallback,
+              agreementCount: wordAgreementCount,
+              confidenceNote: "Revised to include continuation."
+            )
+            committedClauses[committedClauses.count - 1] = CommittedClause(clause: revised, words: workingWords)
+            emittedNow.append(revised)
+          }
+          let prefix = committedPrefixString()
+          let tail = remainingTail(in: stitched, committedWords: committedWordsArray())
+          let display = makeBoundedDisplay(
             utteranceID: utteranceID,
-            text: stitched,
-            rawText: cleaned,
+            revision: revision,
+            fullText: stitched,
+            committedPrefix: prefix,
+            liveTail: tail,
+            audioBounded: isBoundedWindow,
             isUncertain: isUncertain,
-            isFinal: false,
-            isCorrection: true,
-            replacesClauseID: lastCommitted.clause.id,
-            isRetracted: false,
             modelID: modelID,
             usedFallback: usedFallback,
-            agreementCount: wordAgreementCount,
-            confidenceNote: "Revised to include continuation."
+            elapsedMs: elapsedMs
           )
-          committedClauses[committedClauses.count - 1] = CommittedClause(clause: revised, words: workingWords)
-          emittedNow.append(revised)
+          return SpeechPartialOutcome(display: display, stableClauses: emittedNow, ignoredStale: false)
         }
-        let prefix = committedPrefixString()
-        let tail = remainingTail(in: stitched, committedWords: committedWordsArray())
-        let display = makeBoundedDisplay(
-          utteranceID: utteranceID,
-          revision: revision,
-          fullText: stitched,
-          committedPrefix: prefix,
-          liveTail: tail,
-          audioBounded: isBoundedWindow,
-          isUncertain: isUncertain,
-          modelID: modelID,
-          usedFallback: usedFallback,
-          elapsedMs: elapsedMs
-        )
-        return SpeechPartialOutcome(display: display, stableClauses: emittedNow, ignoredStale: false)
       }
 
       // Check for ASR backtrack revision of an already-committed clause prefix.
@@ -1402,8 +1409,24 @@ public struct SpeechIncrementalTracker: Sendable {
     }
 
     // 4. Low-latency LocalAgreement complete clause detection while speech continues.
-    if !repeatsRecentFinal && wordAgreementCount >= config.requiredAgreement {
+    // Semantic boundaries ("and then", "then", comma/punctuation connectors) settle completed
+    // clauses without waiting for silence, while risky, corrective, and spelling-fragment
+    // hypotheses are deferred to the final pass or review.
+    if !repeatsRecentFinal && wordAgreementCount >= config.requiredAgreement
+      && !Self.containsCorrectionLanguage(stitched)
+      && !Self.isSpellingOrLoneFragment(stitched)
+      && !SpokenRequest.isTakenBack(stitched)
+    {
       let segments = Self.splitCompleteClauses(in: stitched)
+      let fullSafety = SpeechClauseSafetyClassifier.classify(
+        stitched,
+        isUncertain: isUncertain,
+        isFinal: false,
+        isRetracted: false,
+        maxCharacters: config.maxClauseCharacters
+      )
+      let settledBySilence = trailingSilenceSeconds >= pauseProfile.clausePause
+      let fullIsSafe = fullSafety == .safe && !isUncertain
       var consumedWords = committedWordsArray().count
       let agreedLimit = commonPrefix
       var runningWords = 0
@@ -1415,6 +1438,7 @@ public struct SpeechIncrementalTracker: Sendable {
         defer { runningWords = segEnd }
         guard segEnd > consumedWords else { continue }
         let hasFollowingSegment = index + 1 < segments.count
+        let isLastSegment = !hasFollowingSegment
         let nextStartsContinuation = hasFollowingSegment
           && Self.startsWithContinuation(segments[index + 1].text)
 
@@ -1434,6 +1458,8 @@ public struct SpeechIncrementalTracker: Sendable {
         guard candidateWords.count >= config.minClauseWords
           || (segment.hasHardPunctuation && candidateWords.count >= 1)
         else { break segmentsLoop }
+        // Never stabilize bare names, lone words, or spelled-out fragments mid-speech.
+        guard !Self.isSpellingOrLoneFragment(candidateText) else { break segmentsLoop }
 
         let candidateSafety = SpeechClauseSafetyClassifier.classify(
           candidateText,
@@ -1442,33 +1468,34 @@ public struct SpeechIncrementalTracker: Sendable {
           isRetracted: false,
           maxCharacters: config.maxClauseCharacters
         )
-        if nextStartsContinuation {
-          // A safe, complete prefix before a connector ("Open Brave. Then open Notes." or
-          // "Open Brave, then open Notes.") may stabilize while the continuation is still live.
-          // Keep the risk/retraction guard: only allow this when both the prefix and the full
-          // joined hypothesis are safe and no retraction/correction marker is present.
-          let combinedSafety = SpeechClauseSafetyClassifier.classify(
-            stitched,
-            isUncertain: isUncertain,
-            isFinal: false,
-            isRetracted: false,
-            maxCharacters: config.maxClauseCharacters
-          )
-          guard candidateSafety == .safe, combinedSafety == .safe,
-            !SpokenRequest.isTakenBack(stitched),
-            Self.extractSelfCorrection(in: stitched) == nil
-          else { break segmentsLoop }
+        let isSemanticTailCandidate = isLastSegment && segments.count > 1
+          && segEnd == workingWords.count && segEnd <= agreedLimit
+        let canEmitByBoundary = segment.hasHardPunctuation
+          && (hasFollowingSegment || settledBySilence || isSemanticTailCandidate)
+        let canEmitByPause = isLastSegment && settledBySilence
+        let canEmitBySemanticTail = isSemanticTailCandidate && !settledBySilence
+        guard
+          (canEmitByBoundary || canEmitByPause || canEmitBySemanticTail)
+            && segEnd <= agreedLimit
+        else { break segmentsLoop }
+
+        if hasFollowingSegment {
+          if nextStartsContinuation {
+            // A safe, complete prefix before a connector ("Open Brave. Then open Notes." or
+            // "Open Brave, then open Notes.") may stabilize while the continuation is still live.
+            // Keep the risk/retraction guard: only allow this when both the prefix and the full
+            // joined hypothesis are safe and no retraction/correction marker is present.
+            guard candidateSafety == .safe, fullIsSafe else { break segmentsLoop }
+          } else if candidateSafety == .safe, !fullIsSafe {
+            // Do not promote a safe prefix when the live remainder is risky or uncertain.
+            break segmentsLoop
+          }
         }
 
-        let isPunctuatedComplete = segment.hasHardPunctuation
-        let canEmitByPunctuation = isPunctuatedComplete
-          && (hasFollowingSegment || trailingSilenceSeconds >= pauseProfile.clausePause)
-          && segEnd <= agreedLimit
-        let canEmitByPause = !isPunctuatedComplete
-          && !hasFollowingSegment
-          && trailingSilenceSeconds >= pauseProfile.clausePause
-          && segEnd <= agreedLimit
-        guard canEmitByPunctuation || canEmitByPause else { break segmentsLoop }
+        let emittedWithoutSilence = !settledBySilence
+        if emittedWithoutSilence {
+          guard fullIsSafe, candidateSafety == .safe, !isUncertain else { break segmentsLoop }
+        }
 
         switch candidateSafety {
         case .incomplete, .nothing:
@@ -1479,6 +1506,14 @@ public struct SpeechIncrementalTracker: Sendable {
           break
         }
 
+        let confidenceNote: String
+        if canEmitByPause && !segment.hasHardPunctuation {
+          confidenceNote = "Pause-bounded clause stabilized."
+        } else if canEmitBySemanticTail && !segment.hasHardPunctuation {
+          confidenceNote = "Semantic boundary clause stabilized."
+        } else {
+          confidenceNote = "Punctuated clause stabilized."
+        }
         let clause = makeClause(
           utteranceID: utteranceID,
           text: candidateText,
@@ -1491,9 +1526,7 @@ public struct SpeechIncrementalTracker: Sendable {
           modelID: modelID,
           usedFallback: usedFallback,
           agreementCount: wordAgreementCount,
-          confidenceNote: canEmitByPunctuation
-            ? "Punctuated clause stabilized."
-            : "Pause-bounded clause stabilized."
+          confidenceNote: confidenceNote
         )
         committedClauses.append(CommittedClause(clause: clause, words: candidateWords))
         emittedNow.append(clause)
@@ -1879,10 +1912,111 @@ public struct SpeechIncrementalTracker: Sendable {
     let hasHardPunctuation: Bool
   }
 
+  private struct WordToken {
+    let normalized: String
+    let raw: String
+    let start: String.Index
+    let end: String.Index
+  }
+
   /// Clause-introducing connectors that may follow a comma and start a new command.
   private static let commaClauseConnectors: Set<String> = ["then", "and", "also", "but", "so"]
 
-  private static func splitCompleteClauses(in text: String) -> [SplitClause] {
+  /// Action/request openers that let a bare "and" act as a semantic clause boundary.
+  private static let semanticClauseStarterWords: Set<String> = [
+    "open", "launch", "start", "search", "google", "look", "go", "navigate", "switch", "click",
+    "press", "type", "write", "tell", "show", "find", "give", "summarize", "read", "play",
+    "create", "make", "send", "close", "stop", "dismiss", "scroll", "reload", "ask", "check",
+    "compare", "explain", "translate", "remind", "schedule", "turn", "set",
+  ]
+
+  private static let correctionMarkerTokens: Set<String> = [
+    "actually", "instead", "rather", "nope", "wait", "correction",
+  ]
+
+  private static let correctionMarkerPhrases: [String] = [
+    "wait no", "no wait", "i mean", "i meant", "scratch that", "change that",
+    "change that to", "make that", "never mind", "nevermind", "forget it", "cancel that",
+  ]
+
+  private static func wordTokens(in text: String) -> [WordToken] {
+    var tokens: [WordToken] = []
+    var index = text.startIndex
+    while index < text.endIndex {
+      let ch = text[index]
+      let isWordChar = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
+      if !isWordChar {
+        index = text.index(after: index)
+        continue
+      }
+      let start = index
+      while index < text.endIndex {
+        let next = text[index]
+        guard next.isLetter || next.isNumber || next == "'" || next == "’" else { break }
+        index = text.index(after: index)
+      }
+      let raw = String(text[start..<index])
+      tokens.append(
+        WordToken(
+          normalized: raw.lowercased().replacingOccurrences(of: "’", with: "'"),
+          raw: raw,
+          start: start,
+          end: index
+        )
+      )
+    }
+    return tokens
+  }
+
+  private static func startsWithSemanticBoundary(_ words: [String]) -> Bool {
+    guard let first = words.first else { return false }
+    if first == "then" { return true }
+    guard first == "and", words.count >= 2 else { return false }
+    let second = words[1]
+    if second == "then" || second == "also" { return true }
+    return semanticClauseStarterWords.contains(second)
+  }
+
+  private static func containsCorrectionLanguage(_ text: String) -> Bool {
+    let words = SpeechClauseSafetyClassifier.normalizedWords(text)
+    guard !words.isEmpty else { return false }
+    if words.contains(where: { correctionMarkerTokens.contains($0) }) { return true }
+    let phrase = words.joined(separator: " ")
+    return correctionMarkerPhrases.contains { marker in
+      phrase == marker || phrase.hasPrefix(marker + " ") || phrase.hasSuffix(" " + marker)
+        || phrase.contains(" " + marker + " ")
+    }
+  }
+
+  private static func isSpellingOrLoneFragment(_ text: String) -> Bool {
+    let words = SpeechClauseSafetyClassifier.normalizedWords(text)
+    guard !words.isEmpty else { return true }
+    if words.count == 1 || words.allSatisfy({ $0.count == 1 }) { return true }
+    var singleLetterRun = 0
+    var previousEnd: String.Index?
+    for token in wordTokens(in: text) {
+      let isSingleLetter = token.raw.count == 1 && token.raw.allSatisfy(\.isLetter)
+      guard isSingleLetter else {
+        singleLetterRun = 0
+        previousEnd = nil
+        continue
+      }
+      if let prevEnd = previousEnd {
+        let gap = text[prevEnd..<token.start]
+        let separatorOnly = !gap.isEmpty && gap.allSatisfy { ch in
+          ch.isWhitespace || ch == "-" || ch == "–" || ch == "—" || ch == "‑" || ch == "."
+        }
+        singleLetterRun = separatorOnly ? singleLetterRun + 1 : 1
+      } else {
+        singleLetterRun = 1
+      }
+      if singleLetterRun >= 2 { return true }
+      previousEnd = token.end
+    }
+    return false
+  }
+
+  private static func splitPunctuationAndCommaClauses(in text: String) -> [SplitClause] {
     var result: [SplitClause] = []
     var start = text.startIndex
     var index = text.startIndex
@@ -1934,6 +2068,65 @@ public struct SpeechIncrementalTracker: Sendable {
       let tail = String(text[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
       if !tail.isEmpty {
         result.append(SplitClause(text: tail, hasHardPunctuation: false))
+      }
+    }
+    return result
+  }
+
+  private static func splitSemanticConnectors(in text: String) -> [String] {
+    let tokens = wordTokens(in: text)
+    guard tokens.count >= 2 else { return [text] }
+    var pieces: [String] = []
+    var pieceStart = text.startIndex
+    var pieceStartToken = 0
+    var tokenIndex = 0
+    while tokenIndex < tokens.count {
+      let token = tokens[tokenIndex]
+      var consume = 0
+      if token.normalized == "and", tokenIndex + 1 < tokens.count,
+        tokens[tokenIndex + 1].normalized == "then"
+      {
+        consume = 2
+      } else if token.normalized == "then" {
+        consume = 1
+      } else if token.normalized == "and", tokenIndex + 1 < tokens.count,
+        tokens[tokenIndex + 1].normalized == "also"
+      {
+        consume = 2
+      } else if token.normalized == "and", tokenIndex + 1 < tokens.count,
+        semanticClauseStarterWords.contains(tokens[tokenIndex + 1].normalized)
+      {
+        consume = 1
+      }
+      if consume > 0 {
+        if tokenIndex > pieceStartToken && tokenIndex + consume < tokens.count {
+          let piece = String(text[pieceStart..<token.start])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if !piece.isEmpty { pieces.append(piece) }
+          pieceStart = token.start
+          pieceStartToken = tokenIndex
+        }
+        tokenIndex += consume
+        continue
+      }
+      tokenIndex += 1
+    }
+    let tail = String(text[pieceStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !tail.isEmpty { pieces.append(tail) }
+    return pieces.isEmpty ? [text] : pieces
+  }
+
+  private static func splitCompleteClauses(in text: String) -> [SplitClause] {
+    let coarse = splitPunctuationAndCommaClauses(in: text)
+    var result: [SplitClause] = []
+    for piece in coarse {
+      let semanticPieces = splitSemanticConnectors(in: piece.text)
+      for (index, part) in semanticPieces.enumerated() {
+        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let isLast = index == semanticPieces.count - 1
+        let hasBoundary = isLast ? piece.hasHardPunctuation : true
+        result.append(SplitClause(text: trimmed, hasHardPunctuation: hasBoundary))
       }
     }
     return result
