@@ -554,6 +554,8 @@ enum ScreenReader {
     // It may have been installed while Windwake was running.
     return found() ?? (InstalledApps.refresh() ? found() : nil)
   }
+  /// The app the task works in now.
+  var currentPID: pid_t? { current?.processIdentifier }
   func installedApps() -> [String] { Desktop.apps.keys.sorted() }
 
   private var outcome: StepOutcome?

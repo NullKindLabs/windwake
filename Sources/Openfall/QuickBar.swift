@@ -439,6 +439,7 @@ import SwiftUI
   init(isCheck: Bool = false, speech: LocalSpeechService? = nil) {
     self.isCheck = isCheck
     self.mic = MicListener(speech: speech)
+    railPlace = (isCheck ? nil : UserDefaults.standard.string(forKey: "railPlace").flatMap(RailPlace.init(saved:))) ?? RailPlace()
     let defaults = UserDefaults.standard
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
@@ -528,6 +529,11 @@ import SwiftUI
   @ObservationIgnored var isHomeShown = false
 
   func toggle() {
+    // While a task works, the first press opens the drawer with the keyboard; the next one hides it.
+    if isOpen, !isDocked, !isPanelKey, isTaskActive, let panel, !isPanelHiddenForImagePreview {
+      panel.makeKeyAndOrderFront(nil)
+      return
+    }
     if isOpen { return dismiss() }
     open(docked: isHomeShown && NSApp.isActive && AppDelegate.window?.isKeyWindow == true)
   }
@@ -618,6 +624,10 @@ import SwiftUI
     partialTranscript = nil
     if !busy { busyNotice = "" }
     wasSpoken = false
+    instantResult = nil
+    isLookedAt = false
+    // What an earlier task found was read by now.
+    isResultFolded = !busy
     wantsVoice = listens && isVoiceReady
     onOpen?()
     if docked {
@@ -762,10 +772,14 @@ import SwiftUI
   }
 
   private func hidePanel() {
-    if let moves { NotificationCenter.default.removeObserver(moves) }
-    moves = nil
-    if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
-    screenObserver = nil
+    for observer in panelObservers { NotificationCenter.default.removeObserver(observer) }
+    panelObservers = []
+    looking?.cancel()
+    shrinking?.cancel()
+    folding?.cancel()
+    isPanelKey = false
+    isLookedAt = false
+    aside = nil
     isPanelHiddenForImagePreview = false
     panelWasKeyBeforeImagePreview = false
     let old = panel
@@ -838,22 +852,166 @@ import SwiftUI
 
   // MARK: Place on screen
 
-  /// The middle of the bar's lower edge. It grows upward from there, and is dragged by it.
-  @ObservationIgnored private var anchor = NSPoint.zero
-  @ObservationIgnored private var placing = 0
-  @ObservationIgnored private var moves: (any NSObjectProtocol)?
-  @ObservationIgnored private var screenObserver: (any NSObjectProtocol)?
+  /// Where the strip hangs; the user drags it.
+  private(set) var railPlace: RailPlace
+  private(set) var railGrowsDown = true
+  /// Where it hung before it made room for something the task presses.
+  @ObservationIgnored private var aside: RailPlace?
+  @ObservationIgnored private var panelObservers: [any NSObjectProtocol] = []
+  @ObservationIgnored private var shrinking: Task<Void, Never>?
+
+  /// The window of the strip has the keyboard.
+  private(set) var isPanelKey = false
+  /// The pointer rests on the strip or its drawer.
+  private(set) var isLookedAt = false
+  /// The result was read or put away.
+  private(set) var isResultFolded = false
+  /// The answer of a request that needed no task, such as a sum.
+  private(set) var instantResult: String?
+  /// The words of the last spoken request, for a moment after it began.
+  private(set) var recentWords = ""
+  @ObservationIgnored private var looking: Task<Void, Never>?
+  @ObservationIgnored private var folding: Task<Void, Never>?
+  @ObservationIgnored private var forgetting: Task<Void, Never>?
+
+  var railSignal: RailSignal {
+    if isConfirming || isAsking || isVisualConsentPending { return .needsYou }
+    if isTaskActive {
+      guard let task, task.isPaused else { return .working }
+      return task.isUserInControl ? .muted : .needsYou
+    }
+    if showsNotice { return .stopped }
+    if mic.isTranscribing || isStarting || message == "Opening…" { return .working }
+    if !isResultFolded {
+      if instantResult != nil { return .done }
+      switch task?.state {
+      case .finished: return .done
+      case .stopped: return .stopped
+      default: break
+      }
+    }
+    if isActivelyListening { return mic.isSpeaking ? .listening : .ready }
+    return isStartingMicrophone ? .ready : .muted
+  }
+
+  var drawer: RailDrawer {
+    let isWorking = isTaskActive
+    var facts = RailDrawer.Facts()
+    facts.asksUser = isConfirming || isAsking || isVisualConsentPending
+    facts.isPaused = isWorking && task?.isPaused == true && task?.isUserInControl == false
+    facts.hasKeyboard = isPanelKey
+    // What was just said is only shown; the task starts by itself.
+    let isOnlyShown = isStarting && !isPanelKey && text == voiceDraftText
+    facts.hasDraft = !text.isEmpty && !isOnlyShown
+    facts.hasNotice = showsNotice
+    facts.isWorking = isWorking
+    if !isWorking {
+      if case .finished(let answer) = task?.state, !answer.isEmpty { facts.isFinished = true }
+      if case .stopped = task?.state { facts.isStopped = true }
+      if instantResult != nil { (facts.isFinished, facts.isStopped) = (true, false) }
+    }
+    facts.isResultFolded = isResultFolded
+    facts.isLookedAt = isLookedAt || !busyNotice.isEmpty || !pendingBusyInstructions.isEmpty
+    facts.hearsWords = !heardWords.isEmpty
+    return .resolve(facts)
+  }
+
+  /// Something keeps requests from working, and the user can do something about it.
+  var showsNotice: Bool {
+    !isTaskActive && (voiceUnavailableNotice || messageNeedsAISettings || hasFailedAtOnce)
+  }
+  /// A request that needed no task failed; its message says why.
+  private(set) var hasFailedAtOnce = false
+
+  var heardWords: String {
+    if let words = partialTranscript?.text, !words.isEmpty { return words }
+    if isStarting, !text.isEmpty { return text }
+    return recentWords
+  }
+  var resultText: String {
+    if let instantResult { return instantResult }
+    if case .finished(let answer) = task?.state { return answer }
+    return message
+  }
+  var finishedSteps: Int {
+    guard showsTask, isTaskActive || !isResultFolded else { return 0 }
+    return task?.log.count { $0.outcome == .done } ?? 0
+  }
+
+  func recovery(for action: RecoveryAction) -> (() -> Void)? {
+    switch action {
+    case .retry: { [weak self] in self?.retryLast() }
+    case .openAISettings: openAISettings
+    case .openAccessibilitySettings: openAccessibilitySettings
+    case .openVoiceSettings: openSpeechSettings
+    case .openMicrophoneSettings: openMicrophoneSettings
+    }
+  }
+
+  /// Opens the drawer for a pointer that stays, and closes it when it has gone.
+  func lookAtRail(_ isOver: Bool) {
+    looking?.cancel()
+    looking = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(isOver ? 160 : 380))
+      guard !Task.isCancelled, let self, self.isLookedAt != isOver else { return }
+      self.isLookedAt = isOver
+      if !isOver, !self.isResultFolded { self.foldWhenRead() }
+    }
+  }
+
+  func railClicked() {
+    if isPanelKey { return releaseKeyboard() }
+    if !isOpen { return open() }
+    panel?.makeKeyAndOrderFront(nil)
+  }
+
+  /// The words that began a task stay a moment, so that a mishearing is noticed.
+  private func showWords(_ words: String) {
+    recentWords = words
+    forgetting?.cancel()
+    forgetting = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(2400))
+      if !Task.isCancelled { self?.recentWords = "" }
+    }
+  }
+
+  /// A short result goes away by itself once it could be read. Long ones and errors wait.
+  private func foldWhenRead() {
+    folding?.cancel()
+    guard !isCheck, !isTaskActive, let seconds = readingSeconds else { return }
+    folding = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(seconds))
+      guard !Task.isCancelled, let self, !self.isTaskActive, !self.isLookedAt, !self.isPanelKey else { return }
+      self.foldResult()
+    }
+  }
+  private var readingSeconds: Double? {
+    if instantResult != nil { return RailDrawer.readingSeconds(resultText) }
+    switch task?.state {
+    case .finished(let answer): return RailDrawer.readingSeconds(answer)
+    case .stopped:
+      if case .failed = phase { return nil }
+      return 2.5
+    default: return nil
+    }
+  }
+
+  func foldResult() {
+    folding?.cancel()
+    isResultFolded = true
+    instantResult = nil
+    hasFailedAtOnce = false
+    if isPanelKey { releaseKeyboard() }
+    // Nothing is left to show, and nobody is listening.
+    guard !isTaskActive, text.isEmpty else { return }
+    if !isOpen { hidePanel() } else if !isListening { dismiss() }
+  }
 
   /// Something runs or was found, so the bar shows that.
   var showsTask: Bool { task.map { $0.state != .idle } ?? false }
   /// Typed input stays available while a task works (for steering or queueing), except when `AgentCard`
   /// already shows its own answer field.
   var takesRequest: Bool { isOpen && !isAsking }
-  var width: CGFloat {
-    if takesRequest || isTaskActive || !pendingBusyInstructions.isEmpty { return 548 }
-    return task?.state.isAtWork == true ? 448 : 492
-  }
-
   private func show(takesKeyboard: Bool = true) {
     if let panel {
       if isImagePreviewOrSheetPresented() {
@@ -870,15 +1028,9 @@ import SwiftUI
       return
     }
     guard let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
-    // Low on the screen where it covers little of the working window; persists where dragged.
-    anchor = NSPoint(x: area.midX, y: area.minY + 28)
-    if !isCheck, let saved = UserDefaults.standard.string(forKey: "barPlace").map(NSPointFromString),
-      NSScreen.screens.contains(where: { $0.visibleFrame.insetBy(dx: 60, dy: 0).contains(saved) })
-    {
-      anchor = saved
-    }
+    railGrowsDown = railPlace.growsDown(in: area)
     let panel = KeyPanel(
-      contentRect: NSRect(x: anchor.x - width / 2, y: anchor.y, width: width, height: 112),
+      contentRect: railPlace.strip(in: area),
       styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
     panel.title = "Request"
     panel.isFloatingPanel = true
@@ -889,20 +1041,29 @@ import SwiftUI
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hasShadow = true
-    panel.isMovableByWindowBackground = true
+    panel.isMovable = false
     panel.onCancel = { [weak self] in self?.escape() }
     panel.onClose = { [weak self] in self?.dismiss() }
-    let host = NSHostingView(rootView: QuickBarView(bar: self))
+    let host = NSHostingView(rootView: SideRailView(bar: self))
     host.sizingOptions = []
     panel.contentView = host
-    if let moves { NotificationCenter.default.removeObserver(moves) }
-    moves = NotificationCenter.default.addObserver(
-      forName: NSWindow.didMoveNotification, object: panel, queue: .main
-    ) { [weak self] _ in MainActor.assumeIsolated { self?.moved() } }
-    if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
-    screenObserver = NotificationCenter.default.addObserver(
-      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-    ) { [weak self] _ in MainActor.assumeIsolated { self?.clampToAvailableScreen() } }
+    let center = NotificationCenter.default
+    for observer in panelObservers { center.removeObserver(observer) }
+    panelObservers = [
+      center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) {
+        [weak self] _ in MainActor.assumeIsolated { self?.isPanelKey = true }
+      },
+      center.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) {
+        [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.isPanelKey = false
+          if self?.isResultFolded == false { self?.foldWhenRead() }
+        }
+      },
+      center.addObserver(
+        forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+      ) { [weak self] _ in MainActor.assumeIsolated { self?.refit() } },
+    ]
     self.panel = panel
     if isImagePreviewOrSheetPresented() {
       isPanelHiddenForImagePreview = true
@@ -986,48 +1147,75 @@ import SwiftUI
     fit(panel.frame.size)
   }
 
-  /// Keeps the floating overlay reachable if an external display is disconnected or resized.
-  private func clampToAvailableScreen() {
-    guard let panel else { return }
-    let screens = NSScreen.screens
-    guard !screens.isEmpty else { return }
-    let hasScreen = screens.contains { $0.visibleFrame.insetBy(dx: 40, dy: 0).contains(anchor) }
-    if !hasScreen, let main = NSScreen.main ?? screens.first {
-      anchor = NSPoint(x: main.visibleFrame.midX, y: main.visibleFrame.minY + 28)
+  private var railArea: CGRect? {
+    let screen = panel?.isVisible == true ? panel?.screen : nil
+    return (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+  }
+
+  /// A display came, went or changed.
+  private func refit() {
+    if let panel { fit(panel.frame.size) }
+  }
+
+  /// Fits the window to what it shows, so that clicks pass around it. It grows at once and shrinks
+  /// after the drawer has gone; what moves in between is drawn by Core Animation alone.
+  func fit(_ size: CGSize) {
+    guard let panel, let area = railArea, size.height > 1, size.width > 1 else { return }
+    let down = railPlace.growsDown(in: area)
+    if railGrowsDown != down { railGrowsDown = down }
+    let frame = railPlace.window(size, in: area)
+    shrinking?.cancel()
+    guard frame != panel.frame else { return }
+    let isSmaller = panel.isVisible && panel.frame.contains(frame)
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !isCheck
+    guard isSmaller else {
+      panel.setFrame(frame, display: true)
+      return panel.invalidateShadow()
     }
+    shrinking = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(190))
+      guard !Task.isCancelled, let self, let panel = self.panel else { return }
+      panel.setFrame(frame, display: true)
+      panel.invalidateShadow()
+    }
+  }
+
+  /// The strip follows the pointer, and stays at the nearest edge once it is let go.
+  func dragRail(by way: CGSize, isOver: Bool) {
+    guard let panel, let area = railArea else { return }
+    guard isOver else {
+      let now = panel.frame.origin
+      return panel.setFrameOrigin(NSPoint(x: now.x + way.width, y: now.y + way.height))
+    }
+    var strip = CGRect(origin: panel.frame.origin, size: RailPlace.strip)
+    if railPlace.edge == .right { strip.origin.x = panel.frame.maxX - strip.width }
+    if railGrowsDown { strip.origin.y = panel.frame.maxY - strip.height }
+    railPlace = RailPlace(nearest: strip, in: area)
+    aside = nil
+    if !isCheck { UserDefaults.standard.set(railPlace.saved, forKey: "railPlace") }
     fit(panel.frame.size)
   }
 
-  /// Dragged by hand, not moved by `fit`.
-  private func moved() {
-    guard placing == 0, let frame = panel?.frame else { return }
-    anchor = NSPoint(x: frame.midX, y: frame.minY)
-    if !isCheck { UserDefaults.standard.set(NSStringFromPoint(anchor), forKey: "barPlace") }
+  /// The task is about to press something: the strip never lies over it.
+  func makeRoom(for spot: CGPoint) {
+    guard let panel, panel.isVisible, let area = railArea, panel.frame.insetBy(dx: -6, dy: -6).contains(spot)
+    else { return }
+    let place = railPlace.away(from: spot, in: area)
+    if place != railPlace {
+      aside = aside ?? railPlace
+      railPlace = place
+      railGrowsDown = place.growsDown(in: area)
+    }
+    isLookedAt = false
+    shrinking?.cancel()
+    panel.setFrame(place.strip(in: area), display: true)
   }
 
-  /// Fits the panel to what it shows. Never larger than its content so clicks pass around it.
-  func fit(_ size: CGSize) {
-    guard let panel, size.height > 1, size.width > 1 else { return }
-    var frame = NSRect(x: anchor.x - size.width / 2, y: anchor.y, width: size.width, height: size.height)
-    if let area = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-      if task?.state.isAtWork == true { frame.origin.y = max(min(anchor.y, area.minY + 10), anchor.y - 16) }
-      frame.origin.x = min(max(frame.minX, area.minX + 8), area.maxX - size.width - 8)
-      frame.origin.y = max(area.minY, min(frame.minY, area.maxY - size.height - 8))
-    }
-    guard frame != panel.frame else { return }
-    placing += 1
-    guard panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-      panel.setFrame(frame, display: true)
-      placing -= 1
-      return
-    }
-    NSAnimationContext.runAnimationGroup { context in
-      context.duration = 0.24
-      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.08, 0.4, 1)
-      panel.animator().setFrame(frame, display: true)
-    } completionHandler: { [weak self] in
-      MainActor.assumeIsolated { self?.placing -= 1 }
-    }
+  private func returnFromAside() {
+    guard let place = aside else { return }
+    aside = nil
+    railPlace = place
+    refit()
   }
 
   // MARK: Voice
@@ -1139,6 +1327,10 @@ import SwiftUI
       busyNotice = ""
       isDismissedWhileActive = false
     case .thinking:
+      isResultFolded = false
+      instantResult = nil
+      hasFailedAtOnce = false
+      folding?.cancel()
       message = workingMessage
     case .acting:
       recordFirstFeedbackIfNeeded()
@@ -1204,6 +1396,9 @@ import SwiftUI
     }
     updateMic()
     if state == .idle, !isOpen { hidePanel() }
+    guard !state.isActive else { return }
+    returnFromAside()
+    if panel != nil { foldWhenRead() }
   }
 
   private func heardNothing() {
@@ -1709,6 +1904,7 @@ import SwiftUI
         ?? Self.routeLabel(for: .agent, origin: currentAgentOrigin),
       isActive: true, dispatchDelayMs: 0)
     message = workingMessage
+    showWords(request.text)
     releaseKeyboard()
     updateMic()
     return nil
@@ -2168,7 +2364,12 @@ import SwiftUI
       performance?.firstFeedbackMs = elapsed
       finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
       onInstant?(item.request, answer)
-      if isOpen { message = answer }
+      if isOpen {
+        message = answer
+        instantResult = answer
+        isResultFolded = false
+        foldWhenRead()
+      }
     case .open, .search, .site, .quick:
       message = "Opening…"
       let frontApp = NSWorkspace.shared.frontmostApplication
@@ -2195,7 +2396,10 @@ import SwiftUI
         }
         let safe = FailureDiagnostics.sanitize(error.localizedDescription)
         onInstant?(item.request, safe)
-        if isOpen, message == "Opening…" { message = safe }
+        if isOpen, message == "Opening…" {
+          message = safe
+          hasFailedAtOnce = true
+        }
       }
     case .agent:
       break
@@ -3130,7 +3334,11 @@ import SwiftUI
     busyNotice = ""
     partialTranscript = nil
     pendingSTTMs = nil
+    instantResult = nil
+    hasFailedAtOnce = false
+    isResultFolded = true
     lastRequest = request
+    if isSpokenRequest { showWords(request) }
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
     let route = route(request)
@@ -3154,8 +3362,11 @@ import SwiftUI
       finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
       onInstant?(request, answer)
       message = answer
+      instantResult = answer
+      isResultFolded = false
       text = ""
       listenAgain()
+      foldWhenRead()
     case .open, .search, .site, .quick:
       lastLocalOutcomeOrigin = .localCommand
       if case .quick = route {} else if isSpokenRequest { opened = (request, .now) }
@@ -3179,6 +3390,7 @@ import SwiftUI
           let safe = FailureDiagnostics.sanitize(error.localizedDescription)
           onInstant?(request, safe)
           message = safe
+          hasFailedAtOnce = true
         }
       }
     case .agent:
@@ -3322,219 +3534,6 @@ extension AgentLoop.State {
   var isAtWork: Bool { self == .thinking || self == .acting }
 }
 
-// MARK: Compact Airflow Overlay View
-
-private struct QuickBarView: View {
-  let bar: QuickBar
-  @Environment(\.colorScheme) private var colorScheme
-
-  private var phase: TaskPhase { bar.phase }
-  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 26, style: .continuous) }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      overlayHeader
-        .padding(.horizontal, 18)
-        .padding(.top, 12)
-        .padding(.bottom, phase.isMicLive && !bar.showsTask ? 0 : 8)
-
-      if phase.isMicLive && !bar.showsTask {
-        AirflowRibbon(isLive: true, level: bar.mic.level, height: 38, compact: true)
-          .padding(.horizontal, 2)
-      } else if phase.showsProgressLine && !bar.showsTask {
-        let grace: Duration? = {
-          if case .preparing(let g, _) = phase { return g }
-          return nil
-        }()
-        AirflowProgressLine(grace: grace, height: 2.5)
-          .padding(.horizontal, 18)
-          .padding(.bottom, 10)
-      }
-
-      VStack(alignment: .leading, spacing: 12) {
-        if let partial = bar.partialTranscript, partial.text != bar.text {
-          PartialTranscriptStrip(partial: partial)
-        }
-        if bar.showsTask, let task = bar.task {
-          AgentCard(
-            loop: task,
-            sessionSnapshot: bar.observedSessionSnapshot,
-            isCard: false,
-            isListening: { bar.isAnswering },
-            onResume: { bar.resumeTask() },
-            observationStatus: { bar.observationStatus },
-            onRetry: { bar.retryLast() },
-            onReviewVisualConsent: { bar.openVisualConsent?() },
-            origin: { bar.currentAgentOrigin },
-            speechStatusLabel: { bar.speechSummary?() ?? bar.speechStatusSummary.footerLabel },
-            onOpenAISettings: bar.openAISettings,
-            onOpenAccessibilitySettings: bar.openAccessibilitySettings)
-          if bar.takesRequest || !bar.pendingBusyInstructions.isEmpty || bar.activeRedirect != nil {
-            Rectangle().fill(Look.line).frame(height: 1)
-          }
-        }
-        if !bar.pendingBusyInstructions.isEmpty || bar.activeRedirect != nil {
-          PendingBusyInstructionsStrip(bar: bar)
-        }
-        if bar.takesRequest || !bar.showsTask { RequestLine(bar: bar) }
-      }
-      .padding(.horizontal, 18)
-      .padding(.bottom, 13)
-
-      overlayFooter
-        .padding(.horizontal, 18)
-        .padding(.vertical, 9)
-        .background(Look.fill.opacity(0.45))
-        .overlay(alignment: .top) { Rectangle().fill(Look.line).frame(height: 1) }
-    }
-    .frame(width: bar.width)
-    .fixedSize(horizontal: false, vertical: true)
-    .onGeometryChange(for: CGSize.self) { $0.size } action: { bar.fit($0) }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-    .background {
-      shape.fill(Look.ground.opacity(colorScheme == .dark ? 0.88 : 0.86))
-    }
-    .glassEffect(.regular, in: shape)
-    .overlay {
-      shape.strokeBorder(
-        LinearGradient(
-          colors: [Look.surfaceHighlight, Look.surfaceStroke],
-          startPoint: .top,
-          endPoint: .bottom),
-        lineWidth: 1)
-    }
-    .clipShape(shape)
-    .tint(Look.falls)
-  }
-
-  private var overlayHeader: some View {
-    let interaction = bar.interaction
-    return HStack(spacing: 8) {
-      WindwakeIcon(size: 19)
-      Text("Windwake")
-        .font(Look.ours(12.5, .semibold))
-        .foregroundStyle(Look.ink)
-        .tracking(-0.2)
-      Spacer(minLength: 6)
-      if bar.activeRedirect != nil {
-        compactStatusPill("Redirecting", symbol: "arrow.triangle.branch", color: Look.falls)
-      } else if !bar.pendingBusyInstructions.isEmpty {
-        compactStatusPill(
-          "\(bar.pendingBusyInstructions.count) queued",
-          symbol: "tray.full",
-          color: Look.amber
-        )
-      } else if let consent = bar.pendingConsentSummary(), !consent.isEmpty {
-        compactStatusPill(
-          FailureDiagnostics.sanitize(consent, maxLength: 28),
-          symbol: "hand.raised",
-          color: Look.amber
-        )
-        .help(consent)
-        .accessibilityLabel("Visual sharing: \(consent)")
-      }
-      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: phase != .idle)
-      if bar.isOpen {
-        if let stopLabel = interaction.stopLabel, !bar.showsTask || !bar.isTaskActive {
-          Button {
-            if bar.isTaskActive {
-              bar.stopActiveTask(reason: "Stopped by user.")
-            } else {
-              bar.stopListeningOrDraft()
-            }
-          } label: {
-            Label(stopLabel, systemImage: bar.isTaskActive ? "stop.fill" : "mic.slash")
-              .font(Look.ours(11, .semibold))
-          }
-          .buttonStyle(WordButton(isDestructive: bar.isTaskActive))
-          .accessibilityLabel(stopLabel)
-          .help(interaction.stopHelp ?? stopLabel)
-        }
-        Button { bar.dismiss() } label: { Image(systemName: "xmark") }
-          .buttonStyle(SymbolButton())
-          .accessibilityLabel(interaction.dismissLabel)
-          .help(interaction.dismissHelp)
-      }
-    }
-  }
-
-  private func compactStatusPill(_ text: String, symbol: String, color: Color) -> some View {
-    HStack(spacing: 4) {
-      Image(systemName: symbol)
-        .font(Look.ours(9.5, .semibold))
-      Text(text)
-        .font(Look.ours(10.5, .semibold))
-        .lineLimit(1)
-    }
-    .foregroundStyle(color)
-    .padding(.horizontal, 7)
-    .padding(.vertical, 3)
-    .background(color.opacity(0.12), in: Capsule())
-    .overlay { Capsule().strokeBorder(color.opacity(0.28), lineWidth: 0.75) }
-  }
-
-  private var overlayFooter: some View {
-    let interaction = bar.interaction
-    return HStack(spacing: 8) {
-      if let openAI = bar.openAISettings {
-        Button(action: openAI) {
-          Label(bar.aiSummary(), systemImage: "sparkle")
-            .font(Look.ours(11, .medium))
-            .foregroundStyle(Look.quiet)
-            .lineLimit(1)
-        }
-        .buttonStyle(.plain)
-        .help("Open AI provider and model settings")
-      } else {
-        Text(bar.aiSummary())
-          .font(Look.ours(11, .medium))
-          .foregroundStyle(Look.quiet)
-          .lineLimit(1)
-      }
-      Text("·").foregroundStyle(Look.quiet.opacity(0.45))
-      let speechState = bar.speechStatusSummary
-      let speechText = bar.speechSummary?() ?? speechState.footerLabel
-      let speechSymbol = speechState.isReady ? "waveform" : "waveform.slash"
-      if let openSpeech = bar.openSpeechSettings {
-        Button(action: openSpeech) {
-          Label(speechText, systemImage: speechSymbol)
-            .font(Look.ours(11, .medium))
-            .foregroundStyle(speechState.isReady ? Look.ink : Look.quiet)
-            .lineLimit(1)
-        }
-        .buttonStyle(.plain)
-        .help(speechState.setupDetail)
-      } else {
-        Label(speechText, systemImage: speechSymbol)
-          .font(Look.ours(11, .medium))
-          .foregroundStyle(speechState.isReady ? Look.ink : Look.quiet)
-          .lineLimit(1)
-          .help(speechState.setupDetail)
-      }
-      Spacer(minLength: 6)
-      // How an earlier request went says nothing about the task that is at work or waits now.
-      if let perf = bar.performance, perf.isActive || !bar.isTaskActive {
-        Text(perf.compactSummary)
-          .font(Look.mono(10, .medium))
-          .foregroundStyle(Look.quiet)
-          .lineLimit(1)
-          .help(perf.detailLine)
-      }
-      if bar.usesHotKey && bar.performance == nil {
-        Text("⌥Space")
-          .font(Look.mono(10.5, .medium))
-          .foregroundStyle(Look.quiet)
-      }
-      if !interaction.shortcutHint.isEmpty {
-        Text(interaction.shortcutHint)
-          .font(Look.ours(10.5, .medium))
-          .foregroundStyle(Look.quiet)
-          .lineLimit(1)
-      }
-    }
-  }
-}
-
 /// Interim transcript draft displayed separately from committed typed text.
 struct PartialTranscriptStrip: View {
   let partial: PartialTranscriptState
@@ -3640,90 +3639,6 @@ struct PendingBusyInstructionsStrip: View {
     .overlay {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
         .strokeBorder(badgeColor.opacity(0.24), lineWidth: 0.75)
-    }
-  }
-}
-
-/// Where a request is spoken or typed, in your own type.
-private struct RequestLine: View {
-  let bar: QuickBar
-  @FocusState private var isFocused: Bool
-
-  var body: some View {
-    let interaction = bar.interaction
-    let hasDraft = !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    return VStack(alignment: .leading, spacing: 6) {
-      if interaction.allowsTypedInput {
-        HStack(spacing: 10) {
-          TextField(
-            "", text: Binding(get: { bar.text }, set: { bar.typed($0) }),
-            prompt: Text(interaction.typedPlaceholder).foregroundStyle(Look.quiet)
-          )
-          .textFieldStyle(.plain)
-          .font(Look.yours(bar.isTaskActive ? 15 : 20))
-          .foregroundStyle(Look.ink)
-          .focused($isFocused)
-          .onSubmit { bar.submit() }
-          .onExitCommand { bar.escape() }
-          .accessibilityLabel(bar.isTaskActive ? "Redirect or queue instruction" : "Request")
-          if bar.isStarting {
-            Button("Run now") { bar.runNow() }
-              .buttonStyle(WordButton(isMain: true))
-              .accessibilityLabel("Run now")
-              .help("Run immediately without waiting")
-            Button("Cancel") { bar.stopListeningOrDraft() }
-              .buttonStyle(WordButton())
-              .accessibilityLabel("Cancel start")
-          } else if hasDraft {
-            Button(interaction.typedSubmitTitle) { bar.submit() }
-              .buttonStyle(WordButton(isMain: true))
-              .accessibilityLabel(interaction.typedSubmitTitle)
-              .help("\(interaction.typedSubmitTitle) (Return)")
-          }
-          MicButton(bar: bar, size: bar.isTaskActive ? 30 : 34) {
-            bar.isActivelyListening || bar.isStartingMicrophone ? bar.silence() : bar.listen()
-          }
-        }
-      }
-      let resolution = bar.hintResolution
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(resolution.text)
-          .font(Look.ours(11.5))
-          .foregroundStyle(Look.quiet)
-          .lineLimit(2)
-          .help(resolution.text)
-        Spacer(minLength: 4)
-        if !bar.showsTask, let action = resolution.suggestedAction,
-          let handler = recoveryHandler(for: action)
-        {
-          Button(action.title, action: handler)
-            .buttonStyle(.plain)
-            .font(Look.ours(11, .semibold))
-            .foregroundStyle(Look.falls)
-            .fixedSize()
-        }
-      }
-    }
-    .task {
-      // Request focus only while the overlay actively owns the keyboard.
-      for _ in 0..<20 where bar.takesRequest && interaction.allowsTypedInput
-        && bar.panel?.isKeyWindow == true && !(bar.panel?.firstResponder is NSText)
-      {
-        isFocused = false
-        await Task.yield()
-        isFocused = true
-        try? await Task.sleep(for: .milliseconds(25))
-      }
-    }
-  }
-
-  private func recoveryHandler(for action: RecoveryAction) -> (() -> Void)? {
-    switch action {
-    case .retry: { bar.retryLast() }
-    case .openAISettings: bar.openAISettings
-    case .openAccessibilitySettings: bar.openAccessibilitySettings
-    case .openVoiceSettings: bar.openSpeechSettings
-    case .openMicrophoneSettings: bar.openMicrophoneSettings
     }
   }
 }

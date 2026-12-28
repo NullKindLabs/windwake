@@ -98,7 +98,54 @@ import Foundation
     }
   }
 
+  /// The drawer opens only for words, and the strip never hides what is worked on.
+  static func testRail() {
+    typealias Facts = RailDrawer.Facts
+    func drawer(_ change: (inout Facts) -> Void) -> RailDrawer {
+      var facts = Facts()
+      change(&facts)
+      return .resolve(facts)
+    }
+    check(drawer { _ in } == .none, "an idle strip stays alone")
+    check(drawer { $0.isWorking = true } == .none, "work leaves the screen free")
+    check(drawer { $0.isWorking = true; $0.isLookedAt = true } == .details, "looking opens the work")
+    check(drawer { $0.isWorking = true; $0.hasKeyboard = true } == .details, "so does the keyboard")
+    check(drawer { $0.isWorking = true; $0.hearsWords = true } == .heard, "what was heard is shown")
+    check(drawer { $0.isWorking = true; $0.asksUser = true } == .question, "a question always opens")
+    check(drawer { $0.isWorking = true; $0.isPaused = true } == .question, "so does a pause by request")
+    check(drawer { $0.isFinished = true } == .answer, "a result opens")
+    check(drawer { $0.isFinished = true; $0.isResultFolded = true } == .none, "and goes once it was read")
+    check(drawer { $0.isFinished = true; $0.isResultFolded = true; $0.isLookedAt = true } == .answer,
+      "it can be read again")
+    check(drawer { $0.isFinished = true; $0.isResultFolded = true; $0.hasKeyboard = true } == .compose,
+      "then the field has the drawer")
+    check(drawer { $0.isStopped = true } == .stopped && drawer { $0.hasNotice = true } == .compose,
+      "problems are said")
+    check(drawer { $0.isFinished = true; $0.hasDraft = true } == .compose, "a draft is never hidden")
+    check(RailDrawer.readingSeconds("Done.")! < 5 && RailDrawer.readingSeconds("a long answer ") != nil
+      && RailDrawer.readingSeconds(String(repeating: "word ", count: 60)) == nil, "long answers wait")
+
+    let area = CGRect(x: 0, y: 60, width: 1500, height: 860)
+    for place in [RailPlace(), RailPlace(edge: .right, height: 1), RailPlace(edge: .left, height: 0), RailPlace(edge: .right, height: .nan)] {
+      let strip = place.strip(in: area)
+      check(area.contains(strip), "the strip is on the screen")
+      check(RailPlace(saved: place.saved) == place, "the place is remembered")
+      check(RailPlace(nearest: strip, in: area).strip(in: area).insetBy(dx: -1, dy: -1).contains(strip), "it stays where it is let go")
+      for size in [CGSize(width: 333, height: 90), CGSize(width: 333, height: 400), CGSize(width: 14, height: 124)] {
+        let window = place.window(size, in: area)
+        check(area.contains(window), "the drawer is on the screen")
+        check(window.contains(strip), "the strip does not move for the drawer: \(place) \(size)")
+      }
+      let spot = CGPoint(x: strip.midX, y: strip.midY)
+      let away = place.away(from: spot, in: area).strip(in: area)
+      check(!away.insetBy(dx: -8, dy: -8).contains(spot) && area.contains(away), "it makes room for a click")
+      check(place.away(from: CGPoint(x: 700, y: 400), in: area) == place, "and only then")
+    }
+    check(RailPlace(saved: "top 3") == nil && RailPlace(saved: "") == nil, "a broken place is ignored")
+  }
+
   static func main() {
+    testRail()
     for suffix in ["Browser", "Browser please", "um", "open", "put it in", ""] {
       check(!VoiceTail.isIndependent(suffix), "Review ambiguous suffix: \(suffix)")
     }
@@ -354,17 +401,14 @@ import Foundation
     }
 
     // QuickBar: contextual interaction, partial display, confirmations, queue/redirect, dismiss vs stop.
-    let quickBar = stripComments(source("Sources/Openfall/QuickBar.swift"))
+    // The bar and the strip it is shown in.
+    let quickBar = stripComments(
+      source("Sources/Openfall/QuickBar.swift") + source("Sources/Openfall/SideRail.swift"))
     for token in [
       "func dismiss()",
       "func stopActiveTask",
       "func stopListeningOrDraft",
       "var interaction: InteractionPresentation",
-      "dismissLabel",
-      "stopLabel",
-      "dismissHelp",
-      "allowsTypedInput",
-      "typedPlaceholder",
       "typedSubmitTitle",
       "PartialTranscriptStrip",
       "PendingBusyInstructionsStrip",
@@ -387,7 +431,6 @@ import Foundation
       "pendingConsentSummary",
       "VoiceDispatchTiming.startDelayMs",
       "VoiceDispatchTiming.micPauseSeconds",
-      "interaction.shortcutHint",
       "mic.onPartialOutcome",
       "mic.onFinalOutcome",
       "mic.onPartialDisplayCleared",
@@ -544,7 +587,7 @@ import Foundation
     }
     if let start = quickBar.range(of: "private func hidePanelForImagePreview()"),
       let end = quickBar.range(
-        of: "private func clampToAvailableScreen()", range: start.upperBound..<quickBar.endIndex)
+        of: "private func refit()", range: start.upperBound..<quickBar.endIndex)
     {
       let previewBlock = String(quickBar[start.lowerBound..<end.lowerBound])
       check(previewBlock.contains("panel.orderOut(nil)"),
@@ -594,7 +637,7 @@ import Foundation
       "VoiceSpellingFragmentMerge.merge(",
       "VoiceSubmissionOrigin.isSpoken(",
       "observedSessionSnapshot",
-      "sessionSnapshot: bar.observedSessionSnapshot",
+      "sessionSnapshot: observedSessionSnapshot",
       "case .incomplete = nameOutcome.status",
       "nameOutcome.requiresReview",
       "clearActiveVoiceTurn",
@@ -945,8 +988,8 @@ import Foundation
         && observeBlock.contains("snapshot.hasAppliedDirective(redirect.id)")
         && !observeBlock.contains("appliedDirectiveCount"),
         "session snapshots stay observable and unrelated directives cannot mark redirect applied")
-      check(quickBar.contains("sessionSnapshot: bar.observedSessionSnapshot"),
-        "QuickBar overlay passes the observable session snapshot to AgentCard")
+      check(quickBar.contains("TaskPhase.from(bar: self, loop: task, sessionSnapshot: observedSessionSnapshot)"),
+        "the strip follows the observable session snapshot")
       let taskPhase = stripComments(source("Sources/Openfall/TaskPhase.swift"))
       for token in [
         "case authorizing(origin: TaskOrigin = .remoteProvider(nil))",

@@ -17,6 +17,9 @@ import QuartzCore
     }
   }
 
+  /// Told where the next step happens, before it does, in AppKit's global coordinates.
+  var onTarget: ((CGPoint) -> Void)?
+
   private var panel: NSPanel?
   private var arrow: PointerLayer?
   /// Where it is, in AppKit's global coordinates.
@@ -32,8 +35,10 @@ import QuartzCore
 
   /// Goes to a point given in Accessibility coordinates; with `presses` it shows a click there.
   func point(at spot: CGPoint, doing label: String, presses: Bool = false) {
-    guard isOn, let main = NSScreen.screens.first else { return }
+    guard let main = NSScreen.screens.first else { return }
     let target = PointerPath.flipped(spot, mainHeight: main.frame.height)
+    onTarget?(target)
+    guard isOn else { return }
     guard let screen = NSScreen.screens.first(where: { $0.frame.contains(target) }) else { return }
     leaving?.cancel()
     leaving = nil

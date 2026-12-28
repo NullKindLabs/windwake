@@ -1070,6 +1070,9 @@ public enum AgentPrompt {
     return pause(reason)
   }
 
+  /// Paused because the user used the Mac, not because the user asked for a pause.
+  public var isUserInControl: Bool { userHasControl }
+
   /// Tells an open confirmation that the screen may no longer be the one it was shown for.
   public func noteUserInput() {
     if case .confirming = state { userActedWhileConfirming = true }

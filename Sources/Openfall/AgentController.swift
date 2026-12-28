@@ -10,6 +10,8 @@ import SwiftUI
   @ObservationIgnored private var monitor: Any?
   @ObservationIgnored private var takeover = UserTakeoverDetector()
   @ObservationIgnored private var isWaitingForUser = false
+  @ObservationIgnored private var returning: TakeoverReturn?
+  @ObservationIgnored private var waitingForQuiet: Task<Void, Never>?
   @ObservationIgnored private var fromBar = false
   /// Where the task was started, to come back to.
   @ObservationIgnored private weak var origin: NSWindow?
@@ -176,8 +178,34 @@ import SwiftUI
     if !isOwn, input == .click || input == .scroll(isMomentum: false) || input == .key(isEscape: false) {
       loop.noteUserInput()
     }
+    if !isOwn { returning?.note(input, at: time) }
     guard takeover.register(input, isOwn: isOwn, at: time) else { return }
-    loop.yieldToUser()
+    if loop.yieldToUser() { goOnWhenQuiet(after: input, at: time) }
+  }
+
+  /// The task goes on by itself once the user is done, so that nobody has to rescue it. While the
+  /// user works in another app it stays out of the way.
+  private func goOnWhenQuiet(after input: UserTakeoverDetector.Input, at time: Double) {
+    returning = TakeoverReturn(input, at: time)
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let task = loop.activeTaskID
+    waitingForQuiet?.cancel()
+    waitingForQuiet = Task { [weak self] in
+      while true {
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !Task.isCancelled, let self, self.loop.isPaused, self.loop.isUserInControl,
+          self.loop.activeTaskID == task, let returning = self.returning
+        else { return }
+        let now = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard returning.mayGoOn(
+          at: ProcessInfo.processInfo.systemUptime, isAtTask: now != nil && now == self.world.currentPID ?? front,
+          isPressing: NSEvent.pressedMouseButtons != 0)
+        else { continue }
+        self.returning = nil
+        _ = self.resume()
+        return
+      }
+    }
   }
 
   /// Appends a complete follow-up clause to the active session without dropping pending approvals or questions.

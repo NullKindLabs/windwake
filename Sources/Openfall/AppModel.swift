@@ -189,6 +189,7 @@ enum KeyStore {
     watchPermissions()
     visited.refresh()
     bar.task = agent.loop
+    AgentPointer.shared.onTarget = { [weak self] in self?.bar.makeRoom(for: $0) }
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
     agent.loop.onStandingApproval = { [weak self] in self?.approvals.standing.insert($0) }
     agent.isListening = { [bar] in bar.isAnswering }

@@ -1,0 +1,557 @@
+import AppKit
+import OpenfallCore
+import SwiftUI
+
+/// The strip at the edge of the screen and, only while there is something to read or say, a drawer
+/// beside it.
+struct SideRailView: View {
+  let bar: QuickBar
+  @Environment(\.accessibilityReduceMotion) private var isStill
+
+  var body: some View {
+    let place = bar.railPlace
+    let isLeft = place.edge == .left
+    let down = bar.railGrowsDown
+    HStack(alignment: down ? .top : .bottom, spacing: 7) {
+      if !isLeft { drawer }
+      StripHost(bar: bar)
+      if isLeft { drawer }
+    }
+    .fixedSize()
+    .onGeometryChange(for: CGSize.self) { $0.size } action: { bar.fit($0) }
+    .frame(
+      maxWidth: .infinity, maxHeight: .infinity,
+      alignment: Alignment(horizontal: isLeft ? .leading : .trailing, vertical: down ? .top : .bottom))
+    .onHover { bar.lookAtRail($0) }
+    .tint(Look.falls)
+  }
+
+  @ViewBuilder private var drawer: some View {
+    let open = bar.drawer
+    if open != .none {
+      RailDrawerView(bar: bar, open: open)
+        .transition(
+          isStill
+            ? .opacity
+            : .opacity.combined(with: .offset(x: bar.railPlace.edge == .left ? -10 : 10)))
+        .animation(isStill ? nil : .easeOut(duration: 0.16), value: open)
+    }
+  }
+}
+
+/// By itself, so that the level of the voice redraws nothing else.
+private struct StripHost: View {
+  let bar: QuickBar
+  var body: some View {
+    let signal = bar.railSignal
+    RailStrip(
+      signal: signal, level: signal == .listening ? bar.mic.level : 0,
+      steps: bar.finishedSteps, onClick: { bar.railClicked() },
+      onDrag: { bar.dragRail(by: $0, isOver: $1) }
+    )
+    .frame(width: RailPlace.strip.width, height: RailPlace.strip.height)
+    .accessibilityElement()
+    .accessibilityLabel("Windwake")
+    .accessibilityValue(bar.phase.badgeText)
+    .accessibilityAddTraits(.isButton)
+    .accessibilityAction { bar.railClicked() }
+    .help("Windwake: \(bar.phase.badgeText). Drag it to where it suits you.")
+  }
+}
+
+private struct RailDrawerView: View {
+  let bar: QuickBar
+  let open: RailDrawer
+  static let width: CGFloat = 312
+
+  private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 16, style: .continuous) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 11) {
+      switch open {
+      case .none: EmptyView()
+      case .heard: HeardWords(bar: bar)
+      case .compose: ComposeLine(bar: bar, isMain: true)
+      case .question: RailQuestion(bar: bar)
+      case .details: RailDetails(bar: bar)
+      case .answer: RailAnswer(bar: bar)
+      case .stopped: RailStopped(bar: bar)
+      }
+      if open != .heard, !bar.pendingBusyInstructions.isEmpty || bar.activeRedirect != nil {
+        PendingBusyInstructionsStrip(bar: bar)
+      }
+    }
+    .padding(.horizontal, 15)
+    .padding(.vertical, open == .heard ? 10 : 14)
+    .frame(width: Self.width, alignment: .leading)
+    .background(Look.ground.opacity(0.97), in: shape)
+    .overlay { shape.strokeBorder(Look.surfaceStroke, lineWidth: 0.75) }
+    .clipShape(shape)
+  }
+}
+
+// MARK: Pieces
+
+/// A quiet control: only its word, underlined by attention instead of a frame.
+private struct PlainWord: ButtonStyle {
+  var color = Look.quiet
+  @State private var isHovered = false
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(Look.ours(12, .medium))
+      .foregroundStyle(isHovered ? Look.ink : color)
+      .opacity(configuration.isPressed ? 0.6 : 1)
+      .lineLimit(1)
+      .fixedSize()
+      .contentShape(Rectangle())
+      .onHover { isHovered = $0 }
+  }
+}
+
+/// Text that scrolls only when it is really long.
+private struct LongText: View {
+  let text: String
+  var font = Look.ours(14)
+  var limit: CGFloat = 300
+  @State private var height: CGFloat = 18
+  var body: some View {
+    ScrollView {
+      Text(text)
+        .font(font)
+        .foregroundStyle(Look.ink)
+        .lineSpacing(2.5)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+    }
+    .frame(height: min(max(height, 1), limit))
+    .scrollBounceBehavior(.basedOnSize)
+  }
+}
+
+private struct HeardWords: View {
+  let bar: QuickBar
+  var body: some View {
+    let words = bar.heardWords
+    Text(words)
+      .font(Look.yours(13.5, .regular))
+      .foregroundStyle(Look.ink.opacity(0.86))
+      .lineLimit(2)
+      .truncationMode(.head)
+      .fixedSize(horizontal: false, vertical: true)
+      .accessibilityLabel("Heard: \(words)")
+  }
+}
+
+/// Where a request is typed, or shown before it starts.
+private struct ComposeLine: View {
+  let bar: QuickBar
+  var isMain = false
+  @FocusState private var isFocused: Bool
+
+  var body: some View {
+    let interaction = bar.interaction
+    let hasDraft = !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    VStack(alignment: .leading, spacing: 9) {
+      HStack(alignment: .firstTextBaseline, spacing: 9) {
+        TextField(
+          "", text: Binding(get: { bar.text }, set: { bar.typed($0) }),
+          prompt: Text(prompt(interaction)).foregroundStyle(Look.quiet), axis: .vertical
+        )
+        .textFieldStyle(.plain)
+        .lineLimit(1...5)
+        .font(Look.yours(isMain ? 16 : 13.5, .regular))
+        .foregroundStyle(Look.ink)
+        .focused($isFocused)
+        .onSubmit { bar.submit() }
+        .onExitCommand { bar.escape() }
+        .accessibilityLabel(bar.isTaskActive ? "Redirect or queue instruction" : "Request")
+        Button {
+          bar.isActivelyListening || bar.isStartingMicrophone ? bar.silence() : bar.listen()
+        } label: {
+          Image(systemName: bar.isActivelyListening ? "mic.fill" : bar.isVoiceReady ? "mic" : "mic.slash")
+            .font(Look.ours(12.5, .medium))
+            .foregroundStyle(bar.isActivelyListening ? Look.falls : Look.quiet)
+            .frame(width: 20, height: 20)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(bar.isActivelyListening ? "Stop listening" : "Listen")
+        .help(bar.isActivelyListening ? "Turn the microphone off" : bar.speechStatusSummary.micTooltip)
+      }
+      if bar.isStarting {
+        HStack(spacing: 14) {
+          Button("Start now") { bar.runNow() }.buttonStyle(PlainWord(color: Look.falls))
+            .accessibilityLabel("Run now")
+          Button("Cancel") { bar.stopListeningOrDraft() }.buttonStyle(PlainWord())
+            .accessibilityLabel("Cancel start")
+        }
+      } else if isMain {
+        footer(interaction, hasDraft: hasDraft)
+      }
+    }
+    .task(id: bar.isPanelKey) {
+      // Focus is asked for only while this window owns the keyboard.
+      for _ in 0..<20 where bar.panel?.isKeyWindow == true && !(bar.panel?.firstResponder is NSText) {
+        isFocused = false
+        await Task.yield()
+        isFocused = true
+        try? await Task.sleep(for: .milliseconds(25))
+      }
+    }
+  }
+
+  private func prompt(_ interaction: InteractionPresentation) -> String {
+    if let words = bar.partialTranscript?.text, !words.isEmpty { return words }
+    if bar.isTaskActive { return "Change something" }
+    return bar.isActivelyListening ? "Say it, or type it" : "What should I do?"
+  }
+
+  private func footer(_ interaction: InteractionPresentation, hasDraft: Bool) -> some View {
+    let hint = bar.hintResolution
+    let isPlain = hint.suggestedAction == nil && !bar.showsNotice && !hasDraft
+    let isLong = hint.suggestedAction != nil
+    let row = isLong
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
+      : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
+    return row {
+      Group {
+        if isPlain, let openAISettings = bar.openAISettings {
+          Button(bar.aiSummary(), action: openAISettings).buttonStyle(.plain)
+            .help("Open AI provider and model settings")
+        } else {
+          Text(isPlain ? bar.aiSummary() : hint.text).lineLimit(5)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .font(Look.ours(11.5))
+      .foregroundStyle(Look.quiet)
+      if !isLong { Spacer(minLength: 0) }
+      if let action = hint.suggestedAction, let run = bar.recovery(for: action) {
+        Button(action.title, action: run).buttonStyle(PlainWord(color: Look.falls))
+      } else if hasDraft {
+        Button(interaction.typedSubmitTitle) { bar.submit() }
+          .buttonStyle(PlainWord(color: Look.falls))
+          .help("\(interaction.typedSubmitTitle) (Return)")
+      }
+    }
+  }
+}
+
+// MARK: Question
+
+private struct RailQuestion: View {
+  let bar: QuickBar
+  @State private var reply = ""
+  @State private var isArmed = false
+  @FocusState private var isReplying: Bool
+
+  var body: some View {
+    if let loop = bar.task {
+      Group {
+        switch loop.state {
+        case .confirming(let step, let reason): approval(loop, step, reason)
+        case .asking(let text) where loop.pendingVisualConsentID != nil: consent(loop, text)
+        case .asking(let text): question(loop, text)
+        default: paused(loop)
+        }
+      }
+      // Whoever was just clicking or typing does not allow something by accident.
+      .task(id: loop.pendingConfirmationID) {
+        isArmed = false
+        try? await Task.sleep(for: .milliseconds(300))
+        isArmed = !Task.isCancelled
+      }
+    }
+  }
+
+  @ViewBuilder private func approval(_ loop: AgentLoop, _ step: String, _ reason: String) -> some View {
+    let app = loop.approvalOffer?.approval.app
+    let why = (app.map { "In \($0). " } ?? "") + ApprovalDetails.parse(step: step, reason: reason).reason
+    VStack(alignment: .leading, spacing: 5) {
+      LongText(text: step + "?", font: Look.yours(15, .semibold), limit: 150)
+      Text(why)
+        .font(Look.ours(12.5))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("Approval needed. \(step). \(why)")
+    HStack(spacing: 8) {
+      Button("Allow") { decide(loop) { loop.respond(true) } }
+        .buttonStyle(WordButton(isMain: true))
+        .accessibilityHint("Performs only this step, once.")
+        .testButton("Agent Allow")
+      Button("Don’t") { decide(loop) { loop.respond(false) } }
+        .buttonStyle(WordButton())
+        .accessibilityLabel("Don’t allow")
+        .testButton("Agent Decline")
+      Spacer(minLength: 0)
+      Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }
+        .buttonStyle(PlainWord())
+        .accessibilityLabel("Stop task")
+    }
+    if let offer = loop.approvalOffer, offer.approval.kind != .paying {
+      let what = offer.approval.kind.title
+      Button(offer.canLast ? "Always allow \(what) in \(offer.approval.app)" : "Allow \(what) until this is done") {
+        decide(loop) { loop.allow(offer.canLast ? .always : .task) }
+      }
+      .buttonStyle(PlainWord(color: Look.falls))
+      .help(offer.canLast ? "Undo it in Settings → Permissions." : "Asks again in the next task.")
+      .testButton("Agent Always Allow")
+    }
+  }
+
+  private func decide(_ loop: AgentLoop, _ act: () -> Void) {
+    guard isArmed, case .confirming = loop.state else { return }
+    act()
+  }
+
+  @ViewBuilder private func question(_ loop: AgentLoop, _ text: String) -> some View {
+    LongText(text: text, font: Look.yours(14.5, .medium), limit: 180)
+    TextField(
+      "Your answer", text: $reply,
+      prompt: Text(bar.isAnswering ? "Say or type your answer" : "Type your answer").foregroundStyle(Look.quiet),
+      axis: .vertical
+    )
+    .textFieldStyle(.plain)
+    .lineLimit(1...4)
+    .font(Look.yours(14, .regular))
+    .foregroundStyle(Look.ink)
+    .focused($isReplying)
+    .onSubmit { answer(loop) }
+    .onExitCommand { bar.escape() }
+    .padding(.horizontal, 11)
+    .padding(.vertical, 8)
+    .background(Look.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .accessibilityLabel("Answer to question")
+    .task(id: bar.isPanelKey) { if bar.isPanelKey { isReplying = true } }
+    HStack(spacing: 12) {
+      Button("Answer") { answer(loop) }
+        .buttonStyle(WordButton(isMain: true))
+        .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .testButton("Agent Reply")
+      Button("You decide") { loop.answer("Decide yourself what fits my request best, and go on.") }
+        .buttonStyle(PlainWord())
+        .help("Windwake chooses what fits your request and goes on")
+      Spacer(minLength: 0)
+      Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }
+        .buttonStyle(PlainWord())
+        .accessibilityLabel("Stop task")
+    }
+  }
+
+  private func answer(_ loop: AgentLoop) {
+    let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, case .asking = loop.state, loop.pendingVisualConsentID == nil else { return }
+    reply = ""
+    loop.answer(text)
+  }
+
+  @ViewBuilder private func consent(_ loop: AgentLoop, _ text: String) -> some View {
+    LongText(text: text, font: Look.yours(14, .medium), limit: 180)
+    HStack(spacing: 8) {
+      Button("Look at it…") { bar.openVisualConsent?() }.buttonStyle(WordButton(isMain: true))
+        .accessibilityLabel("Review preview")
+      Button("Go on without") {
+        guard let id = loop.pendingVisualConsentID else { return }
+        _ = loop.resolveVisualConsent(id: id, approved: false)
+      }
+      .buttonStyle(WordButton())
+      .accessibilityHint("Does not send the picture and continues with Accessibility only.")
+    }
+  }
+
+  @ViewBuilder private func paused(_ loop: AgentLoop) -> some View {
+    Text("Paused")
+      .font(Look.yours(15, .semibold))
+      .foregroundStyle(Look.ink)
+    Text(loop.goal)
+      .font(Look.ours(12.5))
+      .foregroundStyle(Look.quiet)
+      .lineLimit(2)
+    HStack(spacing: 12) {
+      Button("Go on") { bar.resumeTask() }
+        .buttonStyle(WordButton(isMain: true))
+        .accessibilityLabel("Resume task")
+        .testButton("Agent Resume")
+      Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }
+        .buttonStyle(PlainWord())
+        .accessibilityLabel("Stop task")
+        .testButton("Agent Stop")
+    }
+  }
+}
+
+// MARK: Work
+
+private struct RailDetails: View {
+  let bar: QuickBar
+
+  var body: some View {
+    if let loop = bar.task {
+      Text(loop.goal)
+        .font(Look.yours(14, .medium))
+        .foregroundStyle(Look.ink)
+        .lineLimit(3)
+        .fixedSize(horizontal: false, vertical: true)
+        .help(loop.goal)
+      VStack(alignment: .leading, spacing: 5) {
+        ForEach(loop.log.suffix(4)) { StepLine(entry: $0) }
+        Text(now(loop))
+          .font(Look.ours(12))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if bar.takesRequest { ComposeLine(bar: bar) }
+      HStack(spacing: 14) {
+        Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }
+          .buttonStyle(WordButton())
+          .accessibilityLabel("Stop task")
+          .help("Stop (Esc)")
+          .testButton("Agent Stop")
+        if loop.isPaused {
+          Button("Go on") { bar.resumeTask() }
+            .buttonStyle(PlainWord(color: Look.falls))
+            .accessibilityLabel("Resume task")
+            .testButton("Agent Resume")
+        }
+        Spacer(minLength: 0)
+        Text(bar.aiSummary())
+          .font(Look.ours(10.5))
+          .foregroundStyle(Look.quiet)
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .help("What answers this task. \(bar.speechSummary?() ?? bar.speechStatusSummary.footerLabel)")
+      }
+    }
+  }
+
+  private func now(_ loop: AgentLoop) -> String {
+    if loop.isPaused {
+      return loop.isUserInControl
+        ? "You have the Mac. I go on when you are done." : loop.pausedReason ?? "Paused."
+    }
+    if case .running = loop.log.last?.outcome { return "Doing it now…" }
+    let status = FailureDiagnostics.sanitize(bar.observationStatus, maxLength: 120)
+    return status.isEmpty ? "Thinking about the next step…" : status + "…"
+  }
+}
+
+private struct StepLine: View {
+  let entry: AgentLoop.Entry
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      Text(sign).font(Look.ours(11, .semibold)).foregroundStyle(Look.quiet).frame(width: 11)
+      Text(entry.text)
+        .font(Look.ours(12.5))
+        .foregroundStyle(entry.outcome == .done || entry.outcome == .running ? Look.ink : Look.quiet)
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("\(spoken): \(entry.text)")
+    .help(help)
+  }
+  private var sign: String {
+    switch entry.outcome {
+    case .running: "›"
+    case .done: "✓"
+    case .failed: "!"
+    case .declined: "–"
+    }
+  }
+  private var spoken: String {
+    switch entry.outcome {
+    case .running: "Running"
+    case .done: "Done"
+    case .failed: "Failed"
+    case .declined: "Declined"
+    }
+  }
+  private var help: String {
+    if case .failed(let reason) = entry.outcome { return reason }
+    return entry.text
+  }
+}
+
+// MARK: End
+
+private struct RailAnswer: View {
+  let bar: QuickBar
+  @State private var isCopied = false
+
+  var body: some View {
+    let text = bar.resultText
+    LongText(text: text)
+    HStack(spacing: 14) {
+      Button(isCopied ? "Copied" : "Copy") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        isCopied = true
+      }
+      .buttonStyle(PlainWord())
+      .accessibilityLabel(isCopied ? "Answer copied" : "Copy answer")
+      Spacer(minLength: 0)
+      Button("Close") { bar.foldResult() }
+        .buttonStyle(PlainWord())
+        .accessibilityLabel("Dismiss")
+        .testButton("Agent Clear")
+    }
+    .onChange(of: text) { isCopied = false }
+    if bar.isPanelKey { ComposeLine(bar: bar) }
+  }
+}
+
+private struct RailStopped: View {
+  let bar: QuickBar
+
+  var body: some View {
+    if let loop = bar.task, case .stopped(let reason) = loop.state {
+      let failure: FailureDiagnostics? = {
+        guard case .failed(let why, let origin) = bar.phase else { return nil }
+        return .classify(
+          reason: why, origin: origin, stepCount: loop.log.count,
+          speechStatusLabel: bar.speechSummary?() ?? bar.speechStatusSummary.footerLabel)
+      }()
+      let done = loop.log.count { $0.outcome == .done }
+      LongText(
+        text: failure?.safeSummary ?? FailureDiagnostics.sanitize(reason, maxLength: 260),
+        font: Look.yours(14, .medium), limit: 150)
+      Text(summary(done, hint: failure?.recoveryHint))
+        .font(Look.ours(12))
+        .foregroundStyle(Look.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+      HStack(spacing: 12) {
+        Button("Try again") { bar.retryLast() }
+          .buttonStyle(WordButton(isMain: true))
+          .accessibilityLabel("Retry task")
+        if failure?.primaryActions.contains(.openAISettings) == true, let open = bar.openAISettings {
+          Button("AI settings", action: open).buttonStyle(PlainWord())
+        } else if failure?.primaryActions.contains(.openAccessibilitySettings) == true,
+          let open = bar.openAccessibilitySettings
+        {
+          Button("Accessibility settings", action: open).buttonStyle(PlainWord())
+        }
+        Spacer(minLength: 0)
+        if let failure {
+          Button("Copy details") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(failure.diagnosticText, forType: .string)
+          }
+          .buttonStyle(PlainWord())
+          .help("Copies the error without prompts, keys or screen contents")
+        }
+        Button("Close") { bar.foldResult() }.buttonStyle(PlainWord()).accessibilityLabel("Dismiss")
+      }
+      if bar.isPanelKey { ComposeLine(bar: bar) }
+    }
+  }
+
+  private func summary(_ done: Int, hint: String?) -> String {
+    let steps = done == 0 ? "No step was finished." : done == 1 ? "One step was done before." : "\(done) steps were done before."
+    return hint.map { "\(steps) \($0)" } ?? steps
+  }
+}
