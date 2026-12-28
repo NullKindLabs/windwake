@@ -32,8 +32,8 @@ import OpenfallCore
   @ObservationIgnored private var looking: Task<LessonReader.Field?, Never>?
   /// Whether there is a field is not known yet.
   @ObservationIgnored private var isLooking = false
-  /// Set while the field may be one the cursor was in already when the app came to the front.
-  @ObservationIgnored private var keysAtEntry: UInt32?
+  /// The field the cursor was in already when the app came to the front, and the keys until then.
+  @ObservationIgnored private var entry: (field: Task<LessonReader.Field?, Never>?, keys: UInt32)?
   /// The field that was left last.
   @ObservationIgnored private var lastVisit: Task<LessonReader.Field?, Never>?
   @ObservationIgnored private var reading: Task<LessonReader.Text?, Never>?
@@ -117,7 +117,7 @@ import OpenfallCore
     ending?.cancel()
     looking?.cancel()
     (field, looking, reading, line, keys, hasPasted, isInMenu) = (nil, nil, nil, nil, 0, false, false)
-    (isLooking, willRead, lastVisit, keysAtEntry) = (false, false, nil, nil)
+    (isLooking, willRead, lastVisit, entry) = (false, false, nil, nil)
     let asleep = woken.filter { NSRunningApplication(processIdentifier: $0.key) != nil }
     woken = [:]
     if !asleep.isEmpty { Task.detached(priority: .utility) { for (pid, flag) in asleep { LessonReader.wake(pid, flag, false) } } }
@@ -157,7 +157,7 @@ import OpenfallCore
       }
     }
     lookForField()
-    keysAtEntry = Self.allKeys
+    entry = (looking, Self.allKeys)
   }
   /// How many keys were pressed on this Mac, and never which. It counts on in password fields too.
   private static var allKeys: UInt32 { CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown) }
@@ -327,17 +327,15 @@ import OpenfallCore
   }
 
   private func leaveField(isSubmit: Bool) {
-    // The cursor was only left there.
-    let isUntouched = keysAtEntry == Self.allKeys && !hasPasted
-    keysAtEntry = nil
+    let untouched = entry?.keys == Self.allKeys && !hasPasted ? entry?.field : nil
     // One that is still being looked for is waited for, not given up.
     let visit = LessonReader.Visit(
       field: field, looking: looking, last: reading, keys: keys, hasPasted: hasPasted, isSubmit: isSubmit,
-      pid: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0, isUntouched: isUntouched, before: lastVisit)
+      pid: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0, untouched: untouched, before: lastVisit)
     (field, looking, reading, keys, hasPasted) = (nil, nil, nil, 0, false)
     (isLooking, willRead) = (false, false)
     guard visit.field != nil || visit.looking != nil else { return }
-    lastVisit = isUntouched ? nil : Task.detached { await visit.seen }
+    lastVisit = Task.detached { await visit.isUntouched ? nil : await visit.seen }
     add { await LessonReader.left(visit) }
   }
 }
@@ -463,12 +461,20 @@ enum LessonReader {
     let hasPasted: Bool
     let isSubmit: Bool
     let pid: pid_t
-    let isUntouched: Bool
+    /// The field the cursor was in from the start, when no key was pressed since.
+    let untouched: Task<Field?, Never>?
     /// The visit before this one. It tells whether that was to the same password field.
     let before: Task<Field?, Never>?
+    /// The cursor was only left there.
+    var isUntouched: Bool {
+      get async {
+        guard let first = await untouched?.value, let field = await seen else { return false }
+        return first == field
+      }
+    }
     var isKnownPassword: Bool {
       get async {
-        if isUntouched { return true }
+        if await isUntouched { return true }
         guard let field = await seen, field.isHidden, let last = await before?.value else { return false }
         return last == field
       }

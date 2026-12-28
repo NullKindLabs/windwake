@@ -194,13 +194,13 @@ import OpenfallCore
     data.append(10)
     guard line.unsent < 32 else { return hangUp(socket) }
     line.unsent += 1
-    let out = line.out, sent = data
-    Task { [weak self] in
-      let isThere = await withCheckedContinuation { next in
-        out.async { next.resume(returning: AgentWay.send(sent, to: socket, within: 5)) }
+    // Put in line at once, so that it is before the end of the connection.
+    line.out.async { [data] in
+      let isThere = AgentWay.send(data, to: socket, within: 5)
+      Task { @MainActor [weak self] in
+        line.unsent -= 1
+        if !isThere, let self, self.lines[socket] === line { self.hangUp(socket) }
       }
-      line.unsent -= 1
-      if !isThere, let self, self.lines[socket] === line { self.hangUp(socket) }
     }
   }
 
