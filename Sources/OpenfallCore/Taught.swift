@@ -198,15 +198,20 @@ public struct Lesson: Equatable, Sendable {
     }
     parts.queryItems = kept.isEmpty ? nil : Array(kept.prefix(6))
     // "/reset/3fa9…" lets in whoever has it.
-    let keys: Set<String> = [
-      "reset", "verify", "verification", "confirm", "invite", "invitation", "token", "magic", "auth", "login", "signin", "activate", "unsubscribe",
-      "password", "secret", "key",
+    let always: Set<String> = [
+      "reset", "verify", "verification", "confirm", "confirmation", "invite", "invites", "invitation", "invitations", "token", "magic",
+      "activate", "activation", "unsubscribe", "join",
     ]
-    var way: [Substring] = [], isKeyNext = false
+    // After these a page may follow as well: "/login/help".
+    let sometimes: Set<String> = ["auth", "login", "signin", "password", "secret", "key"]
+    var way: [Substring] = [], isKey = false, isMaybeKey = false
     for piece in parts.path.split(separator: "/", omittingEmptySubsequences: false) {
+      if isKey, !piece.isEmpty { break }
+      let isMixed = piece.contains(where: \.isUppercase) && piece.contains(where: \.isLowercase)
+      if isMaybeKey, isMixed || piece.count >= 16 || piece.contains(where: \.isNumber) { break }
       let words = AgentPolicy.words(String(piece))
-      if isKeyNext, piece.contains(where: \.isNumber) || piece.count >= 16 { break }
-      isKeyNext = isKeyNext || !keys.isDisjoint(with: words)
+      isKey = !always.isDisjoint(with: words)
+      isMaybeKey = isMaybeKey || !sometimes.isDisjoint(with: words)
       way.append(piece)
     }
     parts.path = way.joined(separator: "/")

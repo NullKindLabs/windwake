@@ -281,6 +281,7 @@ import UserNotifications
           pid: watch.pid, app: watch.app, browser: watch.isBrowser, tabs: false, window: watch.window.element)
       }.value
       guard !Task.isCancelled else { return }
+      if Desktop.isLocked { continue }
       // A minimized window can say nothing for a while. A closed one never says anything again.
       if read.isGone {
         failures += 1
@@ -292,6 +293,8 @@ import UserNotifications
           let raw = try await ask(WindowWatch.system, WindowWatch.question(watch.sight, screen: read.state))
           guard !Task.isCancelled else { return }
           failures = 0
+          while Desktop.isLocked, !Task.isCancelled { try? await Task.sleep(for: .seconds(3), tolerance: .seconds(1)) }
+          guard !Task.isCancelled else { return }
           if let answer = WindowWatch.answer(raw) {
             say(answer)
             if let then = watch.then { runWhenQuiet(then, id: watch.id, app: app, seen: (watch.window, title)) }

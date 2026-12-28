@@ -1177,20 +1177,23 @@ enum ScreenReader {
     guard found.names == path else {
       throw Problem("That menu changed. It has “\(ScreenState.clean(found.names.joined(separator: " > "), 100))” now.")
     }
-    guard let item = found.items.last?.element else { return }
-    guard !MenuBar.opensMenu(item) else {
+    guard let item = found.items.last, let top = found.items.first else { return }
+    let (isMenu, isEnabled, place) = await Task.detached(priority: .userInitiated) {
+      (MenuBar.opensMenu(item.element), MenuBar.isEnabled(item.element), Self.frame(of: top.element))
+    }.value
+    try Task.checkCancellation()
+    guard !isMenu else {
       throw Problem("“\(ScreenState.clean(found.names.last ?? "", 60))” is a menu. Name the command in it too.")
     }
-    guard MenuBar.isEnabled(item) else {
+    guard isEnabled else {
       throw Problem("“\(ScreenState.clean(found.names.joined(separator: " > "), 100))” is greyed out now.")
     }
     try requireControl()
     guard app.isActive else { throw Problem("\(screen.app) is not in front any more.") }
-    pointer?.point(at: found.items.first.flatMap { Self.frame(of: $0.element) }, doing: "Choose \(found.names.last ?? "")", presses: true)
-    let press = AXRef(element: item)
+    pointer?.point(at: place, doing: "Choose \(found.names.last ?? "")", presses: true)
     let result = await Task.detached(priority: .userInitiated) {
-      AXUIElementSetMessagingTimeout(press.element, 1)
-      return AXUIElementPerformAction(press.element, kAXPressAction as CFString)
+      AXUIElementSetMessagingTimeout(item.element, 1)
+      return AXUIElementPerformAction(item.element, kAXPressAction as CFString)
     }.value
     // An app that opens a question at once answers only when that is closed.
     guard result == .success || result == .cannotComplete else { throw Problem("That command could not be chosen.") }

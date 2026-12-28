@@ -435,6 +435,15 @@ enum KeyStore {
       return nil
     }
     door.begin()
+    // A program must not go on behind the lock screen, not even with steps it has given already.
+    DistributedNotificationCenter.default().addObserver(
+      forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, self.agent.loop.isForeign, self.agent.loop.state.isActive else { return }
+        self.agent.stop("The screen was locked.")
+      }
+    }
   }
 
   /// Saved names, times and watched windows. What they start goes through the bar like anything else.

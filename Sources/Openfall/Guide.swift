@@ -158,7 +158,7 @@ import OpenfallCore
       hide()
       lookAgain(after: .milliseconds(140), isMoved: true)
     case .keyDown:
-      guard takesText, isInField else { return lookAgain(after: .milliseconds(120)) }
+      guard takesText, isInField, isShown else { return lookAgain(after: .milliseconds(120)) }
       if [36, 76, 48].contains(event.keyCode) { return finish(.done) }
       // Copying from it or closing its window fills in nothing. Pasting does.
       if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() != "v" {
@@ -168,7 +168,7 @@ import OpenfallCore
       pausing?.cancel()
       pausing = Task { [weak self] in
         try? await Task.sleep(for: .milliseconds(2500))
-        if !Task.isCancelled, let self, self.isInField, self.isInFront { self.finish(.done) }
+        if !Task.isCancelled, let self, self.isInField, self.isShown, self.isInFront { self.finish(.done) }
       }
     default: lookAgain(after: .milliseconds(150))
     }

@@ -710,6 +710,7 @@ public struct ResponsesSSEParser: Sendable {
     case "response.incomplete":
       lastOutcome = .incomplete
       let responseObj = object["response"] as? [String: Any]
+      noteUsage(responseObj)
       let details = responseObj?["incomplete_details"] as? [String: Any]
       let reason = Self.sanitizedMessage(
         details?["reason"] as? String, maxLength: 160, secrets: secrets) ?? "unknown reason"
@@ -718,6 +719,7 @@ public struct ResponsesSSEParser: Sendable {
     case "response.failed":
       lastOutcome = .streamError
       let responseObj = object["response"] as? [String: Any]
+      noteUsage(responseObj)
       let errorObj = (responseObj?["error"] as? [String: Any]) ?? (object["error"] as? [String: Any])
       throw errorFromObject(errorObj, fallbackPrefix: "Response failed")
 
@@ -738,6 +740,7 @@ public struct ResponsesSSEParser: Sendable {
         )
         throw Problem("Incomplete response.completed payload (\(diag)). Nothing was executed.")
       }
+      noteUsage(responseObj)
       if let rawError = responseObj["error"], !(rawError is NSNull) {
         lastOutcome = .streamError
         throw errorFromObject(rawError as? [String: Any], fallbackPrefix: "Response completed with error")
@@ -775,16 +778,19 @@ public struct ResponsesSSEParser: Sendable {
         lastOutcome = .malformed
         throw Problem("Empty response. Nothing was executed.")
       }
-      let usage = Self.extractUsage(from: responseObj["usage"] as? [String: Any])
-      lastUsage = usage
       lastOutcome = .completed
-      let result = ResponsesCompletion(text: text, tokens: usage?.totalTokens)
+      let result = ResponsesCompletion(text: text, tokens: lastUsage?.totalTokens)
       completed = result
       return result
 
     default:
       return nil
     }
+  }
+
+  /// It was used and is paid for, whether the answer is any good or not.
+  private mutating func noteUsage(_ response: [String: Any]?) {
+    lastUsage = Self.extractUsage(from: response?["usage"] as? [String: Any])
   }
 
   private func containsRefusal(inItem item: [String: Any]) -> Bool {

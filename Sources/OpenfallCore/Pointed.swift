@@ -43,6 +43,11 @@ public struct Pointed: Equatable, Sendable {
       && a.place?.x == b.place?.x && a.place?.y == b.place?.y
   }
 
+  /// Without text that was selected in another app.
+  func withoutSelection() -> Pointed {
+    Pointed(app: app, kind: kind, name: name, help: help, value: value, link: link, around: around, isSecure: isSecure, place: place)
+  }
+
   /// With the number it has on `screen`, when only one control there can be meant.
   func rendered(on screen: ScreenState) -> String {
     guard app == screen.app, !name.isEmpty else { return rendered }

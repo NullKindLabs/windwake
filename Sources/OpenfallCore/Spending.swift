@@ -352,7 +352,7 @@ public final class Spending: @unchecked Sendable {
     }
     do {
       let (reply, use) = try await ask()
-      settle(use ?? .estimate(sent: sent))
+      settle(use ?? wasted() ?? .estimate(sent: sent))
       return reply
     } catch {
       let isGivenUp = error is CancellationError || (error as? URLError)?.code == .cancelled

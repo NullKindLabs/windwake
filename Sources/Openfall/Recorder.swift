@@ -198,7 +198,10 @@ import OpenfallCore
       }
       return { $0.clicked(hit.name, kind: hit.kind, isDouble: isDouble) }
     }
-    Task { [weak self] in self?.isInMenu = await hit.value?.isMenuBar == true }
+    Task { [weak self, session] in
+      let isInMenu = await hit.value?.isMenuBar == true
+      if let self, self.session === session { self.isInMenu = isInMenu }
+    }
     lookForField()
   }
 

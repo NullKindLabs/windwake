@@ -93,6 +93,9 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     return parts.joined(separator: " ")
   }
 
+  /// It looks at what the user does.
+  var watches: Bool { if case .lesson = start { true } else { false } }
+
   /// Whether the user said it. What a page asks for must not come back day after day.
   public func isFrom(_ goal: String) -> Bool {
     let said = AgentPolicy.words(ScreenState.folded(goal, limit: 20_000))
@@ -108,8 +111,10 @@ public struct KeptOrder: Codable, Equatable, Sendable {
             && said.contains { $0.commonPrefix(with: word).count >= min(4, word.count) }
         }
     case .lesson:
-      // "Summarize this report" wants no eyes on the user, whatever the lesson is called.
-      guard !Set(said).isDisjoint(with: Self.watching) else { return false }
+      // "Show me the report" wants no eyes on the user, whatever the lesson is called.
+      let whole = " " + said.joined(separator: " ") + " "
+      guard Self.watching.contains(where: { whole.contains(" \($0) ") }), !Self.ownLearning.contains(where: { whole.contains(" \($0) ") })
+      else { return false }
     case .time(_, let every?):
       guard Self.repeats(every.days, in: said) else { return false }
     case .time:
@@ -205,12 +210,17 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "half", "quarter",
     "ein", "eins", "zwei", "drei", "vier", "funf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwolf", "halb",
   ]
-  private static let watching: Set<String> = [
-    "watch", "learn", "teach", "teaching", "record", "observe", "show", "showing", "demonstrate",
-    "schau", "lerne", "lern", "zeig", "zeige", "beobachte", "merk", "merke", "regarde", "apprends", "montre", "montrer", "observe",
-    "mira", "aprende", "enseno", "ensenar", "muestro", "observa", "dekho", "dekh", "sikho", "seekho", "sikhata", "sikhati",
-    "देखो", "सीखो", "सिखाता", "सिखाती",
+  // Only what asks Windwake itself to look. Anything else is asked about first.
+  private static let watching = [
+    "watch me", "watch what i", "watch how i", "watch while i", "watch and learn", "learn this", "learn that", "learn it", "learn how i",
+    "learn what i", "learn from me", "learn my", "teach you", "show you", "record me", "record what i", "record this as", "observe me",
+    "schau zu", "schau mir", "lerne das", "lerne dies", "lerne es", "lern das", "beobachte mich", "zeige dir", "zeig dir", "bringe dir",
+    "regarde moi", "regarde ce que je", "regarde comment je", "apprends ca", "apprends cela", "apprends ceci", "te montre", "t apprends",
+    "mirame", "mira como", "mira lo que", "aprende esto", "aprende eso", "te enseno", "te muestro", "observame",
+    "mujhe dekho", "dekho main", "isko sikho", "yeh sikho", "ye sikho", "yeh seekho", "ye seekho", "sikhata hoon", "sikhati hoon",
+    "मुझे देखो", "यह सीखो", "ये सीखो", "सिखाता हूँ", "सिखाती हूँ",
   ]
+  private static let ownLearning = ["me learn", "i learn", "want to learn", "like to learn", "need to learn", "to me learn"]
   private static let making: Set<String> = [
     "make", "build", "create", "design", "generate", "code", "program", "mach", "mache", "bau", "baue", "erstelle", "erstell",
     "programmiere", "fabrique", "cree", "haz", "hazme", "crea", "creame", "banao", "bana", "banado", "banaiye",

@@ -2286,9 +2286,12 @@ public enum AgentPrompt {
             if let pointed, isShown, thingGoal != context.effectiveGoal, Pointed.isMeant(by: context.effectiveGoal) {
               thingGoal = context.effectiveGoal
               // Read when the word was said, so this is mostly there already.
-              if let it = await pointed(), !AgentPolicy.isBlocked(app: it.app),
-                !rules.everyday || activeGranted.contains(it.app)
-              { thing = it }
+              func mayRead(_ app: String) -> Bool {
+                !AgentPolicy.isBlocked(app: app) && (!rules.everyday || activeGranted.contains(app))
+              }
+              if let it = await pointed(), mayRead(it.app) {
+                thing = it.selectedIn.isEmpty || mayRead(it.selectedIn) ? it : it.withoutSelection()
+              }
               guard isCurrent(run) else { return }
               if isStalePlanning(generation) {
                 discardStalePlanning()
@@ -2567,7 +2570,7 @@ public enum AgentPrompt {
           }
           // What a page says must not come back day after day.
           if !order.isFrom(context.policyUserWords) {
-            let response = await confirm(summary, order.isLater ? "This will run later, and your request does not say so." : "Your request does not say so.")
+            let response = await confirm(summary, order.isLater ? "This will run later, and your request does not say so." : order.watches ? "I would see what you click and type until you are done." : "Your request does not say so.")
             guard isCurrent(run) else { return }
             switch response {
             case .cancelled: return

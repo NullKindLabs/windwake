@@ -671,7 +671,9 @@ import SwiftUI
 
   /// The strip and its drawer stay for as long as the user is watched.
   func watchingChanged() {
-    if isWatching { if !isOpen { open(takesKeyboard: false) } } else if isOpen { foldWhenRead() }
+    guard isWatching else { return isOpen ? foldWhenRead() : () }
+    if !isOpen { open(takesKeyboard: false) } else if isDocked { undock() }
+    updatePanelForImagePreview()
   }
 
   /// Another program begins to use the Mac: the strip shows it, without the microphone or the keyboard.
@@ -1200,7 +1202,7 @@ import SwiftUI
   }
 
   private func hidePanelForImagePreview() {
-    guard let panel, !isPanelHiddenForImagePreview else { return }
+    guard let panel, !isPanelHiddenForImagePreview, !isWatching else { return }
     isPanelHiddenForImagePreview = true
     panelWasKeyBeforeImagePreview = panel.isKeyWindow
     panel.orderOut(nil)
@@ -1208,7 +1210,7 @@ import SwiftUI
 
   private func updatePanelForImagePreview() {
     guard let panel else { return }
-    if isImagePreviewOrSheetPresented() {
+    if !isWatching, isImagePreviewOrSheetPresented() {
       hidePanelForImagePreview()
       return
     }

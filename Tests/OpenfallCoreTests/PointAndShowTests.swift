@@ -137,6 +137,18 @@ import Foundation
     let (_, third) = try await run(PlainWorld(), [answer], goal: "what is this", setUp: { $0.pointed = { hidden } })
     let blocked = await third.prompts[0]
     expect(!blocked.contains("secret thing"))
+    // What is selected in another app belongs to that one.
+    let both = Pointed(app: "Shop", kind: "button", name: "New report", selected: "salary list", selectedIn: "Notes")
+    let (_, fourth) = try await run(PlainWorld(), [answer], goal: "what is this", setUp: { loop in
+      loop.approvals = { .all }
+      loop.pointed = { both }
+    })
+    let kept = await fourth.prompts[0]
+    expect(kept.contains("POINTED AT") && !kept.contains("salary list"), "Notes was not allowed")
+    var parser = ResponsesSSEParser()
+    _ = try? parser.feed(line: #"data: {"type":"response.incomplete","response":{"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}"#)
+    _ = try? parser.feed(line: "")
+    expect(parser.lastUsage?.totalTokens == 30, "an answer that was cut off is paid for")
   }
 
   // MARK: Showing
@@ -278,6 +290,9 @@ import Foundation
     for field in ["Verification code", "One-time code", "PIN", "Card number", "Code", "CVC"] { expect(Lesson.isSensitive(field: field), field) }
     for field in ["Postal code", "Title", "Search", "Opinion"] { expect(!Lesson.isSensitive(field: field), field) }
     expect(Lesson.address("https://example.com/reset/3fa9c2") == "https://example.com/reset")
+    expect(Lesson.address("https://example.com/invite/AbCdEfGh") == "https://example.com/invite")
+    expect(Lesson.address("https://example.com/login/xYzAbCd") == "https://example.com/login")
+    expect(Lesson.address("https://example.com/login/help") == "https://example.com/login/help")
     expect(Lesson.address("https://example.com/orders/1234/edit") == "https://example.com/orders/1234/edit")
     expect(lesson.steps.count == 4 && lesson.steps.allSatisfy { if case .yourself = $0 { true } else { false } })
   }
@@ -356,7 +371,12 @@ import Foundation
   private func asksToWatch() {
     func order(_ name: String) -> KeptOrder { KeptOrder(start: .lesson(name), request: nil) }
     expect(order("weekly check").isFrom("watch me and learn this as weekly check") && order("report").isFrom("learn how I do the report"))
-    expect(!order("report").isFrom("summarize this report"), "nobody is watched because of a word in a request")
+    for said in ["summarize this report", "show me the report", "help me learn this report", "watch the report video", "record the report"] {
+      expect(!order("report").isFrom(said), "nobody is watched because of a word in a request: \(said)")
+    }
+    for said in ["let me show you the report", "watch me do the report", "learn this as report", "I'll teach you the report"] {
+      expect(order("report").isFrom(said), said)
+    }
   }
 
   private func findsMenuCommands() {
