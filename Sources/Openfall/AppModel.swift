@@ -47,6 +47,9 @@ enum KeyStore {
   /// Bounded stable-ID ledger for local voice controls (stop/pause/resume/dismiss).
   @ObservationIgnored private var handledVoiceLocalIDs: Set<UUID> = []
   @ObservationIgnored private var handledVoiceLocalOrder: [UUID] = []
+  /// Coalesces permission notifications so repeated activation/accessibility events issue one TCC scan.
+  @ObservationIgnored private var permissionCheckTask: Task<Void, Never>?
+  @ObservationIgnored private var lastPermissionCheck: ContinuousClock.Instant?
 
   var microphoneStatus: MicrophonePermissionState { .from(microphone) }
 
@@ -131,6 +134,8 @@ enum KeyStore {
     approvals = Approvals(
       everyday: defaults.bool(forKey: "asksEveryday"),
       serious: defaults.object(forKey: "asksSerious") as? Bool ?? true)
+    // The initial permission properties above already sampled TCC once at launch.
+    lastPermissionCheck = ContinuousClock.now
   }
 
   /// Registers SwiftUI's `openSettings` action while `HomeWindow` is mounted.
@@ -560,16 +565,41 @@ enum KeyStore {
       forName: Notification.Name("com.apple.accessibility.api"), object: nil, queue: .main
     ) { [weak self] _ in
       Task { @MainActor in
-        try? await Task.sleep(for: .milliseconds(300))
-        self?.checkPermissions()
+        self?.schedulePermissionCheck(after: .milliseconds(300))
       }
     }
     NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-    ) { [weak self] _ in MainActor.assumeIsolated { self?.checkPermissions() } }
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.schedulePermissionCheck() }
+    }
+  }
+
+  /// Requests one permission scan, coalescing notification bursts and capping TCC reads.
+  /// Permission state is still refreshed on live activation/accessibility notifications.
+  private func schedulePermissionCheck(after delay: Duration = .zero) {
+    guard permissionCheckTask == nil else { return }
+    let minimumInterval = Duration.milliseconds(250)
+    let now = ContinuousClock.now
+    var wait = delay
+    if let lastPermissionCheck {
+      let elapsed = now - lastPermissionCheck
+      if elapsed < minimumInterval {
+        wait = max(wait, minimumInterval - elapsed)
+      }
+    }
+    permissionCheckTask = Task { @MainActor [weak self] in
+      if wait > .zero { try? await Task.sleep(for: wait) }
+      guard let self, !Task.isCancelled else { return }
+      self.permissionCheckTask = nil
+      self.checkPermissions()
+    }
   }
 
   func checkPermissions() {
+    permissionCheckTask?.cancel()
+    permissionCheckTask = nil
+    lastPermissionCheck = ContinuousClock.now
     // Setting a value again would redraw the window.
     let control = AXIsProcessTrusted()
     if control != canControl { canControl = control }

@@ -784,6 +784,76 @@ import Foundation
     }
     check(!home.contains("get: { bar.isOpen ? bar.text : \"\" }"), "HomeWindow keeps active task input available")
 
+    // Performance guardrails: precompiled diagnostics rules, single-pass HomeWindow render data,
+    // coalesced permission scans, and deduplicated ProviderController account sync.
+    let statusSource = source("Sources/Openfall/StatusPresentation.swift")
+    check(
+      statusSource.contains("private static let redactionRules: [RedactionRule]"),
+      "FailureDiagnostics compiles redaction rules once")
+    check(
+      !statusSource.contains("let rules: [(String, String)] = ["),
+      "FailureDiagnostics no longer recompiles regex rules per sanitize call")
+    check(
+      statusSource.contains("for rule in Self.redactionRules where rule.trigger.matches(text)"),
+      "FailureDiagnostics gates precompiled rules by cheap trigger markers")
+    check(
+      statusSource.contains("private static let failureMarkers = ["),
+      "FailureDiagnostics keeps failure markers precomputed")
+    check(appModel.contains("private func schedulePermissionCheck("),
+      "AppModel coalesces permission notification scans")
+    check(appModel.contains("permissionCheckTask == nil"),
+      "AppModel skips overlapping permission checks while one is pending")
+    check(appModel.contains("let minimumInterval = Duration.milliseconds(250)"),
+      "AppModel caps repeated TCC permission scans during notification bursts")
+    check(appModel.contains("private(set) var canControl = AXIsProcessTrusted()"),
+      "AppModel keeps cached Accessibility state for view reads")
+    check(appModel.contains("private(set) var microphone = AVCaptureDevice.authorizationStatus(for: .audio)"),
+      "AppModel keeps cached microphone state for view reads")
+    check(appModel.contains("var microphoneStatus: MicrophonePermissionState { .from(microphone) }"),
+      "AppModel microphoneStatus reads cached state, not TCC")
+    check(!home.contains("AXIsProcessTrusted") && !home.contains("AVCaptureDevice"),
+      "HomeWindow never queries TCC while rendering")
+    check(
+      home.contains("let phase = TaskPhase.from(bar: bar, loop: task, sessionSnapshot: model.agentSessionSnapshot)"),
+      "HomeWindow computes TaskPhase once per body")
+    check(home.contains("let interaction = bar.interaction"),
+      "HomeWindow computes interaction once per body")
+    check(home.contains("let missing = model.missing"),
+      "HomeWindow computes missing setup items once per body")
+    check(home.contains(".onChange(of: missing.count)"),
+      "HomeWindow reuses the single missing snapshot for drawer observation")
+    check(home.contains("private struct HomeAirflowRibbon: View"),
+      "HomeWindow isolates live mic-level redraws for the ribbon")
+    check(home.contains("private struct HomeStateBadge: View"),
+      "HomeWindow isolates live mic-level redraws for the state badge")
+    check(home.contains("let status = self.status"),
+      "HistoryRow computes status once per body")
+    check(!home.contains("private var phase: TaskPhase"),
+      "HomeWindow no longer recomputes phase through a view property")
+    let providers = source("Sources/Openfall/ProviderController.swift")
+    check(
+      providers.contains("private func syncActiveAccountState(loadCachedCatalog: Bool = true)"),
+      "ProviderController allows callers that refresh next to skip the duplicate cached sync")
+    check(
+      providers.components(separatedBy: "syncActiveAccountState(loadCachedCatalog: false)").count >= 4,
+      "ProviderController skips duplicate cached sync on provider switch/account switch/sign-in")
+    check(
+      providers.contains("if catalogError != nil { catalogError = nil }"),
+      "ProviderController avoids no-op observable catalog invalidations")
+    check(
+      providers.contains("self.catalog != snapshot"),
+      "ProviderController avoids rewriting an unchanged catalog snapshot")
+    let providerStart = providers.range(of: "func start() {")
+    let activeMarker = providers.range(of: "// MARK: Active Account & Immutable Selection")
+    if let providerStart, let activeMarker, providerStart.upperBound < activeMarker.lowerBound {
+      let startBlock = String(providers[providerStart.lowerBound..<activeMarker.lowerBound])
+      check(
+        !startBlock.contains("syncActiveAccountState("),
+        "ProviderController start does not duplicate the init account sync")
+    } else {
+      check(false, "ProviderController start block remains inspectable")
+    }
+
     // Panel: busy typed input redirects instead of being silently ignored; stop uses controller stop.
     let panel = stripComments(source("Sources/Openfall/Panel.swift"))
     for token in [

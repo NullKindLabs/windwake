@@ -17,10 +17,10 @@ import SwiftUI
     didSet {
       guard provider != oldValue else { return }
       preferences.provider = provider
-      connection = nil
-      testResult = nil
-      missingPreviousModelID = nil
-      syncActiveAccountState()
+      if connection != nil { connection = nil }
+      if testResult != nil { testResult = nil }
+      if missingPreviousModelID != nil { missingPreviousModelID = nil }
+      syncActiveAccountState(loadCachedCatalog: false)
       refreshCatalog(force: false)
     }
   }
@@ -29,8 +29,8 @@ import SwiftUI
     didSet {
       guard key != oldValue else { return }
       if provider.isOpenCode {
-        connection = nil
-        testResult = nil
+        if connection != nil { connection = nil }
+        if testResult != nil { testResult = nil }
       }
       if !isTestHost, !isStarting, provider.isOpenCode {
         scheduleKeyCatalogRefresh()
@@ -304,7 +304,8 @@ import SwiftUI
       key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
     }
     loadSavedOpenCodeKey()
-    syncActiveAccountState()
+    // Initial account state was already synchronized in init; refreshCatalog below reloads the
+    // cache/fresh catalog once without cancelling a redundant cached sync task.
     if !isTestHost {
       refreshCatalog(force: false)
     }
@@ -549,10 +550,10 @@ import SwiftUI
 
   func selectModel(_ descriptor: ModelDescriptor) {
     guard descriptor.provider == provider else { return }
-    selectedModel = descriptor
-    missingPreviousModelID = nil
-    connection = nil
-    testResult = nil
+    if selectedModel != descriptor { selectedModel = descriptor }
+    if missingPreviousModelID != nil { missingPreviousModelID = nil }
+    if connection != nil { connection = nil }
+    if testResult != nil { testResult = nil }
     preferences.setModelChoice(
       .init(modelID: descriptor.id, isCustom: descriptor.isCustom),
       for: activeAccount
@@ -599,31 +600,32 @@ import SwiftUI
   }
 
   func refreshCatalog(force: Bool = true) {
-    let account = activeAccount
+    let profile = provider == .chatGPT ? activeChatGPTProfile : nil
+    let account = provider == .chatGPT ? (profile?.accountRef ?? activeAccount) : activeAccount
     catalogTask?.cancel()
     catalogGeneration &+= 1
     let generation = catalogGeneration
-    catalogError = nil
+    if catalogError != nil { catalogError = nil }
 
-    if provider == .chatGPT, activeChatGPTProfile?.canUsePlan != true {
-      isLoadingCatalog = false
-      catalog = nil
+    if provider == .chatGPT, profile?.canUsePlan != true {
+      if isLoadingCatalog { isLoadingCatalog = false }
+      if catalog != nil { catalog = nil }
       return
     }
 
-    isLoadingCatalog = true
+    if !isLoadingCatalog { isLoadingCatalog = true }
     let credentialFetch: @Sendable () async -> ChatGPTCredentialFetch
     switch provider {
     case .go, .console:
       let currentKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
       credentialFetch = { currentKey.isEmpty ? .unavailable : .credential(.apiKey(currentKey)) }
     case .chatGPT:
-      let manager = tokenManager
-      let keychainStore = chatGPTKeychainStore
-      guard let profile = activeChatGPTProfile, profile.canUsePlan else {
-        isLoadingCatalog = false
+      guard let profile, profile.canUsePlan else {
+        if isLoadingCatalog { isLoadingCatalog = false }
         return
       }
+      let manager = tokenManager
+      let keychainStore = chatGPTKeychainStore
       credentialFetch = {
         do {
           let token = try await manager.validAccessToken(for: profile)
@@ -637,8 +639,8 @@ import SwiftUI
       }
     }
 
-    let chatGPTProfileID = provider == .chatGPT ? activeChatGPTProfile?.id : nil
-    let chatGPTProfileLabel = provider == .chatGPT ? activeChatGPTProfile?.accountRef.displayLabel : nil
+    let chatGPTProfileID = profile?.id
+    let chatGPTProfileLabel = profile?.accountRef.displayLabel
     let loader = catalogLoader
     catalogTask = Task { [weak self] in
       let fetched = await credentialFetch()
@@ -662,8 +664,8 @@ import SwiftUI
       guard let self, self.catalogGeneration == generation, !result.wasSuperseded,
         self.activeAccount == account
       else { return }
-      self.isLoadingCatalog = false
-      if let snapshot = result.snapshot {
+      if self.isLoadingCatalog { self.isLoadingCatalog = false }
+      if let snapshot = result.snapshot, self.catalog != snapshot {
         self.catalog = snapshot
       }
       if let keychainError, let chatGPTProfileID {
@@ -673,39 +675,42 @@ import SwiftUI
           accountLabel: chatGPTProfileLabel,
           retry: .refreshCatalog(profileID: chatGPTProfileID)
         )
-        self.chatGPTError = nil
-        self.catalogError = nil
+        if self.chatGPTError != nil { self.chatGPTError = nil }
+        if self.catalogError != nil { self.catalogError = nil }
       } else {
         if let chatGPTProfileID {
           self.clearChatGPTKeychainFailure(
             profileID: chatGPTProfileID,
             matching: { if case .refreshCatalog = $0 { return true } else { return false } })
         }
-        self.catalogError = result.error
+        if self.catalogError != result.error { self.catalogError = result.error }
         if case .unauthorized(.chatGPT) = result.error {
-          self.chatGPTError = result.error?.localizedDescription
+          let message = result.error?.localizedDescription
+          if self.chatGPTError != message { self.chatGPTError = message }
         }
       }
       self.resolveSelectedModel(with: self.catalog)
     }
   }
 
-  private func syncActiveAccountState() {
+  private func syncActiveAccountState(loadCachedCatalog: Bool = true) {
     catalogTask?.cancel()
     catalogGeneration &+= 1
-    isLoadingCatalog = false
-    catalogError = nil
+    let generation = catalogGeneration
+    if isLoadingCatalog { isLoadingCatalog = false }
+    if catalogError != nil { catalogError = nil }
     testTask?.cancel()
     testGeneration &+= 1
-    isTesting = false
-    catalog = nil
-    selectedModel = nil
-    missingPreviousModelID = nil
+    if isTesting { isTesting = false }
+    if catalog != nil { catalog = nil }
+    if selectedModel != nil { selectedModel = nil }
+    if missingPreviousModelID != nil { missingPreviousModelID = nil }
 
     let account = activeAccount
-    if provider == .chatGPT, activeChatGPTProfile?.canUsePlan != true { return }
-    let loader = catalogLoader
-    let generation = catalogGeneration
+    if provider == .chatGPT, activeChatGPTProfile?.canUsePlan != true {
+      notifySelectionChangeIfNeeded()
+      return
+    }
     let saved = preferences.modelChoice(for: account)
     let initialResolution = ModelSelectionResolver.resolve(
       previousModelID: saved?.modelID,
@@ -715,14 +720,17 @@ import SwiftUI
     )
     apply(resolution: initialResolution)
 
-    Task { [weak self] in
-      let cached = await loader.cached(for: account)
-      guard let self, self.catalogGeneration == generation, self.activeAccount == account else {
-        return
-      }
-      if let cached {
-        self.catalog = cached
-        self.resolveSelectedModel(with: cached)
+    if loadCachedCatalog {
+      let loader = catalogLoader
+      Task { [weak self] in
+        let cached = await loader.cached(for: account)
+        guard let self, self.catalogGeneration == generation, self.activeAccount == account else {
+          return
+        }
+        if let cached {
+          if self.catalog != cached { self.catalog = cached }
+          self.resolveSelectedModel(with: cached)
+        }
       }
     }
     notifySelectionChangeIfNeeded()
@@ -743,14 +751,14 @@ import SwiftUI
   private func apply(resolution: ModelSelectionResolver.Resolution) {
     switch resolution {
     case .resolved(let selection):
-      selectedModel = selection.model
-      missingPreviousModelID = nil
+      if selectedModel != selection.model { selectedModel = selection.model }
+      if missingPreviousModelID != nil { missingPreviousModelID = nil }
     case .missingFromCatalog(let previousID, _):
-      selectedModel = nil
-      missingPreviousModelID = previousID
+      if selectedModel != nil { selectedModel = nil }
+      if missingPreviousModelID != previousID { missingPreviousModelID = previousID }
     case .needsChoice:
-      selectedModel = nil
-      missingPreviousModelID = nil
+      if selectedModel != nil { selectedModel = nil }
+      if missingPreviousModelID != nil { missingPreviousModelID = nil }
     }
     notifySelectionChangeIfNeeded()
   }
@@ -806,7 +814,7 @@ import SwiftUI
     // Expire prior account-bound consent before the selected model is reset for the new account.
     notifySelectionChangeIfNeeded()
     if provider == .chatGPT {
-      syncActiveAccountState()
+      syncActiveAccountState(loadCachedCatalog: false)
       refreshCatalog(force: false)
     }
   }
@@ -827,8 +835,8 @@ import SwiftUI
       preferences.chatGPTProfiles = chatGPTProfiles
     }
     if provider == .chatGPT {
-      connection = nil
-      testResult = nil
+      if connection != nil { connection = nil }
+      if testResult != nil { testResult = nil }
       syncActiveAccountState()
     }
     chatGPTError = nil
@@ -855,8 +863,8 @@ import SwiftUI
       notifySelectionChangeIfNeeded()
     }
     if provider == .chatGPT {
-      connection = nil
-      testResult = nil
+      if connection != nil { connection = nil }
+      if testResult != nil { testResult = nil }
       syncActiveAccountState()
     }
     chatGPTError = nil
@@ -1299,7 +1307,7 @@ import SwiftUI
           }
           self.chatGPTError = nil
           if self.provider == .chatGPT {
-            self.syncActiveAccountState()
+            self.syncActiveAccountState(loadCachedCatalog: false)
             if newProfile.planUsageEnabled {
               self.refreshCatalog(force: true)
             }
@@ -1380,10 +1388,10 @@ import SwiftUI
       keyRefreshTask = nil
       catalogTask?.cancel()
       catalogGeneration &+= 1
-      isLoadingCatalog = false
+      if isLoadingCatalog { isLoadingCatalog = false }
       testTask?.cancel()
       testGeneration &+= 1
-      isTesting = false
+      if isTesting { isTesting = false }
     }
     let loader = catalogLoader
     Task { await loader.cancel(for: account) }

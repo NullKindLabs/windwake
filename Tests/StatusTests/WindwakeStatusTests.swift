@@ -968,6 +968,52 @@ do {
   check(completedWins.badgeText == "Completed", "completion badge stays honest")
 }
 
+// 19. FailureDiagnostics precompiled redaction rules keep full scrubbing and stable hot-path output.
+do {
+  let samples: [(String, [String])] = [
+    ("Authorization: Bearer abc.DEF-123_456~+/=", ["abc.DEF-123_456", "Bearer abc"]),
+    ("key oc_sk_1234567890abcdef leaked", ["oc_sk_1234567890abcdef"]),
+    ("key sk-1234567890abcdef123456 leaked", ["sk-1234567890abcdef123456"]),
+    ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureABCD", ["eyJhbGciOiJIUzI1NiJ9", "signatureABCD"]),
+    ("https://example.com/cb?access_token=topsecret123&state=abc#frag", ["topsecret123", "state=abc", "#frag"]),
+    ("https://example.com/cb?access_token=topsecret123", ["topsecret123"]),
+    ("{\"access_token\":\"secret-token-123\"}", ["secret-token-123"]),
+    ("contact user@example.com for help", ["user@example.com"]),
+    ("line1\r\nline2\twith\u{0007}control", ["\r", "\n", "\t", "\u{0007}"]),
+  ]
+  for (input, forbidden) in samples {
+    let clean = FailureDiagnostics.sanitize(input, maxLength: 260)
+    for token in forbidden {
+      check(!clean.contains(token), "sanitize redacts \(token) from \(input)")
+    }
+  }
+  let ordinary = FailureDiagnostics.sanitize("  Couldn’t   open    Notes.  ", maxLength: 260)
+  check(ordinary == "Couldn’t open Notes.", "ordinary sanitize still trims/collapses whitespace")
+  let punctuation = FailureDiagnostics.sanitize("price=42 or foo@bar", maxLength: 260)
+  check(punctuation == "price=42 or foo@bar", "marker fast paths keep non-secret punctuation unchanged")
+  let bounded = FailureDiagnostics.sanitize(String(repeating: "x", count: 300), maxLength: 40)
+  check(bounded.count == 40 && bounded.hasSuffix("…"), "sanitize still bounds long output")
+  let repeated = (0..<20).map {
+    _ in FailureDiagnostics.sanitize("Bearer abc123 user@example.com", maxLength: 120)
+  }
+  check(
+    repeated.allSatisfy {
+      $0 == repeated[0] && !$0.contains("abc123") && !$0.contains("user@example.com")
+    },
+    "repeated sanitize calls stay deterministic and redacted")
+  check(
+    FailureDiagnostics.classify(
+      reason: "HTTP 429 quota exceeded", origin: .remoteProvider("ChatGPT")
+    ).category == .providerQuota,
+    "precomputed classification tables still detect quota failures")
+  check(
+    FailureDiagnostics.isFailureMessage("Couldn’t open Notes."),
+    "precomputed failure markers still flag failures")
+  check(
+    !FailureDiagnostics.isFailureMessage("Saved while task runs: open Notes"),
+    "precomputed failure markers keep informational notices non-failures")
+}
+
 print("WindwakeStatusTests: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
   }

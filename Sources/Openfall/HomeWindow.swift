@@ -15,18 +15,18 @@ struct HomeWindow: View {
 
   private var bar: QuickBar { model.bar }
   private var task: AgentLoop { model.agent.loop }
-  private var phase: TaskPhase {
-    TaskPhase.from(bar: bar, loop: task, sessionSnapshot: model.agentSessionSnapshot)
-  }
   private var showsActiveCard: Bool { task.state != .idle }
 
   var body: some View {
-    GeometryReader { proxy in
+    let phase = TaskPhase.from(bar: bar, loop: task, sessionSnapshot: model.agentSessionSnapshot)
+    let interaction = bar.interaction
+    let missing = model.missing
+    return GeometryReader { proxy in
       let isNarrow = proxy.size.width < 540
       let isShort = proxy.size.height < 480
 
       VStack(alignment: .leading, spacing: 0) {
-        header(isNarrow: isNarrow)
+        header(isNarrow: isNarrow, phase: phase)
           .padding(.leading, 72)
           .padding(.trailing, isNarrow ? 14 : 20)
           .padding(.top, 12)
@@ -41,16 +41,16 @@ struct HomeWindow: View {
           .padding(.bottom, 6)
         }
 
-        heroStage(isNarrow: isNarrow, isShort: isShort)
+        heroStage(isNarrow: isNarrow, isShort: isShort, phase: phase, interaction: interaction)
 
         Rectangle().fill(Look.line).frame(height: 1)
 
         if showsDrawer {
-          secondaryDrawer(isNarrow: isNarrow)
+          secondaryDrawer(isNarrow: isNarrow, missing: missing)
             .transition(.opacity)
         }
 
-        footer(isNarrow: isNarrow)
+        footer(isNarrow: isNarrow, phase: phase, interaction: interaction)
           .padding(.horizontal, isNarrow ? 14 : 22)
           .padding(.vertical, 10)
           .background(Look.fill.opacity(0.42))
@@ -75,7 +75,7 @@ struct HomeWindow: View {
       bar.leaveWindow()
     }
     .onChange(of: bar.isDocked) { if bar.isDocked { isTyping = true } }
-    .onChange(of: model.missing.count) { _, count in
+    .onChange(of: missing.count) { _, count in
       if count > 0 { showsDrawer = true }
     }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
@@ -128,7 +128,7 @@ struct HomeWindow: View {
 
   // MARK: Header
 
-  private func header(isNarrow: Bool) -> some View {
+  private func header(isNarrow: Bool, phase: TaskPhase) -> some View {
     HStack(spacing: 10) {
       HStack(spacing: 8) {
         WindwakeIcon(size: 24)
@@ -142,7 +142,10 @@ struct HomeWindow: View {
 
       Spacer(minLength: 6)
 
-      StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: !isNarrow && phase.source.displaysInBadge)
+      HomeStateBadge(
+        bar: bar,
+        phase: phase,
+        showsSource: !isNarrow && phase.source.displaysInBadge)
 
       Button {
         appearance.cycle()
@@ -176,9 +179,9 @@ struct HomeWindow: View {
 
   // MARK: Airflow Hero Stage
 
-  private var interaction: InteractionPresentation { bar.interaction }
-
-  private func heroStage(isNarrow: Bool, isShort: Bool) -> some View {
+  private func heroStage(
+    isNarrow: Bool, isShort: Bool, phase: TaskPhase, interaction: InteractionPresentation
+  ) -> some View {
     let current = interaction
     return VStack(spacing: 0) {
       if showsActiveCard {
@@ -217,9 +220,9 @@ struct HomeWindow: View {
               .padding(.horizontal, isNarrow ? 28 : 56)
               .padding(.vertical, isShort ? 18 : 32)
           } else {
-            AirflowRibbon(
-              isLive: phase.isMicLive,
-              level: bar.mic.level,
+            HomeAirflowRibbon(
+              bar: bar,
+              phase: phase,
               height: isShort ? 64 : 104,
               compact: isShort)
           }
@@ -269,7 +272,7 @@ struct HomeWindow: View {
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 24)
 
-        actionRow
+        actionRow(interaction: interaction)
           .padding(.top, 4)
       }
       .padding(.horizontal, isNarrow ? 16 : 28)
@@ -288,7 +291,7 @@ struct HomeWindow: View {
     bar.submit()
   }
 
-  private var actionRow: some View {
+  private func actionRow(interaction: InteractionPresentation) -> some View {
     let current = interaction
     return HStack(spacing: 10) {
       if showsActiveCard {
@@ -391,14 +394,14 @@ struct HomeWindow: View {
 
   // MARK: Secondary Drawer (Setup, Privacy Notice, Examples, History)
 
-  private func secondaryDrawer(isNarrow: Bool) -> some View {
+  private func secondaryDrawer(isNarrow: Bool, missing: [AppModel.Missing]) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 20) {
         if !remoteNoticeAccepted {
           remoteDataBanner
         }
-        if !model.missing.isEmpty {
-          setupSection
+        if !missing.isEmpty {
+          setupSection(missing: missing)
         }
         if model.activity.isEmpty {
           examplesSection
@@ -442,14 +445,14 @@ struct HomeWindow: View {
     }
   }
 
-  private var setupSection: some View {
+  private func setupSection(missing: [AppModel.Missing]) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       Text("Still to set up")
         .font(Look.ours(12, .semibold))
         .foregroundStyle(Look.quiet)
       VStack(spacing: 0) {
-        ForEach(model.missing) { item in
-          if item.id != model.missing.first?.id {
+        ForEach(missing) { item in
+          if item.id != missing.first?.id {
             Rectangle().fill(Look.line).frame(height: 1)
           }
           HStack(spacing: 14) {
@@ -477,7 +480,7 @@ struct HomeWindow: View {
                 openSettings()
               }
             }
-            .buttonStyle(WordButton(isMain: item == model.missing.first))
+            .buttonStyle(WordButton(isMain: item == missing.first))
           }
           .padding(.horizontal, 14)
           .padding(.vertical, 11)
@@ -599,7 +602,9 @@ struct HomeWindow: View {
 
   // MARK: Footer
 
-  private func footer(isNarrow: Bool) -> some View {
+  private func footer(
+    isNarrow: Bool, phase: TaskPhase, interaction: InteractionPresentation
+  ) -> some View {
     let speechSummary = model.speechStatusSummary
     return HStack(spacing: 10) {
       ModelPickerPopoverButton(providers: model.providers, isTaskRunning: task.state.isActive)
@@ -662,6 +667,33 @@ struct HomeWindow: View {
   }
 }
 
+/// Isolates live mic-level observation so meter updates do not redraw all of HomeWindow.
+private struct HomeStateBadge: View {
+  let bar: QuickBar
+  let phase: TaskPhase
+  let showsSource: Bool
+
+  var body: some View {
+    StateBadge(phase: phase, micLevel: bar.mic.level, showsSource: showsSource)
+  }
+}
+
+/// Isolates live mic-level observation for the ribbon without changing AirflowRibbon's API.
+private struct HomeAirflowRibbon: View {
+  let bar: QuickBar
+  let phase: TaskPhase
+  let height: CGFloat
+  let compact: Bool
+
+  var body: some View {
+    AirflowRibbon(
+      isLive: phase.isMicLive,
+      level: bar.mic.level,
+      height: height,
+      compact: compact)
+  }
+}
+
 private struct HistoryRow: View {
   let item: AppModel.Activity
   let canRun: Bool
@@ -678,10 +710,10 @@ private struct HistoryRow: View {
     )
   }
 
-  private var statusLabel: String { status.label(origin: item.origin) }
-
   var body: some View {
-    HStack(alignment: .top, spacing: 12) {
+    let status = self.status
+    let statusLabel = status.label(origin: item.origin)
+    return HStack(alignment: .top, spacing: 12) {
       Image(systemName: status.symbol)
         .font(Look.ours(12, .semibold))
         .foregroundStyle(status.color)

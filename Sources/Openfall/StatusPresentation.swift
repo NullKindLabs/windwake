@@ -407,6 +407,14 @@ struct FailureDiagnostics: Equatable, Sendable {
     "test does not answer",
   ]
 
+  private static let failureMarkers = [
+    "denied", "allow the microphone", "microphone access", "unavailable",
+    "not available", "no browser", "no installed app", "blocked", "restricted",
+    "could not", "couldn’t", "missing", "failed", "error", "fewer than",
+    "queue full", "cannot approve", "not one valid", "no longer in the catalog",
+    "authorization was rejected", "reconnect your account", "isn’t available",
+  ]
+
   static func isCancellation(_ reason: String) -> Bool {
     let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return lower.isEmpty || cancelMarkers.contains(where: { lower.hasPrefix($0) || lower == $0 })
@@ -417,13 +425,6 @@ struct FailureDiagnostics: Equatable, Sendable {
   static func isFailureMessage(_ raw: String) -> Bool {
     let lower = sanitize(raw, maxLength: 260).lowercased()
     guard !lower.isEmpty else { return false }
-    let failureMarkers = [
-      "denied", "allow the microphone", "microphone access", "unavailable",
-      "not available", "no browser", "no installed app", "blocked", "restricted",
-      "could not", "couldn’t", "missing", "failed", "error", "fewer than",
-      "queue full", "cannot approve", "not one valid", "no longer in the catalog",
-      "authorization was rejected", "reconnect your account", "isn’t available",
-    ]
     return failureMarkers.contains { lower.contains($0) }
   }
 
@@ -567,23 +568,9 @@ struct FailureDiagnostics: Equatable, Sendable {
     }
 
     // Apply local defense-in-depth scrubbing (covers standalone tests and URL/email leaks).
-    let rules: [(String, String)] = [
-      (#"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*"#, "Bearer <redacted>"),
-      (#"\boc_sk_[A-Za-z0-9\-_]{8,}\b"#, "<redacted>"),
-      (#"\bsk-[A-Za-z0-9\-_]{12,}\b"#, "<redacted>"),
-      (#"\beyJ[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{4,}\b"#, "<redacted>"),
-      (#"(?i)(access_token|refresh_token|id_token_hint|id_token|login_hint|code_verifier|authorization_code|code|client_secret|api_key|state|nonce)=([^&\s]+)"#, "$1=<redacted>"),
-      (#"(?i)"(access_token|refresh_token|id_token|code_verifier|client_secret|api_key)"\s*:\s*"[^"]+""#, "\"$1\":\"<redacted>\""),
-      // Strip URL query strings and fragments while keeping origin + path for debugging.
-      (#"(https?://[^\s?#]+)(?:\?[^\s#]*)?(?:#[^\s]*)"#, "$1"),
-      (#"(https?://[^\s?#]+)\?[^\s#]+"#, "$1"),
-      // Scrub email addresses from error messages/diagnostics.
-      (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "<email>"),
-    ]
-    for (pattern, replacement) in rules {
-      guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-      let range = NSRange(text.startIndex..., in: text)
-      text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
+    // Rules are compiled once and each runs only when its cheap trigger marker is present.
+    for rule in Self.redactionRules where rule.trigger.matches(text) {
+      text = rule.apply(to: text)
     }
 
     // Collapse repeated spaces and drop control characters.
@@ -598,6 +585,75 @@ struct FailureDiagnostics: Equatable, Sendable {
     }
     return text
   }
+
+  private enum RedactionTrigger: Sendable {
+    case contains(String)
+    case containsIgnoringCase(String)
+    case containsAll(String, String)
+    case urlWithQueryOrFragment
+
+    func matches(_ text: String) -> Bool {
+      switch self {
+      case .contains(let marker):
+        return text.contains(marker)
+      case .containsIgnoringCase(let marker):
+        return text.range(of: marker, options: .caseInsensitive) != nil
+      case .containsAll(let first, let second):
+        return text.contains(first) && text.contains(second)
+      case .urlWithQueryOrFragment:
+        return text.contains("http") && (text.contains("?") || text.contains("#"))
+      }
+    }
+  }
+
+  /// Immutable regex rules compiled once and shared across all sanitize calls.
+  private struct RedactionRule: @unchecked Sendable {
+    let regex: NSRegularExpression
+    let replacement: String
+    let trigger: RedactionTrigger
+
+    init?(_ pattern: String, _ replacement: String, _ trigger: RedactionTrigger) {
+      guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+      self.regex = regex
+      self.replacement = replacement
+      self.trigger = trigger
+    }
+
+    func apply(to text: String) -> String {
+      let range = NSRange(text.startIndex..., in: text)
+      return regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
+    }
+  }
+
+  private static let redactionRules: [RedactionRule] = [
+    RedactionRule(
+      #"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*"#, "Bearer <redacted>",
+      .containsIgnoringCase("bearer")),
+    RedactionRule(
+      #"\boc_sk_[A-Za-z0-9\-_]{8,}\b"#, "<redacted>", .contains("oc_sk_")),
+    RedactionRule(
+      #"\bsk-[A-Za-z0-9\-_]{12,}\b"#, "<redacted>", .contains("sk-")),
+    RedactionRule(
+      #"\beyJ[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{4,}\b"#,
+      "<redacted>", .contains("eyJ")),
+    RedactionRule(
+      #"(?i)(access_token|refresh_token|id_token_hint|id_token|login_hint|code_verifier|authorization_code|code|client_secret|api_key|state|nonce)=([^&\s]+)"#,
+      "$1=<redacted>", .contains("=")),
+    RedactionRule(
+      #"(?i)"(access_token|refresh_token|id_token|code_verifier|client_secret|api_key)"\s*:\s*"[^"]+""#,
+      "\"$1\":\"<redacted>\"", .containsAll("\"", ":")),
+    // Strip URL query strings and fragments while keeping origin + path for debugging.
+    RedactionRule(
+      #"(https?://[^\s?#]+)(?:\?[^\s#]*)?(?:#[^\s]*)"#, "$1",
+      .urlWithQueryOrFragment),
+    RedactionRule(
+      #"(https?://[^\s?#]+)\?[^\s#]+"#, "$1",
+      .urlWithQueryOrFragment),
+    // Scrub email addresses from error messages/diagnostics.
+    RedactionRule(
+      #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "<email>",
+      .contains("@")),
+  ].compactMap { $0 }
 
   private static func containsAny(_ haystack: String, _ needles: [String]) -> Bool {
     needles.contains { haystack.contains($0) }
