@@ -33,6 +33,9 @@ enum KeyStore {
   let bar: QuickBar
   let visited = BrowserHistory()
   let providers = ProviderController()
+  let kept = KeptRequests(file: KeptRequests.defaultFile)
+  /// The request being started is about the app in front, without naming it.
+  @ObservationIgnored private var isAboutFrontApp = false
   private(set) var activity: [Activity] = []
   /// Origin of the active or most recently started agent task, preserved after `AgentController` clears selection.
   private(set) var lastRunOrigin: TaskOrigin = .unknown
@@ -366,7 +369,39 @@ enum KeyStore {
       }
       return true
     }
+    startKept()
     bar.activate()
+  }
+
+  /// Saved names, times and watched windows. What they start goes through the bar like anything else.
+  private func startKept() {
+    kept.isBusy = { [weak self] in
+      guard let self else { return true }
+      return agent.loop.state.isActive || bar.mic.isSpeaking || bar.isStarting || !bar.text.isEmpty
+    }
+    kept.lastRequest = { [weak self] in self?.activity.first { $0.outcome == .done }?.request }
+    kept.tell = { [weak self] in self?.bar.tell($0) }
+    kept.run = { [weak self] request, app in
+      guard let self else { return }
+      isAboutFrontApp = app != nil
+      bar.runKept(request)
+      isAboutFrontApp = false
+    }
+    kept.ask = { [weak self] system, user in
+      guard let self, let selection = providers.selectionSnapshot() else { throw Problem("No AI provider is set up.") }
+      let brain = ProviderBrain(
+        selection: selection, isFast: false, credentialProvider: providers.credentialProvider(for: selection))
+      let (text, used) = try await brain.reply(system: system, user: user)
+      tokens += used
+      return text
+    }
+    agent.loop.keep = { [weak self] order in
+      guard let self else { throw Problem("Windwake is closing.") }
+      return try kept.keep(order, in: agent.watchedApp)
+    }
+    bar.savedRequest = { [kept] in kept.request(named: $0) }
+    bar.kept = kept
+    kept.start()
   }
 
   private func startFromBar(
@@ -380,7 +415,7 @@ enum KeyStore {
       goal: request, target: front ?? "", selection: selection,
       credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
       // What was opened for this request a moment ago is what the rest of it is about.
-      usesTarget: front != nil && (BarRoute.meansFrontApp(request) || !already.isEmpty),
+      usesTarget: front != nil && (BarRoute.meansFrontApp(request) || !already.isEmpty || isAboutFrontApp),
       sites: visited.book,
       isHearing: isHearing, already: already)
     if problem == nil {

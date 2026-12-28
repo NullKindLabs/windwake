@@ -181,6 +181,10 @@ public enum AgentPrompt {
     {"do":"wait"} when a page is still loading
     {"do":"answer","text":"..."} the goal is reached: say what was done, or give the information asked for, from what the screens showed
     {"do":"ask","text":"..."} only when you cannot go on without the user
+    For later, only when GOAL asks for that. Do not do the thing itself now, and use the user's own words for it. Give these last; the task ends with them:
+    {"do":"later","in":20,"text":"open the calendar"} in that many minutes; or "at":"2026-05-31 09:00" instead of "in". For something that comes again add "every": "day", "weekday", "weekend" or days like "monday, friday". Add "remind":true when the user only wants to be reminded
+    {"do":"watch","text":"the download is done","then":"close the window"} wait until something can be seen in the window in front, then tell the user. "then" only if something is to be done then. No need to look first
+    {"do":"remember","name":"morning setup","text":"open Mail and then the calendar"} from now on the user says this name for that request. Leave out "text" to save what they asked for last
 
     Several steps in one reply. Every reply costs the user seconds, so give all the steps you can foresee, at most 8:
     {"steps":[{"do":"type","id":3,"text":"Sam"},{"do":"click","id":4},{"do":"click","name":"Canada","kind":"item"},{"do":"click","id":9}]}
@@ -252,6 +256,7 @@ public enum AgentPrompt {
           .joined(separator: "\n"))
     }
     if !notes.isEmpty { parts.append("NOTES:\n" + notes.joined(separator: "\n")) }
+    parts.append("NOW: " + KeptOrder.now())
     parts.append("Reply with the next step or steps as one JSON object.")
     return parts.joined(separator: "\n\n")
   }
@@ -277,9 +282,10 @@ public enum AgentPrompt {
 
   struct Reply: Decodable {
     let `do`: String
-    let app, text, key, direction, note, name, kind: String?
+    let app, text, key, direction, note, name, kind, at, every, then: String?
     let id: Int?
-    let submit, double: Bool?
+    let `in`: Double?
+    let submit, double, remind: Bool?
     let finish: Finish?
   }
 
@@ -333,7 +339,7 @@ public enum AgentPrompt {
   }
 
   private static func item(_ reply: Reply) throws -> AgentPlan.Item {
-    guard reply.id == nil, let name = reply.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+    guard reply.id == nil, reply.do != "remember", let name = reply.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
       reply.do == "click" || reply.do == "type"
     else { return .now(try step(reply)) }
     guard name.count <= 200 else { throw Problem("\"name\" is too long.") }
@@ -404,6 +410,20 @@ public enum AgentPrompt {
     case "wait": return .wait
     case "answer": return .answer(try need(reply.text, "text", 6000))
     case "ask": return .ask(try need(reply.text, "text", 1000))
+    case "later":
+      return .keep(
+        KeptOrder(
+          start: try KeptOrder.time(at: reply.at, minutes: reply.in, every: reply.every),
+          request: try need(reply.text, "text", 1000), isReminder: reply.remind ?? false))
+    case "watch":
+      let then = reply.then?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      guard then.count <= 1000 else { throw Problem("\"then\" is too long.") }
+      return .keep(
+        KeptOrder(start: .sight(try need(reply.text, "text", 400)), request: then.isEmpty ? nil : then))
+    case "remember":
+      let text = reply.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      guard text.count <= 1000 else { throw Problem("\"text\" is too long.") }
+      return .keep(KeptOrder(start: .name(try need(reply.name, "name", 60)), request: text.isEmpty ? nil : text))
     default: throw Problem("\"\(reply.do)\" is not a step.")
     }
   }
@@ -514,6 +534,10 @@ public enum AgentPrompt {
   @ObservationIgnored private var userActedWhileConfirming = false
   /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
   @ObservationIgnored public var captureHook: (any VisualCaptureHook)?
+  /// Takes something for later and says what the user is told about it. Nil where that is not possible.
+  @ObservationIgnored public var keep: ((KeptOrder) throws -> String)?
+  /// The whole text that would be sent with the step the user is asked about.
+  public private(set) var approvalMessage: String?
   /// Bounded-context budget applied on each `start(...)`.
   @ObservationIgnored public var contextBudget: AgentContextBudget = .default
 
@@ -908,7 +932,7 @@ public enum AgentPrompt {
   {
     if needsApproval { return true }
     switch step {
-    case .answer, .ask, .type: return true
+    case .answer, .ask, .type, .keep: return true
     case .press(let key): return ![
         .tab, .up, .down, .left, .right, .find, .address, .newTab, .pageUp, .pageDown, .home, .end,
       ].contains(key)
@@ -1494,9 +1518,10 @@ public enum AgentPrompt {
   private func isCurrent(_ run: Int) -> Bool { run == runID && !Task.isCancelled }
 
   private func confirm(
-    _ step: String, _ reason: String, offer: ApprovalOffer? = nil
+    _ step: String, _ reason: String, offer: ApprovalOffer? = nil, message: String? = nil
   ) async -> ConfirmationOutcome {
     let id = UUID()
+    approvalMessage = message
     approvalOffer = offer
     userActedWhileConfirming = false
     return await withCheckedContinuation { continuation in
@@ -1710,6 +1735,8 @@ public enum AgentPrompt {
       }
       var screen = try await world.observe()
       var screenText = show(screen)
+      /// What was kept for later, as the user is told.
+      var kept: [String] = []
       /// What looking for a text read last, when nothing was done to the screen since.
       var lookedAt: ScreenState?
       guard isCurrent(run) else { return }
@@ -2325,6 +2352,48 @@ public enum AgentPrompt {
           }
         }
 
+        if case .keep(let order) = step {
+          let summary = step.summary(on: visible)
+          guard let keep else {
+            failures += 1
+            guard failures < Self.maxFailures else { throw Problem("That cannot be kept for later here.") }
+            context.appendHistory("Refused: keeping something for later is not possible in this task.")
+            planned = []
+            continue
+          }
+          // What a page says must not come back day after day.
+          if !order.isFrom(context.policyUserWords) {
+            let response = await confirm(summary, "This will run later, and some of its words are not yours.")
+            guard isCurrent(run) else { return }
+            switch response {
+            case .cancelled: return
+            case .superseded(let directive):
+              context.appendHistory("Not kept, superseded by your correction [r\(directive.revision)]: \(summary)")
+              planned = []
+              state = .thinking
+              continue
+            case .declined:
+              log.append(Entry(id: log.count, text: summary, outcome: .declined))
+              state = .finished("I did not save it.")
+              return
+            case .approved: break
+            }
+          }
+          do {
+            kept.append(try keep(order))
+            log.append(Entry(id: log.count, text: summary, outcome: .done))
+          } catch {
+            failures += 1
+            guard failures < Self.maxFailures else { throw error }
+            context.appendHistory("FAILED: \(summary). \(error.localizedDescription)")
+            planned = []
+            continue
+          }
+          guard planned.isEmpty else { continue }
+          state = .finished(kept.joined(separator: " "))
+          return
+        }
+
         // Words and controls are checked against what the model was shown.
         let summary = step.summary(on: visible)
         // The same step on the same screen, over and over, is a loop.
@@ -2404,7 +2473,9 @@ public enum AgentPrompt {
               return ApprovalOffer(
                 approval: approval, canLast: approval.canLast(isBrowser: judged.1.isBrowser))
             }
-          let response = await confirm(summary, reason, offer: offer)
+          let response = await confirm(
+            summary, reason, offer: offer,
+            message: offer?.approval.kind == .sending ? AgentPolicy.outgoing(judged.0, on: judged.1) : nil)
           guard isCurrent(run) else { return }
           switch response {
           case .cancelled:

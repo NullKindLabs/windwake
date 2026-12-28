@@ -13,6 +13,12 @@ import SwiftUI
   @ObservationIgnored private var returning: TakeoverReturn?
   @ObservationIgnored private var waitingForQuiet: Task<Void, Never>?
   @ObservationIgnored private var fromBar = false
+  /// The app that was in front when the task began, whether or not the task may use it.
+  @ObservationIgnored private var startApp: NSRunningApplication?
+  /// The app the user means by "the window" now.
+  var watchedApp: NSRunningApplication? {
+    world.currentPID.flatMap { NSRunningApplication(processIdentifier: $0) } ?? startApp
+  }
   /// Where the task was started, to come back to.
   @ObservationIgnored private weak var origin: NSWindow?
   /// Told about every change, after this controller.
@@ -105,6 +111,7 @@ import SwiftUI
     var named = AgentPolicy.appsNamed(in: goal, installed: Array(Desktop.apps.keys))
     if usesTarget, !AgentPolicy.isBlocked(app: target) { named.append(target) }
     self.fromBar = fromBar
+    startApp = Desktop.running(target)
     self.activeSelection = selection
     let sessionID = (fromBar ? loop.activeSessionID : nil) ?? loop.beginSession()
     capture.beginVisualSession(id: sessionID)

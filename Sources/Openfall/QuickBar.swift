@@ -609,7 +609,7 @@ import SwiftUI
   }
 
   /// `docked` uses the main window instead of the floating bar, for as long as it is in front.
-  func open(docked: Bool = false, listens: Bool = true) {
+  func open(docked: Bool = false, listens: Bool = true, takesKeyboard: Bool = true) {
     guard !isOpen else { return }
     let busy = isTaskActive
     isOpen = true
@@ -634,9 +634,31 @@ import SwiftUI
       // Never allow a stale floating bar while docked in the main window.
       hidePanel()
     } else {
-      show()
+      show(takesKeyboard: takesKeyboard)
     }
     if listens, isVoiceReady { listen() }
+  }
+
+  /// Names the user gave to requests of their own.
+  @ObservationIgnored var savedRequest: (String) -> String? = { _ in nil }
+  /// What is kept for later, to show what is being watched.
+  @ObservationIgnored weak var kept: KeptRequests?
+
+  /// Says something the user did not just ask for, without taking the keyboard.
+  func tell(_ text: String) {
+    guard !isTaskActive, self.text.isEmpty else { return busyNotice = text }
+    if !isOpen { open(listens: false, takesKeyboard: false) }
+    message = text
+    instantResult = text
+    isResultFolded = false
+    foldWhenRead()
+  }
+
+  /// Starts a request that was kept for now.
+  func runKept(_ request: String) {
+    if !isOpen { open(listens: false, takesKeyboard: false) }
+    typed(request)
+    submit()
   }
 
   /// Hides the overlay and stops foreground listening WITHOUT stopping an active task
@@ -1683,6 +1705,7 @@ import SwiftUI
     runSteps(SpokenSteps.remaining(ready, done: turn.steps.map(\.step)), of: id)
     if turn.isClear { remember(steps.scene) }
     if live.isLast, !turn.isClear, !steps.isRevised, !steps.isOpenEnded, startEarlyAgent != nil,
+      savedRequest(words) == nil,
       EarlyRequest.ending(of: words, isUncertain: false) == .complete,
       !Self.requiresVoiceReview(words), BarRoute.route(
         words, installedApps: Array(Desktop.apps.keys), sites: sites()) == .agent
@@ -1880,7 +1903,7 @@ import SwiftUI
   /// Begins the task as soon as one clause of the request is certain. The task does what is easily
   /// undone and waits for the last word before it types, sends or answers anything.
   private func startEarlyIfClear(heard: String?) {
-    guard early == nil, startEarlyAgent != nil, let heard, let latest = utteranceClauses.last,
+    guard early == nil, startEarlyAgent != nil, let heard, savedRequest(heard) == nil, let latest = utteranceClauses.last,
       !isTaskActive, !isPatient, acceptsVoiceSafeClauses, text.isEmpty, voiceDraftText == nil,
       !hasPendingVoiceTurnOrSpelling, pendingBusyInstructions.isEmpty,
       utteranceClauses.allSatisfy(Self.isCompleteExplicitlySafeClause),
@@ -3327,7 +3350,9 @@ import SwiftUI
   }
 
   func submit() {
-    let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    // While a task works, words are for the task.
+    let request = isTaskActive ? said : savedRequest(said) ?? said
     let isSpokenRequest = VoiceSubmissionOrigin.isSpoken(
       wasSpoken: wasSpoken, voiceDraftText: voiceDraftText)
     let recordedDelayMs = isSpokenRequest ? lastStartDelayMs : 0

@@ -77,7 +77,7 @@ public enum AgentPolicy {
       || riskyPhrases.contains { joined.contains(" \($0) ") }
   }
 
-  private static let fillers: Set<String> = [
+  static let fillers: Set<String> = [
     "a", "an", "the", "of", "for", "in", "on", "to", "and", "or", "with", "vs", "is", "what", "how",
     "official", "site", "latest", "available",
   ]
@@ -94,7 +94,7 @@ public enum AgentPolicy {
     known: [KnownSite] = []
   ) -> Verdict {
     switch step {
-    case .answer, .ask, .wait: return .allow
+    case .answer, .ask, .wait, .keep: return .allow
     case .open(let app):
       return isBlocked(app: app) ? .refuse("\(app) is off limits to the agent.") : .allow
     case .search(let query):

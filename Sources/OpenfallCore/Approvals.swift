@@ -268,6 +268,39 @@ extension AgentPolicy {
     return nil
   }
 
+  /// The text that a step would send, if it sends one: what is typed, or what stands in the field for it.
+  static func outgoing(_ step: AgentStep, on screen: ScreenState) -> String? {
+    let drafts = screen.controls.filter {
+      $0.acceptsText && !$0.isBrowserUI && !$0.isSecure && !$0.isSearch && !$0.value.isEmpty
+        && ($0.kind == .area || isMessage($0))
+    }
+    switch step {
+    case .type(let id, let text, true):
+      guard let control = screen.control(id), !control.isSearch, control.kind == .area || isMessage(control) else {
+        return nil
+      }
+      return text
+    case .press(.enter):
+      return (drafts.first(where: \.isFocused) ?? (drafts.count == 1 ? drafts[0] : nil))?.value
+    case .click(let id):
+      guard let label = screen.control(id)?.label.lowercased(),
+        !Set(words(label)).isDisjoint(with: ["send", "reply", "post", "publish", "submit", "share", "tweet", "comment"])
+      else { return nil }
+      return drafts.max { $0.value.count < $1.value.count }?.value
+    default: return nil
+    }
+  }
+
+  /// Why a message is shown before it goes: Windwake wrote it, not the user. A few words around what
+  /// the user said are no text of its own.
+  static func composedReason(_ step: AgentStep, on screen: ScreenState, goal: String) -> String? {
+    guard let text = outgoing(step, on: screen) else { return nil }
+    let own = words(text)
+    let known = Set(words(goal)).union(fillers)
+    let new = own.count { !known.contains($0) }
+    return own.count >= 6 && new * 2 > own.count ? "Windwake wrote this for you. Have a look before it goes." : nil
+  }
+
   static func isMessage(_ control: ScreenControl) -> Bool {
     !Set(words(control.label)).isDisjoint(with: ["message", "comment", "reply", "chat", "post", "email"])
   }
@@ -304,6 +337,7 @@ extension AgentPolicy {
         if !isWanted {
           return (action.kind, "This may be hard to undo, and your request did not ask for it.")
         }
+        if action.kind == .sending, let reason = composedReason(step, on: screen, goal: goal) { return (.sending, reason) }
       }
       return nil
     case .type(let id, let text, let submit):
@@ -313,7 +347,10 @@ extension AgentPolicy {
       let isSearch =
         control.isSearch || !Set(words(control.label)).isDisjoint(with: ["search", "filter", "find"])
       let isOwn = comesFromGoal(text, goal: goal)
-      if wantsToSend(in: goal) || (isOwn && !(submit && isMessage(control))) { return nil }
+      if wantsToSend(in: goal) {
+        return composedReason(step, on: screen, goal: goal).map { (.sending, $0) }
+      }
+      if isOwn && !(submit && isMessage(control)) { return nil }
       // A message is sent with Return; one line of a form is only filled in.
       if submit, !isSearch, control.kind == .area || isMessage(control) {
         return (.sending, "Return may send this text, and your request did not ask for that.")
@@ -338,9 +375,11 @@ extension AgentPolicy {
       }
       let focused = screen.controls.first { $0.isFocused }
       let isAtDraft = focused.map { focused in drafts.contains { $0.id == focused.id } } ?? drafts.contains(where: isMessage)
-      return isAtDraft && !wantsToSend(in: goal)
-        ? (.sending, "Return may send what is written here, and your request did not ask for that.")
-        : nil
+      guard isAtDraft else { return nil }
+      guard wantsToSend(in: goal) else {
+        return (.sending, "Return may send what is written here, and your request did not ask for that.")
+      }
+      return composedReason(step, on: screen, goal: goal).map { (.sending, $0) }
     default: return nil
     }
   }

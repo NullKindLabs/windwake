@@ -71,7 +71,9 @@ private struct RailDrawerView: View {
       switch open {
       case .none: EmptyView()
       case .heard: HeardWords(bar: bar)
-      case .compose: ComposeLine(bar: bar, isMain: true)
+      case .compose:
+        ComposeLine(bar: bar, isMain: true)
+        if let kept = bar.kept, !kept.watches.isEmpty { WatchLines(kept: kept) }
       case .question: RailQuestion(bar: bar)
       case .details: RailDetails(bar: bar)
       case .answer: RailAnswer(bar: bar)
@@ -141,6 +143,27 @@ private struct SharingLine: View {
         .fixedSize(horizontal: false, vertical: true)
         .help(what)
         .accessibilityLabel("Visual sharing: \(what)")
+    }
+  }
+}
+
+/// What is being watched, and a way to end it.
+private struct WatchLines: View {
+  let kept: KeptRequests
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      ForEach(kept.watches) { watch in
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Label("\(watch.app): \(watch.sight)", systemImage: "eye")
+            .font(Look.ours(11.5))
+            .foregroundStyle(Look.quiet)
+            .lineLimit(2)
+          Spacer(minLength: 0)
+          Button("End") { kept.endWatch(watch.id) }
+            .buttonStyle(PlainWord())
+            .accessibilityLabel("Stop watching \(watch.app)")
+        }
+      }
     }
   }
 }
@@ -286,6 +309,13 @@ private struct RailQuestion: View {
     let why = (app.map { "In \($0). " } ?? "") + ApprovalDetails.parse(step: step, reason: reason).reason
     VStack(alignment: .leading, spacing: 5) {
       LongText(text: step + "?", font: Look.yours(15, .semibold), limit: 150)
+      if let message = loop.approvalMessage, !step.contains(message) {
+        LongText(text: message, font: Look.yours(13.5, .regular), limit: 220)
+          .padding(.leading, 10)
+          .overlay(alignment: .leading) { Capsule().fill(Look.falls.opacity(0.55)).frame(width: 2) }
+          .padding(.vertical, 3)
+          .accessibilityLabel("The message: \(message)")
+      }
       Text(why)
         .font(Look.ours(12.5))
         .foregroundStyle(Look.quiet)
@@ -307,6 +337,21 @@ private struct RailQuestion: View {
       Button("Stop") { bar.stopActiveTask(reason: "Stopped by user.") }
         .buttonStyle(PlainWord())
         .accessibilityLabel("Stop task")
+    }
+    if loop.approvalMessage != nil {
+      TextField(
+        "Change", text: $reply, prompt: Text("Or say what to change").foregroundStyle(Look.quiet), axis: .vertical
+      )
+      .textFieldStyle(.plain)
+      .lineLimit(1...3)
+      .font(Look.yours(13.5, .regular))
+      .foregroundStyle(Look.ink)
+      .onSubmit {
+        let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, case .confirming = loop.state else { return }
+        if bar.steerAgent?(text) == nil { reply = "" }
+      }
+      .accessibilityLabel("What to change in the message")
     }
     if let offer = loop.approvalOffer, offer.approval.kind != .paying {
       let what = offer.approval.kind.title

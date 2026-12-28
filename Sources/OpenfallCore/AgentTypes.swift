@@ -466,11 +466,13 @@ public enum AgentStep: Equatable, Sendable {
   case wait
   case answer(String)
   case ask(String)
+  /// Something for later: under a name, at a time, or once something is to be seen.
+  case keep(KeptOrder)
 
   /// May come after another step of the same reply, without a new decision.
   var canFollow: Bool {
     switch self {
-    case .click, .clickText, .openItem, .type, .press, .scroll, .find: true
+    case .click, .clickText, .openItem, .type, .press, .scroll, .find, .keep: true
     default: false
     }
   }
@@ -571,6 +573,9 @@ public enum AgentStep: Equatable, Sendable {
     case .wait: return "Wait for the screen"
     case .answer(let text): return text
     case .ask(let text): return text
+    case .keep(let order):
+      let what = order.request.map { ": \(ScreenState.clean($0, 200))" } ?? ""
+      return (order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
     }
   }
 }

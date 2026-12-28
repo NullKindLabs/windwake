@@ -25,6 +25,8 @@ struct ScreenRead: Sendable {
   var isBusy = false
   /// Characters of plain text on the page. Menus and links are often there long before the content.
   var pageText = 0
+  /// There was no window to read.
+  var isGone = false
   /// A synthetic field that opens search through a verified app shortcut when AX exposes none.
   var searchFallbackID: Int?
   /// True when a search field was readable on this screen.
@@ -181,7 +183,10 @@ enum ScreenReader {
 
   /// Walks the front window depth first, which is reading order, keeping what is in view.
   /// The titles of other tabs and the bookmarks bar are left out unless the task is about them.
-  static func read(pid: pid_t, app: String, browser: Bool, tabs: Bool = true) -> ScreenRead {
+  /// `window` is one that is read wherever it is; without it, the one in front.
+  static func read(
+    pid: pid_t, app: String, browser: Bool, tabs: Bool = true, window wanted: AXUIElement? = nil
+  ) -> ScreenRead {
     var lines: [ScreenLine] = []
     var elements: [Int: AXRef] = [:]
     var hasPage = false
@@ -189,12 +194,14 @@ enum ScreenReader {
     var address: URL?
     var isBusy = false
     var pageText = 0
-    guard let window = window(of: pid) else {
+    if let wanted { AXUIElementSetMessagingTimeout(wanted, axTimeout) }
+    let known = wanted.flatMap { string(attribute($0, kAXRoleAttribute)).isEmpty ? nil : $0 }
+    guard let window = wanted == nil ? window(of: pid) : known else {
       return ScreenRead(
         state: ScreenState(
           app: app, window: "", isBrowser: browser,
           lines: [.text("(no window is open or exposed to Accessibility)")]),
-        elements: [:], pid: pid, hasPage: false)
+        elements: [:], pid: pid, hasPage: false, isGone: true)
     }
     let about = attributes(window, [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute])
     let title = string(about[0])
@@ -946,7 +953,7 @@ enum ScreenReader {
     case .scroll(let direction, let id):
       let app = try await front(screen)
       try await scroll(direction, at: id, in: app)
-    case .answer, .ask: break
+    case .answer, .ask, .keep: break
     }
   }
 

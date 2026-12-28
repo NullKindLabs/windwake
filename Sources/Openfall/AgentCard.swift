@@ -405,6 +405,10 @@ struct AgentCard: View {
               .background(Look.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
           }
         }
+        if let message = loop.approvalMessage, details.payload != message {
+          long(message, Look.yours(13, .regular), limit: 150)
+            .accessibilityLabel("The message: \(message)")
+        }
         if !details.reason.isEmpty {
           Text(details.reason)
             .font(Look.ours(12))

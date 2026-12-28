@@ -7,6 +7,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   case ai = "AI"
   case permissions = "Permissions"
   case screen = "Screen"
+  case saved = "Saved"
 
   var id: Self { self }
   var symbol: String {
@@ -16,6 +17,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .ai: "sparkle"
     case .permissions: "hand.raised"
     case .screen: "macwindow"
+    case .saved: "bookmark"
     }
   }
 }
@@ -66,6 +68,7 @@ struct SettingsForm: View {
       case .ai: ai
       case .permissions: permissions
       case .screen: screen
+      case .saved: SavedPage(kept: model.kept)
       }
     }
     .formStyle(.grouped)
@@ -316,5 +319,62 @@ private struct Status: View {
   var body: some View {
     Label(text, systemImage: isGood ? "checkmark" : "exclamationmark.triangle")
       .foregroundStyle(isGood ? Look.moss : Look.amber)
+  }
+}
+
+/// Everything Windwake keeps for later, to look at and to end.
+private struct SavedPage: View {
+  let kept: KeptRequests
+
+  var body: some View {
+    if !kept.watches.isEmpty {
+      Section("Watching now") {
+        ForEach(kept.watches) { watch in
+          LabeledContent {
+            Button("End") { kept.endWatch(watch.id) }.controlSize(.small)
+          } label: {
+            Text("\(watch.app): \(watch.sight)")
+            Text(watch.then.map { "Then: \($0)" } ?? "Then I tell you.")
+          }
+        }
+      }
+    }
+    if kept.list.items.isEmpty {
+      Section {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Nothing saved yet. Say or type, for example:")
+          Text("“When I say good morning, open Mail and then the calendar”")
+          Text("“Every weekday at 9, open my dashboard”")
+          Text("“In 20 minutes, remind me to call back”")
+          Text("“Tell me when the download is done”")
+        }
+        .foregroundStyle(.secondary)
+      }
+    } else {
+      Section {
+        ForEach(kept.list.items) { item in
+          LabeledContent {
+            HStack(spacing: 8) {
+              if !item.order.isReminder {
+                Button("Run now") { kept.runNow(item) }
+              }
+              if !item.wasMissed {
+                Button(item.isPaused ? "Resume" : "Pause") { kept.setPaused(item.id, !item.isPaused) }
+              }
+              Button("Remove") { kept.remove(item.id) }
+            }
+            .controlSize(.small)
+          } label: {
+            Text(item.order.request ?? "")
+            Text(
+              item.order.title() + (item.order.isReminder ? " · reminder" : "")
+                + (item.wasMissed ? " · missed" : item.isPaused ? " · paused" : ""))
+          }
+        }
+      } footer: {
+        Text("Timed requests run while Windwake is open, as soon as you pause. They ask before anything serious, as always.")
+          .foregroundStyle(.secondary)
+      }
+    }
   }
 }
