@@ -32,6 +32,10 @@ import OpenfallCore
   @ObservationIgnored private var looking: Task<LessonReader.Field?, Never>?
   /// Whether there is a field is not known yet.
   @ObservationIgnored private var isLooking = false
+  /// Set while the field may be one the cursor was in already when the app came to the front.
+  @ObservationIgnored private var keysAtEntry: UInt32?
+  /// The field that was left last.
+  @ObservationIgnored private var lastVisit: Task<LessonReader.Field?, Never>?
   @ObservationIgnored private var reading: Task<LessonReader.Text?, Never>?
   /// A reading that has not begun yet takes later keys along.
   @ObservationIgnored private var willRead = false
@@ -113,7 +117,7 @@ import OpenfallCore
     ending?.cancel()
     looking?.cancel()
     (field, looking, reading, line, keys, hasPasted, isInMenu) = (nil, nil, nil, nil, 0, false, false)
-    (isLooking, willRead) = (false, false)
+    (isLooking, willRead, lastVisit, keysAtEntry) = (false, false, nil, nil)
     let asleep = woken.filter { NSRunningApplication(processIdentifier: $0.key) != nil }
     woken = [:]
     if !asleep.isEmpty { Task.detached(priority: .utility) { for (pid, flag) in asleep { LessonReader.wake(pid, flag, false) } } }
@@ -153,7 +157,10 @@ import OpenfallCore
       }
     }
     lookForField()
+    keysAtEntry = Self.allKeys
   }
+  /// How many keys were pressed on this Mac, and never which. It counts on in password fields too.
+  private static var allKeys: UInt32 { CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown) }
 
   private static func isOffLimits(_ app: NSRunningApplication, _ name: String) -> Bool {
     AgentPolicy.isBlocked(app: name) || AgentPolicy.isBlocked(bundleID: app.bundleIdentifier)
@@ -320,13 +327,17 @@ import OpenfallCore
   }
 
   private func leaveField(isSubmit: Bool) {
+    // The cursor was only left there.
+    let isUntouched = keysAtEntry == Self.allKeys && !hasPasted
+    keysAtEntry = nil
     // One that is still being looked for is waited for, not given up.
     let visit = LessonReader.Visit(
       field: field, looking: looking, last: reading, keys: keys, hasPasted: hasPasted, isSubmit: isSubmit,
-      pid: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+      pid: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0, isUntouched: isUntouched, before: lastVisit)
     (field, looking, reading, keys, hasPasted) = (nil, nil, nil, 0, false)
     (isLooking, willRead) = (false, false)
     guard visit.field != nil || visit.looking != nil else { return }
+    lastVisit = isUntouched ? nil : Task.detached { await visit.seen }
     add { await LessonReader.left(visit) }
   }
 }
@@ -353,6 +364,8 @@ enum LessonReader {
     let kind: ScreenControl.Kind
     let before: String
     let isSecure: Bool
+    /// The system hides what is typed here, and even that something is typed.
+    let isHidden: Bool
     let isAddress: Bool
     let page: URL?
     static func == (a: Field, b: Field) -> Bool { CFEqual(a.ref.element, b.ref.element) }
@@ -423,13 +436,14 @@ enum LessonReader {
     let name = ScreenReader.label(
       title: ScreenReader.string(about[2]), detail: ScreenReader.string(about[3]), placeholder: ScreenReader.string(about[4]))
     // A code for signing in stands in an ordinary field. Nothing in such a one is even read.
-    let isSecure = ScreenReader.isSecure(role: role, subrole: subrole) || Lesson.isSensitive(field: name)
+    let isHidden = ScreenReader.isSecure(role: role, subrole: subrole)
+    let isSecure = isHidden || Lesson.isSensitive(field: name)
     let isBeside = isBrowser && !chain(focused).isInPage
     let ref = AXRef(element: focused)
     return Field(
       ref: ref, pid: pid, name: ScreenState.clean(name, 100), kind: kind,
       before: isSecure ? "" : ScreenReader.string(ScreenReader.attribute(focused, kAXValueAttribute)), isSecure: isSecure,
-      isAddress: isBeside && name.lowercased().contains(/address|search|url|location|adress|suche|dirección|rechercher/),
+      isHidden: isHidden, isAddress: isBeside && name.lowercased().contains(/address|search|url|location|adress|suche|dirección|rechercher/),
       page: isBrowser ? page(of: pid) : nil)
   }
 
@@ -449,6 +463,17 @@ enum LessonReader {
     let hasPasted: Bool
     let isSubmit: Bool
     let pid: pid_t
+    let isUntouched: Bool
+    /// The visit before this one. It tells whether that was to the same password field.
+    let before: Task<Field?, Never>?
+    var isKnownPassword: Bool {
+      get async {
+        if isUntouched { return true }
+        guard let field = await seen, field.isHidden, let last = await before?.value else { return false }
+        return last == field
+      }
+    }
+    var seen: Field? { get async { if let field { field } else { await looking?.value } } }
   }
 
   /// Asks an app to tell what is on its pages, or to stop that. False when it did so already.
@@ -461,10 +486,8 @@ enum LessonReader {
   }
 
   static func left(_ visit: Visit) async -> (@Sendable (inout Lesson) -> Void)? {
-    var found = visit.field
-    if found == nil { found = await visit.looking?.value }
     let isSubmit = visit.isSubmit
-    guard let field = found else {
+    guard let field = await visit.seen else {
       // Something was pasted where nothing is typed, such as a file into a folder.
       let paste = visit.hasPasted ? MenuBar.command("v", isShift: false, isOption: false, isControl: false, pid: visit.pid) : nil
       guard isSubmit || paste != nil else { return nil }
@@ -474,6 +497,8 @@ enum LessonReader {
       }
     }
     if field.isSecure {
+      // Buttons and menus leave the cursor in it, so it is left again and again.
+      guard field.isHidden ? await !visit.isKnownPassword : visit.hasTyped || visit.hasPasted || isSubmit else { return nil }
       return { @Sendable lesson in
         lesson.typed("", before: "", in: field.name, kind: field.kind, submit: isSubmit, isSecure: true)
       }
