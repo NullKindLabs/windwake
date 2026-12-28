@@ -218,27 +218,28 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     "mujhe dekho", "dekho main", "isko sikho", "yeh sikho", "ye sikho", "yeh seekho", "ye seekho", "sikhata hoon", "sikhati hoon",
     "मुझे देखो", "यह सीखो", "ये सीखो", "सिखाता हूँ", "सिखाती हूँ",
   ]
-  /// Such a phrase must stand where a request does: at the start, or after a word that leads to one.
+  /// The request must begin with such a phrase. Before it only words may stand that lead to it, so that
+  /// "remind me to show you" and anything else with a verb of its own asks first.
   private static func asksToWatch(_ said: [String]) -> Bool {
-    func has(_ phrase: String, after isFine: (String?) -> Bool) -> Bool {
+    func has(_ phrase: String, after isFine: (ArraySlice<String>) -> Bool) -> Bool {
       let words = phrase.split(separator: " ").map(String.init)
       return said.indices.contains { at in
-        said[at...].starts(with: words) && isFine(at > 0 ? said[at - 1] : nil)
+        said[at...].starts(with: words) && isFine(said[..<at])
       }
     }
     // "Shouldn't" and all its like, however they were written down.
     let refuses = !refusing.isDisjoint(with: said) || said.contains { $0.count > 3 && $0.hasSuffix("nt") && refusing.contains(String($0.dropLast())) }
       || said.indices.dropFirst().contains { said[$0] == "t" && said[$0 - 1].hasSuffix("n") }
     return !refuses && !ownLearning.contains { has($0) { _ in true } }
-      && watching.contains { has($0) { $0.map(leading.contains) ?? true } }
+      && watching.contains { has($0) { $0.allSatisfy(leading.contains) } }
   }
   private static let leading: Set<String> = [
-    "please", "and", "now", "then", "just", "ok", "okay", "hey", "hi", "windwake", "so", "i", "ll", "me", "to", "you", "will", "can", "could",
+    "please", "let", "lets", "want", "need", "am", "m", "going", "gonna", "would", "like", "there", "hello", "and", "now", "then", "just", "ok", "okay", "hey", "hi", "windwake", "so", "i", "ll", "me", "to", "you", "will", "can", "could",
     "bitte", "und", "jetzt", "ich", "dann", "mir", "du", "kannst", "s", "il", "plait", "et", "je", "vais", "maintenant", "por", "favor", "y",
     "ahora", "yo", "voy", "a", "ab", "main", "aur", "zara", "मैं", "और", "अब",
   ]
   private static let refusing: Set<String> = [
-    "avoid", "refuse", "quit", "unless", "shouldn", "wouldn", "couldn", "won", "isn", "aren", "doesn", "didn", "wasn", "mustn", "needn", "cant",
+    "tomorrow", "later", "tonight", "spater", "demain", "manana", "kal", "avoid", "refuse", "quit", "unless", "shouldn", "wouldn", "couldn", "won", "isn", "aren", "doesn", "didn", "wasn", "mustn", "needn", "cant",
     "wont", "not", "don", "dont", "never", "stop", "without", "no", "cannot", "nicht", "nie", "kein", "keine", "ohne", "pas", "jamais", "sans", "nunca", "sin",
     "mat", "nahi", "nahin", "मत", "नहीं",
   ]
