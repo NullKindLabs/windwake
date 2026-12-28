@@ -2150,6 +2150,24 @@ final class SpeechWarmHelperProcess: @unchecked Sendable {
     }
   }
 
+  /// Waits for the answer to a request nobody needs any more, so that the loaded model can go on
+  /// serving. Returns false when it does not come in time.
+  func discardReply(expectedID: UInt64, within limit: Duration) async -> Bool {
+    // The caller is cancelled, and a cancelled task cannot sleep.
+    await Task.detached(priority: .userInitiated) { [self] in
+      let deadline = ContinuousClock.now + limit
+      while ContinuousClock.now < deadline {
+        let (line, isOver) = state.withLock { () -> (String?, Bool) in
+          (lines.isEmpty ? nil : lines.removeFirst(), protocolBroken || outputClosed || reaped)
+        }
+        if let line { return SpeechWarmHelperReply.parse(line)?.id == expectedID }
+        if isOver { return false }
+        try? await Task.sleep(for: .milliseconds(5))
+      }
+      return false
+    }.value
+  }
+
   func terminate(immediateKill: Bool = false, gracePeriod: TimeInterval = 2.0) {
     closeStdin()
     let shouldSignal = state.withLock { !reaped && pid > 0 }
@@ -2335,13 +2353,20 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
   private struct Slot {
     let process: SpeechWarmHelperProcess
     let identity: SpeechWarmWorkerIdentity
+    /// What it cost to start this helper and load its model.
+    let loadTime: Duration
   }
+
+  /// A cancelled request whose helper is ready for the next one.
+  private struct SettledCancellation: Error {}
 
   private let idleTimeout: Duration?
   private let gate = SpeechAsyncMutex()
   private let state = NSLock()
   private var slot: Slot?
   private var activity: UInt64 = 0
+  /// How long the last transcription took, to tell how long one that is under way still needs.
+  private var lastRoundTrip: Duration?
 
   init(idleTimeout: Duration? = .seconds(90)) {
     self.idleTimeout = idleTimeout
@@ -2360,8 +2385,41 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     metrics: SpeechWorkerMetrics = .shared
   ) async throws -> SpeechTranscript {
     try Task.checkCancellation()
-    let started = ContinuousClock.now
-    let deadline = started + timeout
+    let deadline = ContinuousClock.now + timeout
+    try await gate.acquire()
+    defer { gate.release() }
+    let process = try await loadedHelper(
+      runtimePaths: runtimePaths, modelURL: modelURL, modelID: modelID, deadline: deadline,
+      requireSandbox: requireSandbox, metrics: metrics)
+    return try await runAndCleanup(
+      process, wavURL: wavURL, modelID: modelID, language: language, threads: threads,
+      deadline: deadline, totalStart: totalStart, metrics: metrics)
+  }
+
+  /// Loads the model before it is needed, so that the first words do not wait for it.
+  func prewarm(
+    runtimePaths: SpeechRuntimePaths, modelURL: URL, modelID: String, requireSandbox: Bool,
+    metrics: SpeechWorkerMetrics = .shared
+  ) async throws {
+    try await gate.acquire()
+    defer { gate.release() }
+    touch(
+      try await loadedHelper(
+        runtimePaths: runtimePaths, modelURL: modelURL, modelID: modelID,
+        deadline: .now + .seconds(60), requireSandbox: requireSandbox, metrics: metrics))
+  }
+
+  /// Gives the model's memory back unless it is used again within `delay`.
+  func release(after delay: Duration) {
+    guard let process = state.withLock({ slot?.process }) else { return }
+    touch(process, timeout: delay)
+  }
+
+  /// The helper with this model, started when there is none. Call with the gate held.
+  private func loadedHelper(
+    runtimePaths: SpeechRuntimePaths, modelURL: URL, modelID: String,
+    deadline: ContinuousClock.Instant, requireSandbox: Bool, metrics: SpeechWorkerMetrics
+  ) async throws -> SpeechWarmHelperProcess {
     guard let helperURL = runtimePaths.validatedWarmHelperURL(),
       let helperStamp = SpeechWorkerFileStamp.read(helperURL)
     else { throw SpeechError.workerUnavailable }
@@ -2376,14 +2434,13 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       requireSandbox: requireSandbox
     )
 
-    try await gate.acquire()
-    defer { gate.release() }
-
     var oldProcess: SpeechWarmHelperProcess?
     var existingProcess: SpeechWarmHelperProcess?
     let reused: Bool = state.withLock {
       if let current = slot, current.identity == identity, current.process.isAlive() {
         existingProcess = current.process
+        // An idle release that is due must not take it away now.
+        activity &+= 1
         return true
       }
       if let current = slot {
@@ -2400,9 +2457,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
 
     if reused, let existingProcess {
       metrics.recordWarmHelperReuse()
-      return try await runAndCleanup(
-        existingProcess, wavURL: wavURL, modelID: modelID, language: language,
-        threads: threads, deadline: deadline, totalStart: totalStart, metrics: metrics)
+      return existingProcess
     }
 
     let workDirectory: URL
@@ -2433,6 +2488,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       "HOME": workDirectory.path(percentEncoded: false),
       "TMPDIR": workDirectory.path(percentEncoded: false),
     ]
+    let spawned = ContinuousClock.now
     let process: SpeechWarmHelperProcess
     do {
       process = try SpeechWarmHelperProcess.spawn(
@@ -2461,7 +2517,9 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       let measuredLoadMs = SpeechWorkerMetrics.elapsedMilliseconds(since: loadStarted)
       metrics.recordModelLoad(engine: .whisper, loadMs: reply.modelLoadMs ?? measuredLoadMs)
       state.withLock {
-        slot = Slot(process: process, identity: identity)
+        activity &+= 1
+        slot = Slot(
+          process: process, identity: identity, loadTime: ContinuousClock.now - spawned)
       }
     } catch {
       await discard(process)
@@ -2470,10 +2528,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       }
       throw error
     }
-
-    return try await runAndCleanup(
-      process, wavURL: wavURL, modelID: modelID, language: language, threads: threads,
-      deadline: deadline, totalStart: totalStart, metrics: metrics)
+    return process
   }
 
   func shutdown() async {
@@ -2529,6 +2584,10 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       if let speechError = error as? SpeechError, speechError == .noSpeech {
         throw speechError
       }
+      if error is SettledCancellation {
+        touch(process)
+        throw CancellationError()
+      }
       await discard(process)
       if Task.isCancelled || error is CancellationError {
         throw CancellationError()
@@ -2583,6 +2642,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       let reply = try await process.waitForReply(expectedID: requestID, deadline: deadline)
       guard reply.type == "result" else { throw SpeechError.invalidResponse }
       let roundTripMs = SpeechWorkerMetrics.elapsedMilliseconds(since: started)
+      state.withLock { lastRoundTrip = ContinuousClock.now - started }
       let trimmed = (reply.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmed.isEmpty || AfterquillTranscriber.isNonSpeechPlaceholder(trimmed) {
         touch(process)
@@ -2622,16 +2682,37 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       }
       metrics.recordWorkerLatency(
         engine: .whisper, worker: .warmHelper, outcome: outcome, durationMs: elapsed)
+      if outcome == .cancelled, await settle(process, requestID: requestID, started: started) {
+        throw SettledCancellation()
+      }
       throw error
     }
   }
 
-  private func touch(_ process: SpeechWarmHelperProcess) {
+  /// A partial is cancelled when the sentence ends, and the final words need the same model. To let
+  /// the helper finish is mostly faster than to load the model again; when it is not, or when the
+  /// helper hangs, it is stopped as before.
+  private func settle(
+    _ process: SpeechWarmHelperProcess, requestID: UInt64, started: ContinuousClock.Instant
+  ) async -> Bool {
+    let (loadTime, lastRoundTrip) = state.withLock {
+      (slot?.process === process ? slot?.loadTime : nil, self.lastRoundTrip)
+    }
+    guard let loadTime, let lastRoundTrip else { return false }
+    // To stop the old helper and the slower first run after a load take about half as long again.
+    let reload = min(loadTime * 1.5, .milliseconds(1500))
+    let left = lastRoundTrip - (ContinuousClock.now - started)
+    guard left < reload else { return false }
+    let limit = min(reload, max(left, .zero) * 1.25 + .milliseconds(150))
+    return await process.discardReply(expectedID: requestID, within: limit)
+  }
+
+  private func touch(_ process: SpeechWarmHelperProcess, timeout: Duration? = nil) {
     let generation: UInt64 = state.withLock {
       activity &+= 1
       return activity
     }
-    guard let idleTimeout else { return }
+    guard let idleTimeout = timeout ?? idleTimeout else { return }
     let seconds = Self.timeInterval(idleTimeout)
     guard seconds > 0 else { return }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) {
@@ -3169,6 +3250,17 @@ final class WhisperDirectTranscriber: SpeechTranscribing, @unchecked Sendable {
     self.minModelBytes = minModelBytes
     self.warmWorkerPool = warmWorkerPool
     self.metrics = metrics
+  }
+
+  /// Loads the model ahead of the first words. A problem shows when they are transcribed.
+  func prewarm() async {
+    guard runtimePaths.validateWhisperWorker(requireSandbox: requireSandbox) == nil,
+      case .success(let modelInfo) = SpeechModelFormatValidator.validateWhisperGGMLBin(
+        at: modelURL, minSizeBytes: minModelBytes)
+    else { return }
+    try? await warmWorkerPool.prewarm(
+      runtimePaths: runtimePaths, modelURL: modelInfo.resolvedURL, modelID: displayModelID,
+      requireSandbox: requireSandbox, metrics: metrics)
   }
 
   func transcribe(
@@ -4896,6 +4988,34 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     activeTranscriptionTask = nil
     activeTranscriptionToken = nil
     isTranscribing = false
+  }
+
+  /// Loads the chosen model now, because the user is about to speak.
+  func prewarm() {
+    guard !usesCustomTranscriber, let modelID = selectedModelID,
+      let model = discoveredByID[modelID]
+        ?? (!managedModelIDs.contains(modelID) ? curatedMatchToDiscovered[modelID] : nil),
+      model.format == .whisperGGMLBin, model.hasCompatibleRuntime,
+      runtimePaths.validatedWarmHelperURL() != nil
+    else { return }
+    let runner = WhisperDirectTranscriber(
+      runtimePaths: runtimePaths, modelURL: model.locationURL, modelID: modelID,
+      requireSandbox: requireSandbox, minModelBytes: minDiscoveredModelBytes,
+      warmWorkerPool: warmWorkerPool, metrics: workerMetrics)
+    let store = folderStore
+    let folderID = model.folderAuthorizationID
+    Task.detached(priority: .userInitiated) {
+      let folder = folderID.flatMap { store.resolveAccessURL(folderID: $0) }
+      if folderID != nil, folder == nil { return }
+      let needsAccess = folder?.windwakeStartSecurityScope() == true
+      defer { if needsAccess { folder?.windwakeStopSecurityScope() } }
+      await runner.prewarm()
+    }
+  }
+
+  /// The microphone is off: the model may go, but not between two requests in a row.
+  func releaseWarmWorkersSoon() {
+    warmWorkerPool.release(after: .seconds(20))
   }
 
   /// Releases any idle warm Whisper helper process (for example after removing or switching models).

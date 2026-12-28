@@ -189,6 +189,7 @@ import OpenfallCore
       return
     }
     lastProblem = nil
+    if injectedTranscriber == nil { speech.prewarm() }
     isOn = true
     isStartingAudio = true
     isCapturing = false
@@ -223,6 +224,7 @@ import OpenfallCore
   }
 
   func stop() {
+    if isOn, injectedTranscriber == nil { speech.releaseWarmWorkersSoon() }
     session += 1
     isOn = false
     isStartingAudio = false
@@ -373,6 +375,8 @@ import OpenfallCore
     for event in events {
       switch event {
       case .started:
+        // Said into a microphone that was open for long: the model may have been put away.
+        if injectedTranscriber == nil { speech.prewarm() }
         handleSpeechStarted(
           utteranceID: segmenter.activeUtteranceID ?? segmenter.lastUtteranceID ?? UUID())
       case .partial(let audio):

@@ -251,6 +251,8 @@ struct VoiceWorkerRuntimeTests {
     await testWarmHelperNoSpeechKeepsWorker()
     await testWarmHelperFailureFallsBackToCLI()
     await testWarmHelperCancellationKillsProcessGroup()
+    await testCancelledPartialKeepsTheModelLoaded()
+    await testPrewarmAndRelease()
     await testWarmHelperTimeoutSkipsFallback()
     await testSchedulerCoalescesPartialsAndPrioritizesFinal()
     await testServiceReusesWarmWorkerAndRecordsEngineMetrics()
@@ -518,6 +520,91 @@ struct VoiceWorkerRuntimeTests {
       "cancellation is measured without counting a helper fallback",
       "\(metrics.snapshot())"
     )
+    await pool.shutdown()
+  }
+
+  /// Loads for longer than it transcribes, as a large model does.
+  static let steadyHelperScript = #"""
+    #!/bin/sh
+    log=__LOG__
+    printf 'spawn %s\n' "$$" >> "$log"
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$line" in
+        *'"type":"load"'*)
+          /bin/sleep 0.8
+          printf 'load %s\n' "$$" >> "$log"
+          printf '{"type":"ready","id":%s,"ok":true,"modelLoadMs":800}\n' "$id"
+          ;;
+        *'"type":"transcribe"'*)
+          printf 'started %s\n' "$$" >> "$log"
+          /bin/sleep 0.3
+          printf '{"type":"result","id":%s,"ok":true,"text":"Answer %s","detectedLanguage":"en","timings":{"inferenceMs":300}}\n' "$id" "$id"
+          ;;
+      esac
+    done
+    """#
+
+  static func testCancelledPartialKeepsTheModelLoaded() async {
+    guard let fixture = try? makeFixture(helperScript: steadyHelperScript) else {
+      check(false, "steady helper fixture created")
+      return
+    }
+    defer { cleanup(fixture) }
+    let pool = SpeechWarmWorkerPool(idleTimeout: nil)
+    let metrics = SpeechWorkerMetrics()
+    // One earlier transcription tells how long they take.
+    _ = try? await makeTranscriber(fixture: fixture, pool: pool, metrics: metrics)
+      .transcribe(wavURL: fixture.wavURL, modelID: "local-whisper-tiny")
+    let partial = Task {
+      try await makeTranscriber(fixture: fixture, pool: pool, metrics: metrics)
+        .transcribe(wavURL: fixture.wavURL, modelID: "local-whisper-tiny")
+    }
+    _ = await waitUntil(4) { countLines(fixture.helperLog, prefix: "started ") == 2 }
+    partial.cancel()
+    var wasCancelled = false
+    do { _ = try await partial.value } catch { wasCancelled = error is CancellationError }
+    check(wasCancelled, "a cancelled partial reports it")
+    let began = Date()
+    let final = try? await makeTranscriber(fixture: fixture, pool: pool, metrics: metrics)
+      .transcribe(wavURL: fixture.wavURL, modelID: "local-whisper-tiny")
+    let elapsed = Date().timeIntervalSince(began)
+    // Request 1 loads and 3 is the partial: its late answer must never be taken for this one.
+    check(final?.text == "Answer 4", "the final gets its own answer", final?.text ?? "none")
+    check(elapsed < 0.75, "the final does not load the model again", "\(elapsed)")
+    check(
+      countLines(fixture.helperLog, prefix: "spawn ") == 1, "one helper serves both",
+      readLog(fixture.helperLog))
+    await pool.shutdown()
+  }
+
+  static func testPrewarmAndRelease() async {
+    guard let fixture = try? makeFixture(helperScript: steadyHelperScript) else {
+      check(false, "prewarm helper fixture created")
+      return
+    }
+    defer { cleanup(fixture) }
+    let pool = SpeechWarmWorkerPool(idleTimeout: nil)
+    let metrics = SpeechWorkerMetrics()
+    let transcriber = makeTranscriber(fixture: fixture, pool: pool, metrics: metrics)
+    await transcriber.prewarm()
+    await transcriber.prewarm()
+    check(
+      countLines(fixture.helperLog, prefix: "load ") == 1, "prewarming twice loads once",
+      readLog(fixture.helperLog))
+    let pid = logPIDs(fixture.helperLog, prefix: "spawn ").first
+    // Used again in time: it stays, even when the release falls due during the request.
+    pool.release(after: .milliseconds(150))
+    let text = try? await transcriber.transcribe(
+      wavURL: fixture.wavURL, modelID: "local-whisper-tiny").text
+    check(text == "Answer 2", "a prewarmed model answers", text ?? "none")
+    check(pid.map(processExists) == true, "a helper in use is not released")
+    pool.release(after: .milliseconds(50))
+    let isGone = await waitUntil(4) { !(pid.map(processExists) ?? true) }
+    check(isGone, "an unused model gives its memory back")
+    let again = try? await transcriber.transcribe(
+      wavURL: fixture.wavURL, modelID: "local-whisper-tiny").text
+    check(again == "Answer 2", "and is loaded again when needed", again ?? "none")
     await pool.shutdown()
   }
 

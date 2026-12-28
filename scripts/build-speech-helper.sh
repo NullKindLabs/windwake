@@ -175,6 +175,15 @@ fi
 # 1. Build static transcription-only whisper-cli + hewn-whisper-helper.
 rm -rf "$SRC/whisper/examples/hewn-whisper-helper"
 cp -R "$SRC/afterquill/scripts/worker-helper" "$SRC/whisper/examples/hewn-whisper-helper"
+# The helper makes a fresh decoding state for every request. Loading the model "with params" makes one
+# more that nothing uses: about 360 MB for Whisper Large v3 and 80 MB for Small.
+HELPER_CPP="$SRC/whisper/examples/hewn-whisper-helper/hewn-whisper-helper.cpp"
+perl -pi -e 's/\bwhisper_init_from_file_with_params\(/whisper_init_from_file_with_params_no_state(/' "$HELPER_CPP"
+if [[ "$(grep -c "whisper_init_from_file_with_params_no_state(" "$HELPER_CPP")" != 1 ]] ||
+  ! grep -q "whisper_init_state(ctx)" "$HELPER_CPP"; then
+  echo "error: hewn-whisper-helper changed; check how it creates its decoding state" >&2
+  exit 1
+fi
 if ! grep -q "add_subdirectory(hewn-whisper-helper)" "$SRC/whisper/examples/CMakeLists.txt"; then
   printf '\n# Afterquill warm speech helper\nadd_subdirectory(hewn-whisper-helper)\n' >> "$SRC/whisper/examples/CMakeLists.txt"
 fi
