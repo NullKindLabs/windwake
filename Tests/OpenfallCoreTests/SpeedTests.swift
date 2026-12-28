@@ -262,7 +262,21 @@ struct SpeedTests {
     }
   }
 
+  /// The final pass begun in a pause counts only when silence is all that came after it.
+  func knowsWhenOnlyQuietFollowed() {
+    func sound(_ level: Float, _ seconds: Double) -> [Float] {
+      (0..<Int(seconds * 16_000)).map { level * sin(Float($0) * 0.3) }
+    }
+    let part = sound(0.2, 1) + sound(0.001, 0.2)
+    func same(_ whole: [Float]) -> Bool { SpeechSegmenter.onlyAddsQuiet(whole, to: part, quiet: 0.2) }
+    expect(same(part) && same(part + sound(0.001, 0.4)) && same(part + sound(0, 0.4)))
+    expect(!same(part + sound(0.2, 0.1) + sound(0.001, 0.4)), "more was said")
+    expect(!same(part + sound(0.004, 0.4)), "something soft was said")
+    expect(!same(sound(0.1, 1.6)) && !same(sound(0.2, 0.5)), "another recording")
+  }
+
   @MainActor func all() async throws {
+    knowsWhenOnlyQuietFollowed()
     startsHarmlessRequestsAtOnce()
     writesTheSameScreen()
     likensTheSameWords()

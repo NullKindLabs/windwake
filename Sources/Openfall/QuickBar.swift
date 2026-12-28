@@ -2049,6 +2049,7 @@ import SwiftUI
     case .result(let answer): "result:\(answer.lowercased())"
     case .search(let query): "search:\(query.lowercased())"
     case .site(let site): "site:\(site.url.absoluteString.lowercased())"
+    case .quick(let command): "quick:\(command.rawValue)"
     case .agent: "agent"
     }
   }
@@ -2059,7 +2060,8 @@ import SwiftUI
     let routed = route(trimmed)
     switch routed {
     case .open, .result, .search, .site: return routed
-    case .agent: return nil
+    // One of these may well be meant twice, so it waits for the last word.
+    case .agent, .quick: return nil
     }
   }
 
@@ -2167,7 +2169,7 @@ import SwiftUI
       finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
       onInstant?(item.request, answer)
       if isOpen { message = answer }
-    case .open, .search, .site:
+    case .open, .search, .site, .quick:
       message = "Opening…"
       let frontApp = NSWorkspace.shared.frontmostApplication
       let front = frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
@@ -3154,9 +3156,9 @@ import SwiftUI
       message = answer
       text = ""
       listenAgain()
-    case .open, .search, .site:
+    case .open, .search, .site, .quick:
       lastLocalOutcomeOrigin = .localCommand
-      if isSpokenRequest { opened = (request, .now) }
+      if case .quick = route {} else if isSpokenRequest { opened = (request, .now) }
       text = ""
       message = "Opening…"
       releaseKeyboard()
@@ -3168,8 +3170,10 @@ import SwiftUI
           let elapsed = Self.elapsedMilliseconds(since: started)
           if performance?.requestID == perfID { performance?.firstFeedbackMs = elapsed }
           finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
-          if message == "Opening…" { message = "Done. What next?" }
-          onInstant?(request, "Opened")
+          var said = "Opened"
+          if case .quick(let command) = route { said = command.title }
+          if message == "Opening…" { message = said == "Opened" ? "Done. What next?" : said }
+          onInstant?(request, said)
         } catch {
           finalizePerformance(outcomeLabel: "failed", active: false, requestID: perfID)
           let safe = FailureDiagnostics.sanitize(error.localizedDescription)
@@ -3246,7 +3250,7 @@ import SwiftUI
 
   private static func routeLabel(for route: BarRoute, origin: TaskOrigin) -> String {
     switch route {
-    case .result, .open: "Local"
+    case .result, .open, .quick: "Local"
     case .search: "Web search"
     case .site: "Site"
     case .agent: origin.shortLabel ?? "AI task"
@@ -3298,6 +3302,7 @@ import SwiftUI
         [site.url], withApplicationAt: browser, configuration: config)
       DesktopWorld.bringForward(opened)
       AgentPointer.shared.show(opened, doing: site.title, atAddress: true)
+    case .quick(let command): try await DesktopWorld.press(command, in: front)
     case .agent, .result: break
     }
   }

@@ -471,6 +471,9 @@ enum ScreenReader {
   private var browser: URL?
   /// What was on screen before a step that should change it.
   private var before: ScreenState?
+  /// How long the last step may take to show anything. A key works at once or not at all; a page that
+  /// was asked for has to come from far away.
+  private var patience = Duration.milliseconds(900)
   /// The page just asked for. It is empty at first, and calls itself loaded before its data is there.
   private var newPage: URL?
   /// The page that was there before it.
@@ -608,7 +611,7 @@ enum ScreenReader {
     let clock = ContinuousClock()
     let start = clock.now
     let end = start + .milliseconds(isFirst ? 12000 : expectsWebContent ? 5000 : 1500)
-    let (before, newPage, oldPage) = (before, newPage, oldPage)
+    let (before, newPage, oldPage, patience) = (before, newPage, oldPage, patience)
     self.before = nil
     self.newPage = nil
     // How long a screen that says what changes must be still, and how often another one is read.
@@ -655,7 +658,7 @@ enum ScreenReader {
         break
       }
       // Right after a click the old page is still there: give the new one a moment to begin.
-      if isSettled, isThere, before != next.state || age > .milliseconds(900) { break }
+      if isSettled, isThere, before != next.state || age > patience { break }
       if next.isLoaded, age > .milliseconds(2500) { break }
       if clock.now >= end { break }
       // Look again when something changes, or after the pause.
@@ -813,6 +816,12 @@ enum ScreenReader {
     case .click, .clickText, .openItem, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
     }
+    patience =
+      switch step {
+      case .click, .clickText, .openItem: .milliseconds(650)
+      case .press(let key) where key != .enter: .milliseconds(350)
+      default: .milliseconds(900)
+      }
     isUntouched = false
     outcome = nil
     let clicked = lastClick
@@ -1523,6 +1532,50 @@ enum ScreenReader {
       event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
       event.flags = flags
       event.postToPid(app.processIdentifier)
+    }
+  }
+
+  /// One key in the app in front, or a media key of the Mac, asked for in so many words.
+  static func press(_ command: QuickCommand, in front: NSRunningApplication?) async throws {
+    switch command.press {
+    case .media(let key):
+      for state in [0xA, 0xB] {
+        guard
+          let event = NSEvent.otherEvent(
+            with: .systemDefined, location: .zero,
+            modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)), timestamp: 0,
+            windowNumber: 0, context: nil, subtype: 8, data1: Int(key) << 16 | state << 8, data2: -1)?
+            .cgEvent
+        else { throw Problem("That key is unavailable.") }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+        event.post(tap: .cghidEventTap)
+      }
+    case .key(let code, let holdsCommand, let shift, let control):
+      guard let front, !front.isTerminated else { throw Problem("No app is in front.") }
+      let name = front.localizedName ?? "This app"
+      guard !AgentPolicy.isBlocked(app: name), !AgentPolicy.isBlocked(bundleID: front.bundleIdentifier) else {
+        throw Problem("\(name) is off limits for Windwake.")
+      }
+      guard AXIsProcessTrusted() else { throw Problem("Windwake needs Accessibility access for that.") }
+      if command.needsBrowser, !ScreenReader.isBrowser(front.bundleIdentifier) {
+        // The Finder and others go back too, but their tabs and pages are something else.
+        guard command == .back || command == .forward else { throw Problem("\(name) is no browser.") }
+      }
+      // The bar gives the keyboard back a moment before.
+      for _ in 0..<20 where !front.isActive { try await Task.sleep(for: .milliseconds(25)) }
+      guard front.isActive else { throw Problem("Focus moved away.") }
+      var flags: CGEventFlags = []
+      if holdsCommand { flags.insert(.maskCommand) }
+      if shift { flags.insert(.maskShift) }
+      if control { flags.insert(.maskControl) }
+      for down in [true, false] {
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+          throw Problem("That key is unavailable.")
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+        event.flags = flags
+        event.postToPid(front.processIdentifier)
+      }
     }
   }
 

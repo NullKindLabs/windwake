@@ -268,6 +268,24 @@ public struct SpeechSegmenter: Sendable {
     isSpeaking && count < speech.count ? Array(speech[count...]) : []
   }
 
+  private static func loudness(_ frame: ArraySlice<Float>) -> Float {
+    var power: Float = 0
+    for sample in frame where sample.isFinite { power += sample * sample }
+    return max(-90, 10 * log10(power / Float(max(1, frame.count)) + 1e-10))
+  }
+
+  /// True when `whole` only adds quiet to `part`, whose last `quiet` seconds were quiet already: no
+  /// frame of what was added is louder than those. Then both hold the same words.
+  public static func onlyAddsQuiet(_ whole: [Float], to part: [Float], quiet: Double) -> Bool {
+    guard !part.isEmpty, whole.count >= part.count, whole.starts(with: part) else { return false }
+    func loudest(_ samples: ArraySlice<Float>) -> Float {
+      stride(from: samples.startIndex, to: samples.endIndex, by: frame)
+        .map { loudness(samples[$0..<min($0 + frame, samples.endIndex)]) }.max() ?? -90
+    }
+    let known = part.suffix(min(part.count, Int(quiet * Double(sampleRate)) / frame * frame))
+    return loudest(whole[part.count...]) <= max(-60, loudest(known) + 2)
+  }
+
   /// True for short control phrases that must end promptly even when `pause` is fast.
   public static func isFastStopPhrase(_ text: String) -> Bool {
     let normalized = text.lowercased().replacingOccurrences(of: "’", with: "'")
@@ -339,10 +357,7 @@ public struct SpeechSegmenter: Sendable {
   }
 
   private mutating func step(_ frame: [Float]) -> [Event] {
-    var power: Float = 0
-    for sample in frame where sample.isFinite { power += sample * sample }
-    power /= Float(frame.count)
-    let loudness = max(-90, 10 * log10(power + 1e-10))
+    let loudness = Self.loudness(frame[...])
     level = min(1, max(0, (loudness + 60) / 45))
     let isLoud = loudness > max(noise + 10, -50)
     if !isSpeaking {
@@ -514,6 +529,8 @@ public enum BarRoute: Equatable, Sendable {
   case search(String)
   /// A page of the user's own that is clearly meant.
   case site(KnownSite)
+  /// One key or button, such as "undo" or "next tab".
+  case quick(QuickCommand)
   case agent
   public static func route(
     _ input: String, installedApps: [String], sites: SiteBook = SiteBook()
@@ -521,6 +538,7 @@ public enum BarRoute: Equatable, Sendable {
     if let percentage = Percentage(input), !percentage.openCalculator {
       return .result(percentage.expression + " = " + percentage.result)
     }
+    if let quick = QuickCommand(input) { return .quick(quick) }
     switch localAction(CommandLanguage.normalize(input), installedApps: installedApps) {
     case .open(let app): return AgentPolicy.isBlocked(app: app) ? .agent : .open(app)
     case .search(let query):
@@ -539,7 +557,7 @@ public enum BarRoute: Equatable, Sendable {
   public func delay(isPatient: Bool = false) -> Duration {
     if isPatient { return .milliseconds(1300) }
     return switch self {
-    case .open, .result: .zero
+    case .open, .result, .quick: .zero
     case .site, .search: .milliseconds(450)
     case .agent: .milliseconds(650)
     }

@@ -158,6 +158,24 @@ import OpenfallCore
   @ObservationIgnored private var transcriptionTasksToDrain: [Task<Void, Never>] = []
   @ObservationIgnored private var finalPipelineActive = false
 
+  /// The final pass, begun while the user is quiet but may still go on. It is used only when nothing
+  /// but silence followed, so it saves time and never changes a word.
+  private struct EarlyFinal {
+    let audio: [Float]
+    let quiet: Double
+    let language: String?
+    let modelID: String?
+    let task: Task<PhraseOutcome, Never>
+  }
+  @ObservationIgnored private var earlyFinal: EarlyFinal?
+  /// Someone spoke since the last early pass began, so another one can be worth it.
+  @ObservationIgnored private var mayFinishEarly = true
+  /// One at a time, however often the user pauses.
+  @ObservationIgnored private var isFinishingEarly = false
+  static let earlyFinalSeconds = 0.2
+  /// When the last phrase ended.
+  @ObservationIgnored private(set) var phraseEndedAt: ContinuousClock.Instant?
+
   private struct PendingPhrase: Sendable {
     let audio: [Float]
     let utteranceID: UUID
@@ -438,6 +456,44 @@ import OpenfallCore
       }
     }
     feedLive()
+    startEarlyFinalIfQuiet()
+  }
+
+  // MARK: - Early Final Pass
+
+  private func startEarlyFinalIfQuiet() {
+    let quiet = segmenter.quietSeconds
+    if quiet == 0 { mayFinishEarly = true }
+    // Only where macOS brings the words meanwhile; elsewhere the model is busy with those.
+    guard quiet >= Self.earlyFinalSeconds, mayFinishEarly, !isFinishingEarly,
+      let id = segmenter.activeUtteranceID, live.utteranceID == id, live.hasWords,
+      transcriptionTask == nil, waiting.isEmpty, partialWorkerTask == nil
+    else { return }
+    mayFinishEarly = false
+    let phrase = segmenter.phrase(after: 0)
+    var joined = joinedAudio
+    let audio = joinsPhrases ? joined.appendAudio(phrase) : phrase
+    let task = Task { @MainActor [weak self] in await self?.runTranscription(of: audio) ?? .cancelled }
+    earlyFinal = EarlyFinal(
+      audio: audio, quiet: quiet, language: language, modelID: selectedModelID, task: task)
+    isFinishingEarly = true
+    Task { @MainActor [weak self] in
+      _ = await task.value
+      self?.isFinishingEarly = false
+    }
+  }
+
+  /// The words of the early pass, if `audio` is the same speech with more quiet after it.
+  private func takeEarlyFinal(for audio: [Float]) async -> PhraseOutcome? {
+    guard let early = earlyFinal else { return nil }
+    earlyFinal = nil
+    // One worker does all: whatever it has begun has to end first.
+    let outcome = await early.task.value
+    guard early.language == language, early.modelID == selectedModelID,
+      SpeechSegmenter.onlyAddsQuiet(audio, to: early.audio, quiet: early.quiet),
+      case .success = outcome
+    else { return nil }
+    return outcome
   }
 
   // MARK: - Live Words
@@ -565,11 +621,13 @@ import OpenfallCore
     if hadPartialWork {
       SpeechWorkerMetrics.shared.recordFinalPrioritized()
     }
+    phraseEndedAt = .now
     waiting.append(PendingPhrase(audio: phrase, utteranceID: utteranceID, tracker: trackerSnapshot))
     startFinalPipelineIfNeeded()
   }
 
   private func handleSpeechDropped() {
+    earlyFinal = nil
     liveUtteranceID = nil
     latestPartialRevision = 0
     latestPartialUtteranceID = nil
@@ -762,6 +820,7 @@ import OpenfallCore
   /// Forgets what was said, cancels any in-flight transcription worker, and starts a fresh turn.
   func forget() {
     joinedAudio.reset()
+    earlyFinal = nil
     waiting = []
     generation += 1
     transcriptionToken = UUID()
@@ -825,7 +884,15 @@ import OpenfallCore
           self.joinedAudio.reset()
           audio = phrase.audio
         }
-        let outcome = await self.runTranscription(of: audio)
+        let outcome: PhraseOutcome
+        if let early = await self.takeEarlyFinal(for: audio) {
+          outcome = early
+        } else {
+          guard self.session == id, self.transcriptionToken == token, !Task.isCancelled else {
+            return
+          }
+          outcome = await self.runTranscription(of: audio)
+        }
         guard self.session == id, self.transcriptionToken == token, !Task.isCancelled else {
           return
         }

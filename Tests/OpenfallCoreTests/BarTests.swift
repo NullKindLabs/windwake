@@ -92,9 +92,22 @@ struct BarTests {
     expect(BarRoute.route("search for Mount Everest and tell me its height", installedApps: apps) == .agent)
     expect(BarRoute.route("what is 15% of 8500", installedApps: apps) == .result("15% of 8500 = 1275"))
     // What acts inside an app, or is off limits, never runs without the agent's checks.
-    for input in ["click Send", "scroll down", "new tab", "open Terminal", "delete this email",
+    // One key, asked for in so many words, is no such thing.
+    for input in ["click Send", "open Terminal", "press Enter", "send it", "delete this email",
       "open Brave and buy a laptop"]
     { expect(BarRoute.route(input, installedApps: apps) == .agent) }
+    for (said, command) in [
+      ("Undo that.", .undo), ("please go to the next tab", .nextTab), ("Can you scroll down?", .scrollDown),
+      ("go back", .back), ("Select all", .selectAll), ("turn the volume up", .volumeUp), ("Close this tab.", .closeTab),
+    ] as [(String, QuickCommand)] {
+      expect(BarRoute.route(said, installedApps: apps) == .quick(command), said)
+    }
+    for said in [
+      "copy the title into a note", "undo the last three commits", "go back to the first result", "close",
+      "close all tabs", "play the first video", "save it as a draft", "paste the link in Notes", "is this the last tab?",
+    ] {
+      if case .quick = BarRoute.route(said, installedApps: apps) { expect(false, said) }
+    }
     expect(BarRoute.meansFrontApp("Summarize this page"))
     expect(BarRoute.meansFrontApp("What does it say here?"))
     expect(!BarRoute.meansFrontApp("Write something in Notes about theses"))
