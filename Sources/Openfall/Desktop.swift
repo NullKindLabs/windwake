@@ -23,13 +23,49 @@ import OpenfallCore
     NSRunningApplication.runningApplications(withBundleIdentifier: apps[name] ?? "").first
   }
   static func attribute(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
+    AXUIElementSetMessagingTimeout(e, AXSupport.messagingTimeout)
     var value: CFTypeRef?
     AXUIElementCopyAttributeValue(e, key as CFString, &value)
     return value
   }
+  private static func text(_ value: Any?) -> String {
+    if let string = value as? String { return string }
+    if let number = value as? NSNumber { return number.stringValue }
+    return ""
+  }
+  /// Reads the focused control without ever reading its value, for verified search navigation.
+  static func focusedControl(pid: pid_t) -> (element: AXUIElement, snapshot: AXFocusedControl)? {
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, AXSupport.messagingTimeout)
+    guard let raw = attribute(root, kAXFocusedUIElementAttribute),
+      CFGetTypeID(raw) == AXUIElementGetTypeID()
+    else { return nil }
+    let element = raw as! AXUIElement
+    AXUIElementSetMessagingTimeout(element, AXSupport.messagingTimeout)
+    var elementPid: pid_t = 0
+    guard AXUIElementGetPid(element, &elementPid) == .success else { return nil }
+    let role = text(attribute(element, kAXRoleAttribute))
+    let subrole = text(attribute(element, kAXSubroleAttribute))
+    guard !role.isEmpty else { return nil }
+    let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    let identifier = [
+      text(attribute(element, "AXIdentifier")), text(attribute(element, "AXDOMIdentifier")),
+    ].filter { !$0.isEmpty }.joined(separator: " ")
+    let snapshot = AXFocusedControl(
+      pid: elementPid, role: role, subrole: subrole,
+      title: text(attribute(element, kAXTitleAttribute)),
+      detail: text(attribute(element, kAXDescriptionAttribute)),
+      placeholder: text(attribute(element, kAXPlaceholderValueAttribute)),
+      identifier: identifier,
+      isEnabled: (attribute(element, kAXEnabledAttribute) as? Bool) ?? true,
+      isSecure: isSecure)
+    return (element, snapshot)
+  }
   static func buttons(_ pid: pid_t) -> [(String, AXUIElement)] {
-    guard AXIsProcessTrusted(),
-      let window = attribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute),
+    guard AXIsProcessTrusted() else { return [] }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, AXSupport.messagingTimeout)
+    guard let window = attribute(app, kAXFocusedWindowAttribute),
       CFGetTypeID(window) == AXUIElementGetTypeID()
     else { return [] }
     var queue = [window as! AXUIElement]
@@ -195,6 +231,7 @@ import OpenfallCore
       }
     case .shortcut(let key):
       let codes: [String: CGKeyCode] = ["reload": 15, "find": 3]
+      guard !IsSecureEventInputEnabled() else { throw Problem("A password prompt is open.") }
       guard target == "Safari", let code = codes[key],
         let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
         let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)

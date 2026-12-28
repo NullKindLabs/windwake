@@ -1,16 +1,17 @@
 import AppKit
 import Carbon.HIToolbox
 import ApplicationServices
+import Dispatch
 import OpenfallCore
 
-private let axTimeout: Float = 1.0
+private let axTimeout: Float = AXSupport.messagingTimeout
 
 /// AXUIElement is an immutable, thread-safe reference; Swift does not know that.
 struct AXRef: @unchecked Sendable { let element: AXUIElement }
 
 /// One read of a window, and the elements its control ids stand for.
 struct ScreenRead: Sendable {
-  let state: ScreenState
+  var state: ScreenState
   let elements: [Int: AXRef]
   let pid: pid_t
   let hasPage: Bool
@@ -22,31 +23,32 @@ struct ScreenRead: Sendable {
   var isBusy = false
   /// Characters of plain text on the page. Menus and links are often there long before the content.
   var pageText = 0
+  /// A synthetic field that opens search through a verified app shortcut when AX exposes none.
+  var searchFallbackID: Int?
+  /// True when a search field was readable on this screen.
+  var hasSearchField: Bool {
+    state.controls.contains { control in
+      (control.kind == .field || control.kind == .area)
+        && (control.isSearch || AXFocusValidator.looksLikeSearch(role: "", subrole: "", label: control.label))
+    }
+  }
   /// The controls alone: clocks and live numbers change the text around them forever.
   var shape: [String] { state.controls.map { $0.kind.rawValue + $0.label } }
 }
 
 enum ScreenReader {
-  static let browsers: Set<String> = [
-    "com.apple.safari", "com.google.chrome", "com.brave.browser", "com.microsoft.edgemac",
-    "org.chromium.chromium", "company.thebrowser.browser", "com.vivaldi.vivaldi",
-    "com.operasoftware.opera", "org.mozilla.firefox", "app.zen-browser.zen",
-  ]
-  static func isBrowser(_ id: String?) -> Bool { browsers.contains(id?.lowercased() ?? "") }
+  static let browsers: Set<String> = AXSupport.browserBundleIDs
+  static func isBrowser(_ id: String?) -> Bool { AXSupport.isBrowser(id) }
 
-  /// Chromium and Electron build the accessibility tree of a page only when asked.
+  static func pageEngine(_ app: NSRunningApplication) -> AXPageEngine? {
+    AXSupport.pageEngine(bundleIdentifier: app.bundleIdentifier, bundleURL: app.bundleURL)
+  }
+
+  /// Chromium, WebView2 and Electron build the accessibility tree of a page only when asked.
+  /// `AXEnhancedUserInterface` is advertised by ordinary apps too (for example Calculator), so
+  /// detection keys on the embedded engine and bundle id; the tree read verifies the opt-in.
   static func pageFlag(_ app: NSRunningApplication) -> String? {
-    let id = app.bundleIdentifier?.lowercased() ?? ""
-    if isBrowser(id), id != "com.apple.safari", !id.hasPrefix("org.mozilla"), !id.hasPrefix("app.zen")
-    {
-      return "AXEnhancedUserInterface"
-    }
-    guard
-      let electron = app.bundleURL?.appendingPathComponent(
-        "Contents/Frameworks/Electron Framework.framework"),
-      FileManager.default.fileExists(atPath: electron.path)
-    else { return nil }
-    return "AXManualAccessibility"
+    pageEngine(app)?.flag
   }
 
   private static let keys =
@@ -251,13 +253,18 @@ enum ScreenReader {
           label = inner
         }
         let value = isText || kind == .checkbox || kind == .radio ? string(values[4]) : ""
+        let isSearch =
+          isText
+          && (AXFocusValidator.isSearchRole(role: role, subrole: subrole)
+            || (page
+              && AXFocusValidator.looksLikeSearch(role: role, subrole: subrole, label: label)))
         lines[slot] = .control(
           ScreenControl(
             id: id, kind: kind, label: label, value: value, isSecure: isSecure,
             isAddressBar: browser && isText && !page
               && label.lowercased().contains(/address|search|url|location/),
             isBrowserUI: browser && !page,
-            isSearch: isText && page && (subrole == "AXSearchField" || role == "AXSearchField")))
+            isSearch: isSearch))
         if page, isVisible { inView = (min(inView?.first ?? slot, slot), max(inView?.last ?? slot, slot)) }
         lastText = label
         return label
@@ -285,6 +292,52 @@ enum ScreenReader {
       elements: elements, pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
       address: address, isBusy: isBusy, pageText: pageText)
   }
+
+  /// Puts a critical limitation/fallback at the start of the read so page rendering cannot truncate
+  /// it behind unrelated shell text.
+  private static func prepending(
+    _ prefix: [ScreenLine], to read: ScreenRead
+  ) -> (lines: [ScreenLine], inView: Range<Int>?) {
+    var lines = read.state.lines
+    lines.insert(contentsOf: prefix, at: 0)
+    let inView: Range<Int>?
+    if let view = read.state.inView {
+      let upper = min(view.upperBound + prefix.count, lines.count)
+      inView = 0..<upper
+    } else {
+      inView = nil
+    }
+    return (lines, inView)
+  }
+
+  static func addingNotice(to read: ScreenRead, notice: String) -> ScreenRead {
+    var updated = read
+    let (lines, inView) = prepending([.text(notice)], to: read)
+    updated.state = ScreenState(
+      app: read.state.app, window: read.state.window, isBrowser: read.state.isBrowser,
+      lines: lines, inView: inView)
+    return updated
+  }
+
+  /// Adds the only fallback control: a search field whose text is entered only after the fallback
+  /// shortcut has been sent and the focused control has been verified as that app's search field.
+  static func addingSearchFallback(
+    to read: ScreenRead, notice: String?, value: String = ""
+  ) -> ScreenRead {
+    var updated = read
+    let id = (read.state.controls.map(\.id).max() ?? 0) + 1
+    var prefix: [ScreenLine] = []
+    if let notice, !notice.isEmpty { prefix.append(.text(notice)) }
+    prefix.append(
+      .control(
+        ScreenControl(id: id, kind: .field, label: "Search", value: value, isSearch: true)))
+    let (lines, inView) = prepending(prefix, to: read)
+    updated.state = ScreenState(
+      app: read.state.app, window: read.state.window, isBrowser: read.state.isBrowser,
+      lines: lines, inView: inView)
+    updated.searchFallbackID = id
+    return updated
+  }
 }
 
 /// The real Mac behind the agent loop.
@@ -295,6 +348,12 @@ enum ScreenReader {
   private var current: NSRunningApplication?
   private var last: ScreenRead?
   private var woken: [pid_t: String] = [:]
+  private struct PageAccess {
+    var tracker: AXInitializationTracker
+  }
+  private var pageAccess: [pid_t: PageAccess] = [:]
+  /// Last query entered through the verified search fallback, shown read-only until AX exposes it.
+  private var fallbackSearchValues: [pid_t: String] = [:]
 
   /// macOS ignores activation asked for by an app that is not in front; Accessibility is not.
   static func bringForward(_ app: NSRunningApplication) {
@@ -335,12 +394,14 @@ enum ScreenReader {
     last = nil
     newPage = nil
     oldPage = nil
+    fallbackSearchValues = [:]
     isUntouched = true
     listen(to: current)
   }
 
   func end() {
     last = nil
+    fallbackSearchValues = [:]
     listen(to: nil)
     onStatus?("")
   }
@@ -356,10 +417,13 @@ enum ScreenReader {
   /// tree again takes Chromium several seconds.
   func restore() {
     for (pid, flag) in woken where NSRunningApplication(processIdentifier: pid) != nil {
-      AXUIElementSetAttributeValue(
-        AXUIElementCreateApplication(pid), flag as CFString, kCFBooleanFalse)
+      let element = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(element, axTimeout)
+      AXUIElementSetAttributeValue(element, flag as CFString, kCFBooleanFalse)
     }
     woken = [:]
+    pageAccess = [:]
+    fallbackSearchValues = [:]
     last = nil
   }
 
@@ -399,9 +463,15 @@ enum ScreenReader {
     let wasInFront = app.isActive
     try await bringToFront(app, within: .milliseconds(1500))
     listen(to: app)
-    let isFirst = wake(app)
     let browser = ScreenReader.isBrowser(app.bundleIdentifier)
-    onStatus?(browser ? "Reading \(label) page text and controls" : "Reading \(label) controls")
+    let engine = ScreenReader.pageEngine(app)
+    let embeddedWebApp = AXSupport.isEmbeddedWebApp(
+      engine: engine, bundleIdentifier: app.bundleIdentifier)
+    let expectsWebContent = browser || embeddedWebApp
+    let pageFlag = ScreenReader.pageFlag(app)
+    let initialActivation = activatePageAccessibility(app, flag: pageFlag)
+    let isFirst = initialActivation.attempted
+    onStatus?(expectsWebContent ? "Reading \(label) page text and controls" : "Reading \(label) controls")
     let pid = app.processIdentifier
     let tabs = tabs
     func read() async -> ScreenRead {
@@ -412,13 +482,13 @@ enum ScreenReader {
 
     let clock = ContinuousClock()
     let start = clock.now
-    let end = start + .milliseconds(isFirst ? 12000 : browser ? 5000 : 1500)
+    let end = start + .milliseconds(isFirst ? 12000 : expectsWebContent ? 5000 : 1500)
     let (before, newPage, oldPage) = (before, newPage, oldPage)
     self.before = nil
     self.newPage = nil
     // How long a screen that says what changes must be still, and how often another one is read.
-    let rest: Duration = .milliseconds(newPage != nil ? 350 : browser ? 120 : 60)
-    let pause: Duration = .milliseconds(browser ? 250 : 120)
+    let rest: Duration = .milliseconds(newPage != nil ? 350 : expectsWebContent ? 120 : 60)
+    let pause: Duration = .milliseconds(expectsWebContent ? 250 : 120)
     // The first look at an app that was already in front: there is nothing to wait for.
     let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil
     self.isUntouched = false
@@ -428,6 +498,9 @@ enum ScreenReader {
     while true {
       // Not longer than one pause at a time: a page with a clock never rests.
       if !isUntouched { try await changes?.settle(for: rest, until: min(end, clock.now + pause)) }
+      if pageFlag != nil, !isUntouched {
+        _ = activatePageAccessibility(app, flag: pageFlag)
+      }
       let mark = changes?.count
       let next = await read()
       let age = clock.now - start
@@ -439,15 +512,23 @@ enum ScreenReader {
         try await Task.sleep(for: .milliseconds(400))
         continue
       }
+      _ = recordPageRead(app, flag: pageFlag, read: next)
       // Settled means still, or two equal reads in a row for an app that does not say.
       let isStill = mark != nil && changes?.count == mark && (mark! > heard || isUntouched)
       let isSame = previous.map { $0.state == next.state } ?? false
       // A loaded page with a clock or live numbers never stands still; its controls do.
       let isLive = next.isLoaded && age > .milliseconds(600) && previous.map { $0.shape == next.shape } ?? false
-      let isSettled = (isStill || isSame || isLive) && (!browser || next.hasPage)
+      let pageReady = !expectsWebContent || next.hasPage || (embeddedWebApp && next.hasSearchField)
+      let isSettled = (isStill || isSame || isLive) && pageReady
       // A page that was asked for gets time to fetch its data, unless it is plainly there.
       let isThere = newPage.map { age > .milliseconds(1500) || Self.hasArrived(next, at: $0, from: oldPage) } ?? true
       previous = next
+      // Bound waiting when an embedded WebView never exposes a search field or web area.
+      if embeddedWebApp, pageAccess[pid]?.tracker.isExhausted == true,
+        !next.hasPage, !next.hasSearchField
+      {
+        break
+      }
       // Right after a click the old page is still there: give the new one a moment to begin.
       if isSettled, isThere, before != next.state || age > .milliseconds(900) { break }
       if next.isLoaded, age > .milliseconds(2500) { break }
@@ -460,7 +541,7 @@ enum ScreenReader {
         try await Task.sleep(until: again, clock: .continuous)
       }
     }
-    guard let previous else {
+    guard var previous else {
       onStatus?("")
       throw CancellationError()
     }
@@ -468,6 +549,34 @@ enum ScreenReader {
       last = nil
       onStatus?("Waiting for Accessibility access for \(label)")
       throw Problem("Windwake needs Accessibility access to read \(label). Turn it on in Settings.")
+    }
+    if embeddedWebApp, !previous.hasSearchField {
+      let shortcut = AXSearchNavigation.shortcut(forBundleIdentifier: app.bundleIdentifier)
+      let fallbackValue = fallbackSearchValues[pid] ?? ""
+      if !previous.hasPage {
+        let attempts = pageAccess[pid]?.tracker.totalAttempts ?? 0
+        let limitation = AXSupport.observationNotice(
+          appName: label, flag: pageFlag, attempts: attempts, hasWebArea: false,
+          hasSearchField: false, fallbackAvailable: shortcut != nil)
+        if let shortcut {
+          let notice = [limitation, AXSupport.searchFallbackNotice(appName: label, shortcutLabel: shortcut.label)]
+            .compactMap { $0 }.joined(separator: "\n")
+          previous = ScreenReader.addingSearchFallback(
+            to: previous, notice: notice, value: fallbackValue)
+        } else if let limitation {
+          previous = ScreenReader.addingNotice(to: previous, notice: limitation)
+        }
+      } else if let shortcut {
+        previous = ScreenReader.addingSearchFallback(
+          to: previous,
+          notice: AXSupport.searchFallbackNotice(appName: label, shortcutLabel: shortcut.label),
+          value: fallbackValue)
+      } else {
+        previous = ScreenReader.addingNotice(
+          to: previous, notice: AXSupport.missingSearchFieldNotice(appName: label))
+      }
+    } else if previous.hasSearchField {
+      fallbackSearchValues[pid] = nil
     }
     last = previous
     onStatus?("")
@@ -524,17 +633,53 @@ enum ScreenReader {
     return true
   }
 
-  /// True when the app has only now been asked to build its page tree.
-  private func wake(_ app: NSRunningApplication) -> Bool {
+  private static func uptimeMilliseconds() -> Int {
+    Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+  }
+
+  /// Enables the page accessibility opt-in when due, within the bounded tracker policy.
+  /// WebView2/Teams can return an AX error yet still honor the opt-in, so the next tree reads
+  /// (not the setter's return code) decide whether initialization succeeded.
+  @discardableResult
+  private func activatePageAccessibility(
+    _ app: NSRunningApplication, flag: String?
+  ) -> (attempted: Bool, exhausted: Bool, attempts: Int) {
+    guard let flag else { return (false, false, 0) }
     let pid = app.processIdentifier
-    guard woken[pid] == nil, let flag = ScreenReader.pageFlag(app) else { return false }
+    var access = pageAccess[pid] ?? PageAccess(tracker: AXInitializationTracker(flag: flag))
+    if access.tracker.flag != flag {
+      access = PageAccess(tracker: AXInitializationTracker(flag: flag))
+    }
     let element = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(element, axTimeout)
-    // Already on for VoiceOver: not ours to turn off later.
-    if ScreenReader.attribute(element, flag) as? Bool == true { return false }
-    AXUIElementSetAttributeValue(element, flag as CFString, kCFBooleanTrue)
-    woken[pid] = flag
-    return true
+    let current = ScreenReader.attribute(element, flag) as? Bool
+    var attempted = false
+    switch access.tracker.activation(
+      nowMilliseconds: Self.uptimeMilliseconds(), flagIsOn: current)
+    {
+    case .set(let flagToSet):
+      let wasOn = current == true
+      AXUIElementSetAttributeValue(element, flagToSet as CFString, kCFBooleanTrue)
+      if !wasOn { woken[pid] = flagToSet }
+      attempted = true
+    case .alreadyEnabled, .wait, .exhausted:
+      break
+    }
+    pageAccess[pid] = access
+    return (attempted, access.tracker.isExhausted, access.tracker.totalAttempts)
+  }
+
+  private func recordPageRead(
+    _ app: NSRunningApplication, flag: String?, read: ScreenRead
+  ) -> AXVerificationDecision? {
+    guard flag != nil else { return nil }
+    let pid = app.processIdentifier
+    guard var access = pageAccess[pid] else { return nil }
+    let decision = access.tracker.recordRead(
+      nowMilliseconds: Self.uptimeMilliseconds(),
+      materialized: read.hasPage || read.hasSearchField)
+    pageAccess[pid] = access
+    return decision
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
@@ -563,11 +708,19 @@ enum ScreenReader {
     case .url(let url): try await browse(to: url)
     case .wait: try await Task.sleep(for: .seconds(1))
     case .click(let id):
-      let (app, element) = try await target(id, on: screen)
-      try click(element, in: app)
+      if last?.searchFallbackID == id {
+        try await focusSearchFallback(id, on: screen)
+      } else {
+        let (app, element) = try await target(id, on: screen)
+        try click(element, in: app)
+      }
     case .type(let id, let text, let submit):
-      let (app, element) = try await target(id, on: screen)
-      try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
+      if last?.searchFallbackID == id {
+        try await typeViaSearchFallback(text, submit: submit, into: id, on: screen)
+      } else {
+        let (app, element) = try await target(id, on: screen)
+        try await type(text, submit: submit, into: element, of: app, screen.control(id)!)
+      }
     case .press(let key):
       let app = try await front(screen)
       guard let (code, flags) = Self.codes[key] else { throw Problem("That key is not available.") }
@@ -610,6 +763,9 @@ enum ScreenReader {
     -> (NSRunningApplication, AXUIElement)
   {
     let app = try await front(screen)
+    if last?.searchFallbackID == id {
+      throw Problem("That search fallback only accepts typing; use type with its id.")
+    }
     guard let element = last?.elements[id]?.element, let shown = screen.control(id) else {
       throw Problem("That control is gone.")
     }
@@ -673,6 +829,121 @@ enum ScreenReader {
         AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
       let hit, AXUIElementGetPid(hit, &pid) == .success, pid == app.processIdentifier
     else { throw Problem("Another window covers that control.") }
+  }
+
+  /// Opens a known app's search with its bounded shortcut, waits for a control to focus, and
+  /// accepts it only when it is a non-secure, enabled search text field owned by the same pid.
+  private func focusedSearchField(
+    in app: NSRunningApplication, shortcut: AXSearchShortcut
+  ) async throws -> (element: AXUIElement, snapshot: AXFocusedControl) {
+    let appName = name(of: app)
+    let pid = app.processIdentifier
+    func currentFocus() -> (
+      element: AXUIElement, snapshot: AXFocusedControl, verdict: AXFocusVerdict
+    )? {
+      guard let found = Desktop.focusedControl(pid: pid) else { return nil }
+      return (
+        found.element, found.snapshot,
+        AXFocusValidator.validate(found.snapshot, expectedPID: pid, appName: appName)
+      )
+    }
+    if let current = currentFocus(), current.verdict == .verifiedSearchField {
+      return (current.element, current.snapshot)
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("A password prompt is open; nothing was typed.")
+    }
+    try post(shortcut.keyCode, shortcut.usesCommand ? .maskCommand : [], to: app)
+    let deadline = ContinuousClock.now + .milliseconds(AXSearchNavigation.focusTimeoutMilliseconds)
+    var lastReason = "Focus did not move to a search field."
+    var checks = 0
+    while ContinuousClock.now < deadline, checks < AXSearchNavigation.maximumFocusChecks {
+      try await Task.sleep(for: .milliseconds(AXSearchNavigation.focusPollIntervalMilliseconds))
+      try Task.checkCancellation()
+      guard app.isActive else {
+        throw Problem("Focus moved away from \(appName) before search opened; nothing was typed.")
+      }
+      guard !IsSecureEventInputEnabled() else {
+        throw Problem("A password prompt is open; nothing was typed.")
+      }
+      if let found = currentFocus() {
+        switch found.verdict {
+        case .verifiedSearchField:
+          return (found.element, found.snapshot)
+        case .rejected(let reason):
+          lastReason = reason
+        }
+      } else {
+        lastReason = "No control has focus in \(appName)."
+      }
+      checks += 1
+    }
+    throw Problem(AXSupport.searchFallbackFailure(appName: appName, reason: lastReason))
+  }
+
+  /// Navigates to the known app search field with its shortcut and verifies focus, without typing.
+  private func focusSearchFallback(_ id: Int, on screen: ScreenState) async throws {
+    let app = try await front(screen)
+    guard last?.searchFallbackID == id, let control = screen.control(id), control.isSearch else {
+      throw Problem("That search fallback is gone; read the screen again.")
+    }
+    guard let shortcut = AXSearchNavigation.shortcut(forBundleIdentifier: app.bundleIdentifier)
+    else {
+      throw Problem(AXSupport.missingSearchFieldNotice(appName: screen.app))
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("A password prompt is open; nothing was typed.")
+    }
+    _ = try await focusedSearchField(in: app, shortcut: shortcut)
+  }
+
+  /// Safe fallback when AX exposes no search field: navigate with the app's known shortcut, verify
+  /// that focus really is on a search text field, then type. Never presses Return or sends.
+  private func typeViaSearchFallback(
+    _ text: String, submit: Bool, into id: Int, on screen: ScreenState
+  ) async throws {
+    let app = try await front(screen)
+    guard last?.searchFallbackID == id, let control = screen.control(id), control.isSearch else {
+      throw Problem("That search fallback is gone; read the screen again.")
+    }
+    guard let shortcut = AXSearchNavigation.shortcut(forBundleIdentifier: app.bundleIdentifier)
+    else {
+      throw Problem(AXSupport.missingSearchFieldNotice(appName: screen.app))
+    }
+    guard !submit else {
+      throw Problem(AXSupport.searchFallbackSubmitRefusal(appName: screen.app))
+    }
+    guard !text.isEmpty else {
+      throw Problem("Enter a search query.")
+    }
+    guard !text.unicodeScalars.contains(where: { CharacterSet.newlines.contains($0) }) else {
+      throw Problem(AXSupport.searchFallbackNewlineRefusal(appName: screen.app))
+    }
+    guard !IsSecureEventInputEnabled() else {
+      throw Problem("A password prompt is open; nothing was typed.")
+    }
+    let (element, snapshot) = try await focusedSearchField(in: app, shortcut: shortcut)
+    guard app.isActive, !IsSecureEventInputEnabled() else {
+      throw Problem("Focus moved before typing; nothing was typed.")
+    }
+    let verdict = AXFocusValidator.validate(
+      snapshot, expectedPID: app.processIdentifier, appName: screen.app)
+    guard verdict == .verifiedSearchField else {
+      let reason: String
+      if case .rejected(let rejection) = verdict { reason = rejection } else { reason = "Focus changed." }
+      throw Problem(AXSupport.searchFallbackFailure(appName: screen.app, reason: reason))
+    }
+    guard let current = Desktop.focusedControl(pid: app.processIdentifier),
+      CFEqual(current.element, element)
+    else {
+      throw Problem(
+        AXSupport.searchFallbackFailure(
+          appName: screen.app, reason: "Focus changed just before typing."))
+    }
+    let fallbackControl = ScreenControl(
+      id: id, kind: .field, label: control.label, isSearch: true)
+    try await type(text, submit: false, into: element, of: app, fallbackControl)
+    fallbackSearchValues[app.processIdentifier] = text
   }
 
   private func type(
