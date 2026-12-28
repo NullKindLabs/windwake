@@ -167,13 +167,28 @@ import SwiftUI
   /// Safe clause IDs already claimed for handler execution (bounded, survives utterance resets).
   @ObservationIgnored private var claimedSafeClauseIDs: Set<UUID> = []
   @ObservationIgnored private var claimedSafeClauseOrder: [UUID] = []
-  /// Early local-action dedup and the single early candidate for the current utterance.
-  @ObservationIgnored private var earlyActionEvaluatedUtteranceID: UUID?
-  @ObservationIgnored private var earlyCandidateClauseID: UUID?
+  /// Early local-action dedup across complete safe clauses in the current utterance.
   @ObservationIgnored private var earlyDispatchedClauseIDs: Set<UUID> = []
   @ObservationIgnored private var earlyDispatchedClauseOrder: [UUID] = []
   @ObservationIgnored private var earlyDispatchedActionKeys: Set<String> = []
+  /// Plan produced by the most recent early dispatch, used for handled-clause tracking.
+  @ObservationIgnored private var lastEarlyLocalActionPlan: VoiceLocalActionPlan?
+  /// Serial queue so multi-clause local actions execute in spoken order without waiting on AI.
+  private struct QueuedLocalAction {
+    let route: BarRoute
+    let request: String
+  }
+  @ObservationIgnored private var localActionQueue: [QueuedLocalAction] = []
+  @ObservationIgnored private var localActionWorker: Task<Void, Never>?
+  @ObservationIgnored private var localActionGeneration = 0
+  /// Set when the remaining tail is a local continuation of already-executed local clauses.
+  @ObservationIgnored private var pendingFinalAllowsBareLocalContinuation = false
   @ObservationIgnored private var earlyActionNoticeToken: UUID?
+  /// Hide/reposition hook for captured-image preview sheets so the floating panel never covers them.
+  @ObservationIgnored private var imagePreviewOverrideVisible = false
+  @ObservationIgnored private var sheetObserverTokens: [NSObjectProtocol] = []
+  @ObservationIgnored private var isPanelHiddenForImagePreview = false
+  @ObservationIgnored private var panelWasKeyBeforeImagePreview = false
   /// Waiting for a spoken answer to the agent's question.
   var isAnswering: Bool {
     hasQuestion && isVoiceReady
@@ -429,6 +444,7 @@ import SwiftUI
   func activate() {
     updateHotKey()
     updateMic()
+    observeImagePreviewSheets()
   }
 
   // MARK: Shortcut
@@ -480,6 +496,7 @@ import SwiftUI
     pendingFinalOriginClauseID = nil
     pendingFinalIsUncertain = false
     pendingFinalEmittedClauseIDs.removeAll()
+    pendingFinalAllowsBareLocalContinuation = false
     voiceDraftText = nil
   }
 
@@ -494,6 +511,7 @@ import SwiftUI
     pendingFinalOriginClauseID = nil
     pendingFinalIsUncertain = false
     pendingFinalEmittedClauseIDs.removeAll()
+    pendingFinalAllowsBareLocalContinuation = false
     clearVoiceDraft()
   }
 
@@ -529,10 +547,9 @@ import SwiftUI
     handledSafeClauses.removeAll()
     activePartialUtteranceID = nil
     pendingFinalTextDecision = nil
-    earlyActionEvaluatedUtteranceID = nil
-    earlyCandidateClauseID = nil
     earlyDispatchedActionKeys.removeAll()
     earlyActionNoticeToken = nil
+    lastEarlyLocalActionPlan = nil
     stableClauseTextByID.removeAll()
     stableClauseIDOrder.removeAll()
     resetVoiceTurnState()
@@ -569,6 +586,7 @@ import SwiftUI
   /// or discarding queued instructions.
   func dismiss() {
     pauseStart()
+    cancelPendingLocalActions()
     isListening = false
     isOpen = false
     isDocked = false
@@ -597,6 +615,7 @@ import SwiftUI
   func stopActiveTask(reason: String = "Stopped by user.") {
     let previousNotice = busyNotice
     pauseStart()
+    cancelPendingLocalActions()
     isDismissedWhileActive = false
     activeRedirect = nil
     partialTranscript = nil
@@ -644,6 +663,7 @@ import SwiftUI
       return
     }
     pauseStart()
+    cancelPendingLocalActions()
     isListening = false
     isOpen = false
     isDocked = false
@@ -675,6 +695,8 @@ import SwiftUI
     moves = nil
     if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     screenObserver = nil
+    isPanelHiddenForImagePreview = false
+    panelWasKeyBeforeImagePreview = false
     let old = panel
     panel = nil
     old?.close()
@@ -692,6 +714,7 @@ import SwiftUI
 
   private func drop(_ message: String) {
     pauseStart()
+    cancelPendingLocalActions()
     clearActiveVoiceTurn()
     text = ""
     partialTranscript = nil
@@ -703,7 +726,7 @@ import SwiftUI
   /// Gives the keyboard back to the user's app while the bar stays in sight.
   private func releaseKeyboard() {
     if isDocked { return undock() }
-    guard let panel, panel.isKeyWindow else { return }
+    guard let panel, panel.isKeyWindow, !isPanelHiddenForImagePreview else { return }
     panel.orderOut(nil)
     panel.orderFrontRegardless()
   }
@@ -761,6 +784,16 @@ import SwiftUI
 
   private func show(takesKeyboard: Bool = true) {
     if let panel {
+      if isImagePreviewOrSheetPresented() {
+        if !isPanelHiddenForImagePreview {
+          isPanelHiddenForImagePreview = true
+          panelWasKeyBeforeImagePreview = panel.isKeyWindow
+          panel.orderOut(nil)
+        }
+        return
+      }
+      isPanelHiddenForImagePreview = false
+      panelWasKeyBeforeImagePreview = false
       if takesKeyboard { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
       return
     }
@@ -799,7 +832,76 @@ import SwiftUI
       forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
     ) { [weak self] _ in MainActor.assumeIsolated { self?.clampToAvailableScreen() } }
     self.panel = panel
-    if takesKeyboard { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
+    if isImagePreviewOrSheetPresented() {
+      isPanelHiddenForImagePreview = true
+      panelWasKeyBeforeImagePreview = takesKeyboard
+      panel.orderOut(nil)
+    } else if takesKeyboard {
+      panel.makeKeyAndOrderFront(nil)
+    } else {
+      panel.orderFrontRegardless()
+    }
+  }
+
+  /// Explicit override for callers that show a captured-image preview without a sheet.
+  func setImagePreviewPresented(_ presented: Bool) {
+    imagePreviewOverrideVisible = presented
+    updatePanelForImagePreview()
+  }
+
+  /// Hide/reposition the floating panel while an image preview (visual consent sheet or explicit
+  /// preview flag) is on screen, then restore and re-fit it when the preview closes.
+  private func observeImagePreviewSheets() {
+    guard sheetObserverTokens.isEmpty else { return }
+    let center = NotificationCenter.default
+    let begin = center.addObserver(
+      forName: NSWindow.didBeginSheetNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.hidePanelForImagePreview() }
+    }
+    let end = center.addObserver(
+      forName: NSWindow.didEndSheetNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.updatePanelForImagePreview()
+        Task { @MainActor [weak self] in self?.updatePanelForImagePreview() }
+      }
+    }
+    sheetObserverTokens = [begin, end]
+  }
+
+  private func isImagePreviewOrSheetPresented() -> Bool {
+    if imagePreviewOverrideVisible { return true }
+    return NSApp.windows.contains { window in
+      if let panel, window === panel { return false }
+      return window.attachedSheet != nil || window.sheetParent != nil
+    }
+  }
+
+  private func hidePanelForImagePreview() {
+    guard let panel, !isPanelHiddenForImagePreview else { return }
+    isPanelHiddenForImagePreview = true
+    panelWasKeyBeforeImagePreview = panel.isKeyWindow
+    panel.orderOut(nil)
+  }
+
+  private func updatePanelForImagePreview() {
+    guard let panel else { return }
+    if isImagePreviewOrSheetPresented() {
+      hidePanelForImagePreview()
+      return
+    }
+    guard isPanelHiddenForImagePreview else { return }
+    isPanelHiddenForImagePreview = false
+    let restoreKey = panelWasKeyBeforeImagePreview
+    panelWasKeyBeforeImagePreview = false
+    guard isOpen, !isDocked else { return }
+    if restoreKey {
+      panel.makeKeyAndOrderFront(nil)
+    } else {
+      panel.orderFrontRegardless()
+    }
+    fit(panel.frame.size)
   }
 
   /// Keeps the floating overlay reachable if an external display is disconnected or resized.
@@ -1097,16 +1199,12 @@ import SwiftUI
   }
 
   /// Routes stabilized safe clauses through the optional handler; other clauses stay display-only.
-  /// Inactive foreground input may dispatch only the utterance's first complete safe local action.
+  /// Inactive foreground input may dispatch complete safe local actions mid-speech in spoken order.
   func applyStableClauses(_ clauses: [SpeechStableClause]) {
     for clause in clauses {
       rememberStableClause(clause)
       guard !handledSafeClauseIDs.contains(clause.id) else { continue }
       guard markStableClauseSeen(clause.id) else { continue }
-      if !clause.isFinal, earlyActionEvaluatedUtteranceID != clause.utteranceID {
-        earlyActionEvaluatedUtteranceID = clause.utteranceID
-        earlyCandidateClauseID = clause.id
-      }
       guard !clause.isRetracted, !clause.isCorrection else { continue }
       guard clause.isSafeToAct, case .safe = clause.safety else { continue }
 
@@ -1124,10 +1222,14 @@ import SwiftUI
         pathway: .stableClause,
         host: voiceDirectiveHostState
       )
+      let allowsBareLocalContinuation = !isTaskActive && !hasPendingVoiceTurnOrSpelling
+        && !earlyDispatchedActionKeys.isEmpty
+        && voiceLocalActionPlan(for: clause.text, allowsBareContinuation: true) != nil
       let deferStableClause = VoiceStableClausePolicy.shouldDefer(
         clause.text, stage: .earlyPartial,
         isTaskActive: isTaskActive,
-        hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling)
+        hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling,
+        isSafeLocalContinuation: allowsBareLocalContinuation)
 
       switch decision.intent {
       case .local(let command):
@@ -1155,21 +1257,26 @@ import SwiftUI
             safety: displayOnly ? .partialOnly : .safeClause,
             allowExecution: !displayOnly && acceptsVoiceSafeClauses)
         } else {
-          let eligible = earlyCandidateClauseID == clause.id && acceptsVoiceSafeClauses
-            && !displayOnly
+          let eligible = acceptsVoiceSafeClauses && !displayOnly
             && Self.isCompleteExplicitlySafeClause(clause.text)
           updatePartialTranscript(
             clause.text, id: clause.id,
             safety: displayOnly ? .partialOnly : .safeClause,
             allowExecution: false)
           if eligible, earlyDispatchSafeLocalAction(text: clause.text, id: clause.id) {
+            let plan = lastEarlyLocalActionPlan
             handledSafeClauseIDs.insert(clause.id)
-            if !handledSafeClauses.contains(where: { $0.id == clause.id }) {
-              handledSafeClauses.append(HandledSafeClause(
-                id: clause.id, text: clause.text, appendedToAgent: false))
+            let stepTexts = plan?.steps.map(\.sourceText) ?? [clause.text]
+            for stepText in stepTexts where !stepText.isEmpty {
+              if !handledSafeClauses.contains(where: {
+                $0.id == clause.id && $0.text == stepText
+              }) {
+                handledSafeClauses.append(HandledSafeClause(
+                  id: clause.id, text: stepText, appendedToAgent: false))
+              }
             }
             if message.isEmpty || message == "Running safe step…" {
-              message = "Running safe step…"
+              message = "Opening…"
             }
           }
         }
@@ -1181,6 +1288,7 @@ import SwiftUI
             safety: displayOnly ? .partialOnly : .safeClause,
             allowExecution: !displayOnly && acceptsVoiceSafeClauses)
         } else {
+          cancelPendingLocalActions()
           updatePartialTranscript(
             clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
           message = "Review the correction before running. Earlier actions may have completed."
@@ -1201,8 +1309,8 @@ import SwiftUI
       handledSafeClauseIDs.removeAll()
       handledSafeClauses.removeAll()
       pendingFinalTextDecision = nil
-      earlyActionEvaluatedUtteranceID = nil
-      earlyCandidateClauseID = nil
+      pendingFinalAllowsBareLocalContinuation = false
+      lastEarlyLocalActionPlan = nil
       earlyDispatchedActionKeys.removeAll()
     }
     if let display = outcome.display { applyPartialDisplay(display) }
@@ -1214,16 +1322,18 @@ import SwiftUI
   func applyFinalOutcome(_ outcome: SpeechFinalOutcome) {
     clearPartialTranscript()
     pendingFinalTextDecision = nil
+    pendingFinalAllowsBareLocalContinuation = false
     let handled = handledSafeClauses
     let handledAny = !handled.isEmpty || !handledSafeClauseIDs.isEmpty
     handledSafeClauseIDs.removeAll()
     handledSafeClauses.removeAll()
     activePartialUtteranceID = nil
-    earlyActionEvaluatedUtteranceID = nil
-    earlyCandidateClauseID = nil
+    lastEarlyLocalActionPlan = nil
     earlyDispatchedActionKeys.removeAll()
     guard let final = outcome.final else {
-      if handledAny, message == "Running safe step…" { message = workingMessage }
+      if handledAny, message == "Running safe step…" {
+        message = handled.contains(where: { $0.appendedToAgent }) ? workingMessage : "Opening…"
+      }
       return
     }
     pendingFinalUtteranceID = final.utteranceID
@@ -1249,6 +1359,7 @@ import SwiftUI
     }
     if final.isRetracted || final.isCorrection {
       // An appended directive can still be queued. Invalidate the plan before showing a revision.
+      cancelPendingLocalActions()
       if isTaskActive && handled.contains(where: { $0.appendedToAgent }) {
         stopActiveTask(reason: "Voice instruction revised.")
       }
@@ -1260,6 +1371,7 @@ import SwiftUI
       return
     }
     if final.isUncertain || final.safety != .safe {
+      cancelPendingLocalActions()
       pauseStart()
       text = final.uncommittedTail.isEmpty ? final.text : final.uncommittedTail
       pendingFinalTextDecision = .suppress(message: "Check what I heard before running.")
@@ -1269,6 +1381,7 @@ import SwiftUI
       let remaining = Self.remainingTextAfterHandledClauses(
         final.text, fallbackTail: final.uncommittedTail, handled: handled)
     else {
+      cancelPendingLocalActions()
       pauseStart()
       text = final.text
       pendingFinalTextDecision = .suppress(
@@ -1278,12 +1391,25 @@ import SwiftUI
     let tail = Self.strippingLeadingContinuationConnectors(remaining)
     if tail.isEmpty {
       pendingFinalTextDecision = .suppress(message: nil)
-    } else if Self.requiresVoiceReview(tail) || !VoiceTail.isIndependent(tail) {
+    } else if Self.requiresVoiceReview(tail) {
+      cancelPendingLocalActions()
       pauseStart()
       text = tail
       pendingFinalTextDecision = .suppress(message: "Review the remaining words before running.")
-    } else {
+    } else if VoiceTail.isIndependent(tail) {
       pendingFinalTextDecision = .replace(tail)
+    } else if !isTaskActive, !isConfirming, !isAsking, !isVisualConsentPending,
+      handled.contains(where: { !$0.appendedToAgent }),
+      voiceLocalActionPlan(for: tail, allowsBareContinuation: true) != nil
+    {
+      // A remaining local continuation ("Notes then Safari") after already-executed safe local
+      // clauses keeps the local pathway and executes the tail immediately without duplicating it.
+      pendingFinalAllowsBareLocalContinuation = true
+      pendingFinalTextDecision = .replace(tail)
+    } else {
+      pauseStart()
+      text = tail
+      pendingFinalTextDecision = .suppress(message: "Review the remaining words before running.")
     }
   }
 
@@ -1367,12 +1493,14 @@ import SwiftUI
     }
   }
 
-  /// Complete, explicitly safe text with no control characters, stop command, or approval phrase.
+  /// Complete, explicitly safe text with no control characters, stop command, approval phrase,
+  /// or correction/retraction marker.
   private static func isCompleteExplicitlySafeClause(_ trimmed: String) -> Bool {
     guard !trimmed.isEmpty, trimmed.count <= 1000, !trimmed.contains(where: { $0.isNewline }),
       !BusyInstructionRouter.isStopPhrase(trimmed),
       !SpokenRequest.closesBar(trimmed),
       !BusyInstructionRouter.isApprovalPhrase(trimmed),
+      !VoiceLocalActionPlanner.containsCorrectionOrRetractionMarker(trimmed),
       SpokenRequest.judge(trimmed) == .complete
     else { return false }
     for scalar in trimmed.unicodeScalars {
@@ -1389,32 +1517,11 @@ import SwiftUI
   }
 
   private static func normalizedVoiceWords(_ text: String) -> [String] {
-    text.lowercased().replacingOccurrences(of: "’", with: "'")
-      .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-      .map(String.init)
+    VoiceTranscriptDedup.normalizedWords(text)
   }
 
   private static func dropLeadingVoiceWords(_ count: Int, from text: String) -> String {
-    guard count > 0 else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var remaining = count
-    var index = text.startIndex
-    var inWord = false
-    while index < text.endIndex && remaining > 0 {
-      let ch = text[index]
-      let isWord = ch.isLetter || ch.isNumber || ch == "'" || ch == "’"
-      if isWord {
-        if !inWord { inWord = true }
-      } else if inWord {
-        inWord = false
-        remaining -= 1
-      }
-      index = text.index(after: index)
-    }
-    if inWord && remaining == 1 { return "" }
-    while index < text.endIndex && (text[index].isWhitespace || ",;:.!?".contains(text[index])) {
-      index = text.index(after: index)
-    }
-    return String(text[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    VoiceTranscriptDedup.droppingLeadingWords(count, from: text)
   }
 
   /// Removes clauses already handled from the final transcript so a later tail can route once.
@@ -1423,17 +1530,7 @@ import SwiftUI
   private static func stripHandledClausePrefix(
     _ text: String, handled: [HandledSafeClause]
   ) -> String? {
-    var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for clause in handled {
-      let clauseWords = normalizedVoiceWords(clause.text)
-      guard !clauseWords.isEmpty else { continue }
-      let words = normalizedVoiceWords(remaining)
-      guard words.count >= clauseWords.count,
-        Array(words.prefix(clauseWords.count)) == clauseWords
-      else { return nil }
-      remaining = dropLeadingVoiceWords(clauseWords.count, from: remaining)
-    }
-    return remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+    VoiceTranscriptDedup.stripHandledClausePrefix(text, handled: handled.map(\.text))
   }
 
   /// Removes clauses already handled from the final transcript so a later tail can route once.
@@ -1441,26 +1538,12 @@ import SwiftUI
   private static func remainingTextAfterHandledClauses(
     _ text: String, fallbackTail: String, handled: [HandledSafeClause]
   ) -> String? {
-    if let stripped = stripHandledClausePrefix(text, handled: handled) {
-      return stripped
-    }
-    let tail = fallbackTail.trimmingCharacters(in: .whitespacesAndNewlines)
-    return tail.isEmpty ? nil : tail
+    VoiceTranscriptDedup.remainingTextAfterHandledClauses(
+      text, fallbackTail: fallbackTail, handled: handled.map(\.text))
   }
 
   private static func strippingLeadingContinuationConnectors(_ text: String) -> String {
-    var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let pattern = #"(?i)^(?:[\s,;:.!?]*(?:and|then|also|so|plus)\b[\s,;:.!?]*)+"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return value }
-    let ns = value as NSString
-    let fullRange = NSRange(location: 0, length: ns.length)
-    if let match = regex.firstMatch(in: value, range: fullRange),
-      let swiftRange = Range(match.range, in: value)
-    {
-      let stripped = value[swiftRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-      if !stripped.isEmpty { value = String(stripped) }
-    }
-    return value
+    VoiceTranscriptDedup.strippingLeadingContinuationConnectors(text)
   }
 
   private static func earlyActionKey(for route: BarRoute) -> String {
@@ -1483,29 +1566,88 @@ import SwiftUI
     }
   }
 
-  /// Early first-action dispatch for a stable, complete, explicitly safe reversible local action.
-  /// Only active intentional foreground input qualifies. The utterance, microphone, draft, and
-  /// partial transcript are left untouched so remaining clauses and the final transcript still route.
+  /// Production local-action plan for a spoken clause; never returns `.agent` routes.
+  private func voiceLocalActionPlan(
+    for raw: String,
+    allowsBareContinuation: Bool = false
+  ) -> VoiceLocalActionPlan? {
+    VoiceLocalActionPlanner.plan(
+      raw,
+      allowsBareContinuation: allowsBareContinuation,
+      isSafeComplete: { Self.isCompleteExplicitlySafeClause($0) },
+      localKey: { candidate in
+        guard let route = self.earlyLocalActionRoute(for: candidate) else { return nil }
+        return Self.earlyActionKey(for: route)
+      })
+  }
+
+  /// Early dispatch for stable, complete, explicitly safe reversible local actions, including
+  /// ordered sequences such as "Open Calculator then Notes then Safari". Only intentional
+  /// foreground input qualifies; the utterance, microphone, draft, and partial transcript stay
+  /// untouched so remaining clauses and the final transcript still route once.
   @discardableResult
   func earlyDispatchSafeLocalAction(text raw: String, id: UUID) -> Bool {
+    lastEarlyLocalActionPlan = nil
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard acceptsVoiceSafeClauses, !isTaskActive, !isConfirming, !isAsking,
       !isVisualConsentPending, !hasQuestion
     else { return false }
     guard self.text.isEmpty || wasSpoken else { return false }
     guard claimEarlyDispatchedClause(id) else { return false }
-    guard let route = earlyLocalActionRoute(for: trimmed) else { return false }
-    let key = Self.earlyActionKey(for: route)
-    guard !earlyDispatchedActionKeys.contains(key) else { return false }
-    earlyDispatchedActionKeys.insert(key)
-    runEarlyLocalAction(request: trimmed, route: route)
+    let allowsBareContinuation = !hasPendingVoiceTurnOrSpelling
+      && !earlyDispatchedActionKeys.isEmpty
+    guard let plan = voiceLocalActionPlan(
+      for: trimmed, allowsBareContinuation: allowsBareContinuation), !plan.isEmpty
+    else { return false }
+    lastEarlyLocalActionPlan = plan
+    for step in plan.steps {
+      guard let route = earlyLocalActionRoute(for: step.actionText) else { continue }
+      let key = Self.earlyActionKey(for: route)
+      guard !earlyDispatchedActionKeys.contains(key) else { continue }
+      earlyDispatchedActionKeys.insert(key)
+      enqueueLocalAction(route: route, request: step.actionText)
+    }
+    if message.isEmpty || message == "Running safe step…" || message == "Done. What next?" {
+      message = "Opening…"
+    }
     return true
   }
 
-  private func runEarlyLocalAction(request: String, route: BarRoute) {
+  /// Serializes local actions so multi-clause or multi-step turns open apps in spoken order.
+  private func enqueueLocalAction(route: BarRoute, request: String) {
+    localActionQueue.append(QueuedLocalAction(route: route, request: request))
+    startLocalActionWorkerIfNeeded()
+  }
+
+  private func startLocalActionWorkerIfNeeded() {
+    guard localActionWorker == nil, !localActionQueue.isEmpty else { return }
+    let generation = localActionGeneration
+    localActionWorker = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        guard let self, self.localActionGeneration == generation,
+          !self.localActionQueue.isEmpty
+        else { break }
+        let item = self.localActionQueue.removeFirst()
+        await self.performQueuedLocalAction(item, generation: generation)
+      }
+      guard let self, self.localActionGeneration == generation else { return }
+      self.localActionWorker = nil
+      if !self.localActionQueue.isEmpty { self.startLocalActionWorkerIfNeeded() }
+    }
+  }
+
+  private func cancelPendingLocalActions() {
+    localActionGeneration &+= 1
+    localActionQueue.removeAll()
+    localActionWorker?.cancel()
+    localActionWorker = nil
+  }
+
+  private func performQueuedLocalAction(_ item: QueuedLocalAction, generation: Int) async {
+    guard localActionGeneration == generation else { return }
     lastLocalOutcomeOrigin = .localCommand
     let started = ContinuousClock.now
-    let routeLabel = Self.routeLabel(for: route, origin: currentAgentOrigin)
+    let routeLabel = Self.routeLabel(for: item.route, origin: currentAgentOrigin)
     let perf = PerformanceFeedback(
       routeLabel: routeLabel,
       isPatient: false,
@@ -1516,51 +1658,38 @@ import SwiftUI
     let perfID = perf.requestID
     performance = perf
     runStartedAt = started
-    let noticeToken = UUID()
-    earlyActionNoticeToken = noticeToken
-    switch route {
+    switch item.route {
     case .result(let answer):
       let elapsed = Self.elapsedMilliseconds(since: started)
       performance?.firstFeedbackMs = elapsed
       finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
-      onInstant?(request, answer)
-      message = answer
-      earlyActionNoticeToken = nil
+      onInstant?(item.request, answer)
+      if isOpen { message = answer }
     case .open, .search, .site:
       message = "Opening…"
       let frontApp = NSWorkspace.shared.frontmostApplication
       let front = frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         ? nil : frontApp
-      Task { @MainActor [weak self] in
-        do {
-          guard let self else { return }
-          try await self.perform(route, front)
-          let elapsed = Self.elapsedMilliseconds(since: started)
-          if self.performance?.requestID == perfID {
-            self.performance?.firstFeedbackMs = elapsed
-            self.finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
-          }
-          if self.earlyActionNoticeToken == noticeToken {
-            if self.isOpen, self.message == "Opening…" {
-              self.message = "Done. What next?"
-            }
-            self.earlyActionNoticeToken = nil
-          }
-          self.onInstant?(request, "Opened")
-        } catch {
-          guard let self else { return }
-          if self.performance?.requestID == perfID {
-            self.finalizePerformance(outcomeLabel: "failed", active: false, requestID: perfID)
-          }
-          let safe = FailureDiagnostics.sanitize(error.localizedDescription)
-          self.onInstant?(request, safe)
-          if self.earlyActionNoticeToken == noticeToken {
-            if self.isOpen, self.message == "Opening…" {
-              self.message = safe
-            }
-            self.earlyActionNoticeToken = nil
-          }
+      do {
+        try await perform(item.route, front)
+        guard localActionGeneration == generation else { return }
+        let elapsed = Self.elapsedMilliseconds(since: started)
+        if performance?.requestID == perfID {
+          performance?.firstFeedbackMs = elapsed
+          finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
         }
+        onInstant?(item.request, "Opened")
+        if isOpen, localActionQueue.isEmpty, message == "Opening…" {
+          message = "Done. What next?"
+        }
+      } catch {
+        guard localActionGeneration == generation else { return }
+        if performance?.requestID == perfID {
+          finalizePerformance(outcomeLabel: "failed", active: false, requestID: perfID)
+        }
+        let safe = FailureDiagnostics.sanitize(error.localizedDescription)
+        onInstant?(item.request, safe)
+        if isOpen, message == "Opening…" { message = safe }
       }
     case .agent:
       break
@@ -1718,6 +1847,7 @@ import SwiftUI
     guard !executedLocalVoiceIDs.contains(id) else { return true }
     switch command {
     case .stop:
+      cancelPendingLocalActions()
       if isTaskActive {
         clearVoiceDraft()
         stopActiveTask(reason: "Stopped by voice.")
@@ -1730,6 +1860,7 @@ import SwiftUI
         drop(notice)
       }
     case .dismiss:
+      cancelPendingLocalActions()
       clearVoiceDraft()
       dismiss()
     case .pause, .resume:
@@ -2032,6 +2163,8 @@ import SwiftUI
     id: UUID,
     isContinuation: Bool
   ) {
+    let allowBareContinuation = pendingFinalAllowsBareLocalContinuation
+    pendingFinalAllowsBareLocalContinuation = false
     var words = resolved
     pauseStart()
     if !isContinuation, let last = opened, last.at.duration(to: .now) < .seconds(8),
@@ -2044,7 +2177,7 @@ import SwiftUI
       clearVoiceDraft()
       return drop("Cancelled. What next?")
     }
-    let state = SpokenRequest.judge(words)
+    var state = SpokenRequest.judge(words)
     guard state != .nothing else {
       clearVoiceDraft()
       return heardNothing()
@@ -2066,6 +2199,42 @@ import SwiftUI
         mic.forget()
         return
       }
+      // Complete safe local turns (including multi-action sequences) start immediately with no
+      // countdown friction and never reach the AI/agent or screen-capture path.
+      if state == .complete,
+        let plan = voiceLocalActionPlan(
+          for: words, allowsBareContinuation: allowBareContinuation), !plan.isEmpty,
+        VoiceCountdownPolicy.shouldBypassCountdown(
+          isComplete: state == .complete, isSafeLocalTurn: true, isPatient: isPatient)
+      {
+        executeFinalLocalPlan(plan, request: words)
+        if let remainder = plan.remainingText,
+          !Self.strippingLeadingContinuationConnectors(remainder).isEmpty
+        {
+          // Preserve the remaining intent and route it with the normal countdown path.
+          words = Self.strippingLeadingContinuationConnectors(remainder)
+          state = SpokenRequest.judge(words)
+          if state == .nothing {
+            clearVoiceDraft()
+            return heardNothing()
+          }
+          if Self.requiresVoiceReview(words) {
+            text = words
+            voiceDraftText = words
+            message = "Check what I heard before running."
+            mic.forget()
+            return
+          }
+        } else {
+          lastRequest = words
+          text = ""
+          voiceDraftText = nil
+          opened = (words, .now)
+          message = "Opening…"
+          Task { @MainActor [weak self] in self?.listenAgain() }
+          return
+        }
+      }
       text = words
       voiceDraftText = words
       message = state == .unfinished ? "Go on, I’m listening…" : ""
@@ -2080,6 +2249,18 @@ import SwiftUI
       }
     case .ignore:
       break
+    }
+  }
+
+  private func executeFinalLocalPlan(_ plan: VoiceLocalActionPlan, request: String) {
+    lastLocalOutcomeOrigin = .localCommand
+    lastRequest = request
+    for step in plan.steps {
+      guard let route = earlyLocalActionRoute(for: step.actionText) else { continue }
+      enqueueLocalAction(route: route, request: step.actionText)
+    }
+    if message.isEmpty || message == "Running safe step…" || message == "Done. What next?" {
+      message = "Opening…"
     }
   }
 
@@ -2299,8 +2480,14 @@ import SwiftUI
       } else {
         await Task.yield()
       }
+      let waitStarted = ContinuousClock.now
       while let self, !Task.isCancelled, self.mic.isSpeaking || self.mic.isTranscribing {
-        try? await Task.sleep(for: .milliseconds(VoiceDispatchTiming.activeSpeechPollMs))
+        let elapsedMs = Self.elapsedMilliseconds(since: waitStarted)
+        guard VoiceCountdownPolicy.shouldKeepWaitingForSpeech(elapsedMs: elapsedMs) else {
+          break
+        }
+        try? await Task.sleep(
+          for: .milliseconds(VoiceCountdownPolicy.activeSpeechPollMs))
       }
       guard !Task.isCancelled else { return }
       self?.wasSpoken = true

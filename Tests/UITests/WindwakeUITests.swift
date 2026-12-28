@@ -174,6 +174,169 @@ import Foundation
       "manually edited/typed draft stays typed correction path")
     check(VoiceSubmissionOrigin.isSpoken(wasSpoken: true, voiceDraftText: nil),
       "active spoken final keeps spoken origin")
+
+    // PR6 production local-action planner: ordered multi-clause execution, tail preservation,
+    // correction rejection, continuation safety, and final-transcript dedup.
+    let isSafeComplete: (String) -> Bool = { text in
+      let lower = text.lowercased()
+      return !lower.isEmpty && !VoiceLocalActionPlanner.containsCorrectionOrRetractionMarker(lower)
+    }
+    let localKeys: [String: String] = [
+      "open calculator": "open:calculator",
+      "open notes": "open:notes",
+      "open safari": "open:safari",
+      "search for salt and pepper": "search:salt and pepper",
+    ]
+    let localKey: (String) -> String? = { text in
+      let normalized = text.lowercased()
+        .trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
+        .split(whereSeparator: { $0.isWhitespace })
+        .joined(separator: " ")
+      return localKeys[normalized]
+    }
+    let sequencePlan = VoiceLocalActionPlanner.plan(
+      "Open Calculator then Notes then Safari",
+      isSafeComplete: isSafeComplete, localKey: localKey)
+    check(sequencePlan?.steps.count == 3, "planner extracts all three local app openings")
+    check(
+      sequencePlan?.steps.compactMap { localKey($0.actionText) }
+        == ["open:calculator", "open:notes", "open:safari"],
+      "planner keeps Open Calculator then Notes then Safari in spoken order")
+    check(sequencePlan?.steps.map(\.sourceText) == ["Open Calculator", "Notes", "Safari"],
+      "planner records exact source clauses for final dedup")
+    check(sequencePlan?.isComplete == true && sequencePlan?.remainingText == nil,
+      "complete local sequence has no remaining intent")
+
+    let punctuatedPlan = VoiceLocalActionPlanner.plan(
+      "Open Calculator, then Notes, then Safari.",
+      isSafeComplete: isSafeComplete, localKey: localKey)
+    check(
+      punctuatedPlan?.steps.compactMap { localKey($0.actionText) }
+        == ["open:calculator", "open:notes", "open:safari"]
+        && punctuatedPlan?.isComplete == true,
+      "punctuated/comma-separated sequence also runs locally in order")
+
+    let partialPlan = VoiceLocalActionPlanner.plan(
+      "Open Calculator then write a poem",
+      isSafeComplete: isSafeComplete, localKey: localKey)
+    check(partialPlan?.steps.compactMap { localKey($0.actionText) } == ["open:calculator"],
+      "local prefix runs while non-local remainder is preserved")
+    check(partialPlan?.remainingText == "write a poem"
+      && partialPlan?.isComplete == false
+      && partialPlan?.executedPrefixText == "Open Calculator",
+      "planner preserves the remaining intent after a local prefix")
+
+    let thenNotes = VoiceLocalActionPlanner.plan(
+      "then Notes", isSafeComplete: isSafeComplete, localKey: localKey)
+    check(thenNotes?.steps.first?.actionText == "open Notes"
+      && thenNotes?.steps.first?.sourceText == "Notes"
+      && thenNotes?.isComplete == true,
+      "connector-led continuation resolves to the named app")
+    check(VoiceLocalActionPlanner.plan(
+      "Notes", allowsBareContinuation: false,
+      isSafeComplete: isSafeComplete, localKey: localKey) == nil,
+      "a bare app name is not opened without local continuation context")
+    let bareContinuation = VoiceLocalActionPlanner.plan(
+      "Notes", allowsBareContinuation: true,
+      isSafeComplete: isSafeComplete, localKey: localKey)
+    check(bareContinuation?.steps.first?.actionText == "open Notes"
+      && bareContinuation?.steps.first?.sourceText == "Notes",
+      "bare app continuation after an executed local action resolves safely")
+
+    let searchPlan = VoiceLocalActionPlanner.plan(
+      "Search for salt and pepper",
+      isSafeComplete: isSafeComplete, localKey: localKey)
+    check(searchPlan?.steps.count == 1
+      && searchPlan?.steps.first?.actionText == "Search for salt and pepper",
+      "search query containing 'and' stays one local action, not split")
+
+    check(VoiceLocalActionPlanner.containsCorrectionOrRetractionMarker(
+      "Open Safari, actually open Notes"),
+      "correction marker detected inside a compound phrase")
+    check(VoiceLocalActionPlanner.containsCorrectionOrRetractionMarker(
+      "Open Safari wait no open Notes"),
+      "retraction marker detected inside a compound phrase")
+    check(!VoiceLocalActionPlanner.containsCorrectionOrRetractionMarker(
+      "Open Safari then Notes"),
+      "plain ordered command has no correction marker")
+    check(VoiceLocalActionPlanner.plan(
+      "Open Safari, actually open Notes",
+      isSafeComplete: isSafeComplete, localKey: localKey) == nil,
+      "correction phrase never executes a local prefix")
+    check(VoiceLocalActionPlanner.plan(
+      "Open Calculator",
+      isSafeComplete: { _ in false }, localKey: localKey) == nil,
+      "unsafe/incomplete phrase is rejected by the planner safety gate")
+    check(VoiceStableClausePolicy.shouldDefer(
+      "Notes", stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: false),
+      "lone word stays deferred without local continuation context")
+    check(!VoiceStableClausePolicy.shouldDefer(
+      "Notes", stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: false,
+      isSafeLocalContinuation: true),
+      "safe local continuation may act mid-speech")
+    check(VoiceStableClausePolicy.shouldDefer(
+      "Notes", stage: .earlyPartial, hasPendingVoiceTurnOrSpelling: true,
+      isSafeLocalContinuation: true),
+      "pending spelling still blocks local continuation")
+    check(VoiceStableClausePolicy.shouldDefer(
+      "Notes", stage: .earlyPartial, isTaskActive: true,
+      hasPendingVoiceTurnOrSpelling: false, isSafeLocalContinuation: true),
+      "active task still blocks local continuation")
+
+    check(
+      VoiceTranscriptDedup.stripHandledClausePrefix(
+        "Open Calculator then Notes then Safari",
+        handled: ["Open Calculator", "Notes", "Safari"]) == "",
+      "final dedup removes all already-executed clauses with connectors")
+    let partialStrip = VoiceTranscriptDedup.stripHandledClausePrefix(
+      "Open Calculator, then Notes, then Safari.",
+      handled: ["Open Calculator", "Notes"])
+    check(
+      partialStrip?.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?")) == "Safari",
+      "final dedup leaves only the unexecuted local tail")
+    check(
+      VoiceTranscriptDedup.stripHandledClausePrefix(
+        "Open Calculator then write a poem", handled: ["Open Calculator"]) == "write a poem",
+      "final dedup preserves non-local remaining intent")
+    check(
+      VoiceTranscriptDedup.stripHandledClausePrefix(
+        "Open Safari then Notes", handled: ["Open Calculator"]) == nil,
+      "revision that cannot align with executed clauses is not silently replayed")
+    check(
+      VoiceTranscriptDedup.remainingTextAfterHandledClauses(
+        "Open Safari then Notes", fallbackTail: "Notes", handled: ["Open Calculator"]) == "Notes"
+        && VoiceTranscriptDedup.remainingTextAfterHandledClauses(
+          "Open Safari then Notes", fallbackTail: " ", handled: ["Open Calculator"]) == nil,
+      "remaining-tail dedup uses uncommitted fallback or returns nil")
+    check(
+      VoiceTranscriptDedup.strippingLeadingContinuationConnectors("then and Notes") == "Notes",
+      "continuation connectors are stripped from remaining intent")
+
+    check(VoiceCountdownPolicy.shouldBypassCountdown(
+      isComplete: true, isSafeLocalTurn: true, isPatient: false),
+      "complete safe local turn skips fast countdown")
+    check(VoiceCountdownPolicy.shouldBypassCountdown(
+      isComplete: true, isSafeLocalTurn: true, isPatient: true),
+      "complete safe local turn avoids countdown friction in patient mode too")
+    check(!VoiceCountdownPolicy.shouldBypassCountdown(
+      isComplete: false, isSafeLocalTurn: true, isPatient: false),
+      "incomplete turn keeps its waiting behavior")
+    check(!VoiceCountdownPolicy.shouldBypassCountdown(
+      isComplete: true, isSafeLocalTurn: false, isPatient: false),
+      "non-local complete turn keeps its countdown safety wait")
+    check(VoiceCountdownPolicy.maxActiveSpeechWaitMs > 0
+      && VoiceCountdownPolicy.maxActiveSpeechWaitMs <= 3_000,
+      "active-speech wait is bounded to a finite short maximum")
+    check(VoiceCountdownPolicy.shouldKeepWaitingForSpeech(elapsedMs: 0)
+      && !VoiceCountdownPolicy.shouldKeepWaitingForSpeech(
+        elapsedMs: VoiceCountdownPolicy.maxActiveSpeechWaitMs)
+      && !VoiceCountdownPolicy.shouldKeepWaitingForSpeech(elapsedMs: -1),
+      "active-speech polling stops at the bounded deadline")
+    check(
+      VoiceCountdownPolicy.boundedWaitMs(99_999)
+        == VoiceCountdownPolicy.maxActiveSpeechWaitMs,
+      "bounded wait helper clamps elapsed time")
+
     check(source("Sources/Openfall/QuickBar.swift").contains("var agentSessionSnapshot:"),
       "QuickBar declares the session snapshot hook")
     let owned = [
@@ -289,6 +452,121 @@ import Foundation
     check(quickBar.contains("isConfirming") && quickBar.contains("isAsking"), "QuickBar distinguishes approval from questions")
     check(quickBar.contains("let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)"),
       "QuickBar blocks safe-clause routing during confirmation/question or without handler")
+
+    // PR6: complete safe local clauses execute mid-speech in order; bounded waits; image preview.
+    for token in [
+      "VoiceLocalActionPlanner.plan(",
+      "VoiceLocalActionPlan",
+      "allowsBareContinuation",
+      "voiceLocalActionPlan(for:",
+      "isSafeLocalContinuation:",
+      "VoiceCountdownPolicy.shouldBypassCountdown(",
+      "VoiceCountdownPolicy.shouldKeepWaitingForSpeech(",
+      "VoiceCountdownPolicy.activeSpeechPollMs",
+      "localActionQueue",
+      "localActionWorker",
+      "localActionGeneration",
+      "enqueueLocalAction(",
+      "performQueuedLocalAction(",
+      "cancelPendingLocalActions()",
+      "NSWindow.didBeginSheetNotification",
+      "NSWindow.didEndSheetNotification",
+      "updatePanelForImagePreview()",
+      "panel.orderOut(nil)",
+      "setImagePreviewPresented(",
+      "isPanelHiddenForImagePreview",
+      "isImagePreviewOrSheetPresented()",
+    ] {
+      check(quickBar.contains(token), "QuickBar PR6 keeps \(token)")
+    }
+    check(!quickBar.contains("earlyCandidateClauseID")
+      && !quickBar.contains("earlyActionEvaluatedUtteranceID"),
+      "QuickBar no longer limits early local execution to the first candidate only")
+    check(quickBar.contains("VoiceLocalActionPlanner.containsCorrectionOrRetractionMarker(trimmed)"),
+      "QuickBar excludes correction/retraction phrases from safe local execution")
+    if let start = quickBar.range(of: "private func performQueuedLocalAction("),
+      let end = quickBar.range(
+        of: "func recordSpeechLatency", range: start.upperBound..<quickBar.endIndex)
+    {
+      let queueBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(queueBlock.contains("try await perform(item.route, front)"),
+        "queued local action executes through the local perform hook")
+      check(!queueBlock.contains("startAgent") && !queueBlock.contains("pendingPreviewFrame")
+        && !queueBlock.contains("capture."),
+        "ordered local action queue never starts an AI task or screen capture")
+    } else {
+      check(false, "QuickBar ordered local-action queue stays inspectable")
+    }
+    if let start = quickBar.range(of: "private func routeIdleFinalSpeech("),
+      let end = quickBar.range(
+        of: "private func executeFinalLocalPlan(", range: start.upperBound..<quickBar.endIndex)
+    {
+      let idleBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(idleBlock.contains("voiceLocalActionPlan(")
+        && idleBlock.contains("executeFinalLocalPlan(")
+        && idleBlock.contains("VoiceCountdownPolicy.shouldBypassCountdown("),
+        "complete safe local final turns bypass countdown and execute locally")
+      check(idleBlock.contains("plan.remainingText")
+        && idleBlock.contains("strippingLeadingContinuationConnectors(remainder)"),
+        "local prefix final execution preserves remaining intent")
+      check(!idleBlock.contains("startAgent"),
+        "local final plan never starts the AI/agent path")
+    } else {
+      check(false, "QuickBar final local-plan path stays inspectable")
+    }
+    if let start = quickBar.range(of: "func applyFinalOutcome("),
+      let end = quickBar.range(
+        of: "private func handleFinalTranscript", range: start.upperBound..<quickBar.endIndex)
+    {
+      let finalBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(finalBlock.contains("voiceLocalActionPlan(for: tail, allowsBareContinuation: true)")
+        && finalBlock.contains("pendingFinalAllowsBareLocalContinuation = true"),
+        "final dedup keeps a safe local continuation tail on the local pathway")
+      check(finalBlock.contains("cancelPendingLocalActions()")
+        && finalBlock.contains("final.isRetracted || final.isCorrection")
+        && finalBlock.contains("final.isUncertain || final.safety != .safe"),
+        "corrections, retractions, and risky finals cancel queued local actions")
+    } else {
+      check(false, "QuickBar final outcome dedup stays inspectable")
+    }
+    if let start = quickBar.range(of: "private func beginStart(after delay: Duration)"),
+      let end = quickBar.range(
+        of: "private var taskBannerKind", range: start.upperBound..<quickBar.endIndex)
+    {
+      let startBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(startBlock.contains("VoiceCountdownPolicy.shouldKeepWaitingForSpeech(elapsedMs: elapsedMs)"),
+        "countdown active-speech wait is bounded and prevents indefinite waits")
+      check(!startBlock.contains("while let self, !Task.isCancelled, self.mic.isSpeaking || self.mic.isTranscribing {\n        try? await Task.sleep"),
+        "countdown no longer polls active speech forever")
+    } else {
+      check(false, "QuickBar countdown start stays inspectable")
+    }
+    if let start = quickBar.range(of: "private func hidePanelForImagePreview()"),
+      let end = quickBar.range(
+        of: "private func clampToAvailableScreen()", range: start.upperBound..<quickBar.endIndex)
+    {
+      let previewBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(previewBlock.contains("panel.orderOut(nil)"),
+        "floating panel hides during an image preview/consent sheet")
+      check(previewBlock.contains("panel.makeKeyAndOrderFront(nil)")
+        && previewBlock.contains("panel.orderFrontRegardless()")
+        && previewBlock.contains("fit(panel.frame.size)"),
+        "floating panel is restored and refitted after the image preview closes")
+    } else {
+      check(false, "QuickBar image-preview panel handling stays inspectable")
+    }
+    if let start = quickBar.range(of: "private func observeImagePreviewSheets()"),
+      let end = quickBar.range(
+        of: "private func isImagePreviewOrSheetPresented()",
+        range: start.upperBound..<quickBar.endIndex)
+    {
+      let observerBlock = String(quickBar[start.lowerBound..<end.lowerBound])
+      check(observerBlock.contains("NSWindow.didBeginSheetNotification")
+        && observerBlock.contains("NSWindow.didEndSheetNotification"),
+        "image preview detection observes sheet presentation and dismissal")
+    } else {
+      check(false, "QuickBar image-preview observer stays inspectable")
+    }
 
     // PR6: buffered busy/idle voice turns, spoken-name reconciliation, directive routing, exact IDs.
     for token in [
@@ -466,8 +744,14 @@ import Foundation
       && policySource.contains("hasPendingVoiceTurnOrSpelling")
       && policySource.contains("isLoneWordOrSpellingFragment")
       && policySource.contains("enum VoiceSpellingFragmentMerge")
-      && policySource.contains("enum VoiceSubmissionOrigin"),
-      "production voice routing policy is Foundation-only and covers active/pending/origin rules")
+      && policySource.contains("enum VoiceSubmissionOrigin")
+      && policySource.contains("enum VoiceLocalActionPlanner")
+      && policySource.contains("enum VoiceCountdownPolicy")
+      && policySource.contains("enum VoiceTranscriptDedup"),
+      "production voice routing policy is Foundation-only and covers active/pending/origin/sequence rules")
+    check(policySource.contains("containsCorrectionOrRetractionMarker(")
+      && policySource.contains("allowsBareContinuation"),
+      "production planner exports correction-marker guard and continuation support")
     check(!quickBar.contains("enum VoiceStableClausePolicy")
       && quickBar.contains("VoiceStableClausePolicy.shouldDefer("),
       "QuickBar consumes the shared production policy instead of a private copy")
