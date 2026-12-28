@@ -396,6 +396,10 @@ public enum AgentPrompt {
   /// Seconds spent waiting for the model, and for the Mac.
   @ObservationIgnored public private(set) var thinkTime = 0.0
   @ObservationIgnored public private(set) var actTime = 0.0
+  /// Content-free monotonic seconds spent in planning waits for this task.
+  @ObservationIgnored public private(set) var planningTime = 0.0
+  /// Content-free monotonic seconds from task start to the first dispatched action.
+  @ObservationIgnored public private(set) var firstActionTime: Double?
   /// One line for every wait, for the checks.
   @ObservationIgnored public private(set) var timings: [String] = []
 
@@ -468,6 +472,74 @@ public enum AgentPrompt {
   static let maxSteps = 30
   static let maxSessionSteps = 120
   static let maxFailures = 4
+
+  private static let goalThenSeparator = try? NSRegularExpression(
+    pattern: #"(?i)(?:\s*,\s*)?(?:\band\s+)?\bthen\b(?:\s*,\s*)?"#)
+  private static let goalListSeparator = try? NSRegularExpression(
+    pattern: #"(?i)\s*,\s*(?:and\s+)?|\s+\band\s+"#)
+
+  /// Ordered built-in apps when `goal` consists solely of deterministic app launches,
+  /// such as "Open Calculator then Notes then Safari". Anything requiring a model, screen
+  /// inspection, or action inside an app returns nil.
+  public static func deterministicLaunchApps(in goal: String) -> [String]? {
+    let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    var apps: [String] = []
+    for rawThenPart in splitGoal(trimmed, by: goalThenSeparator) {
+      let listParts = splitGoal(rawThenPart, by: goalListSeparator)
+      guard !listParts.isEmpty else { return nil }
+      for rawPart in listParts {
+        guard let app = deterministicLaunchApp(rawPart, requiresLaunchVerb: apps.isEmpty) else {
+          return nil
+        }
+        apps.append(app)
+      }
+    }
+    guard !apps.isEmpty, apps.count <= 5 else { return nil }
+    return apps
+  }
+
+  /// True when `goal` is solely a deterministic sequence of app launches.
+  public static func isDeterministicLaunchOnlyGoal(_ goal: String) -> Bool {
+    deterministicLaunchApps(in: goal) != nil
+  }
+
+  private static func splitGoal(_ text: String, by regex: NSRegularExpression?) -> [String] {
+    guard let regex else { return [text] }
+    let source = text as NSString
+    let matches = regex.matches(in: text, range: NSRange(location: 0, length: source.length))
+    guard !matches.isEmpty else { return [text] }
+    var parts: [String] = []
+    var start = 0
+    for match in matches {
+      let range = match.range
+      parts.append(source.substring(with: NSRange(location: start, length: range.location - start)))
+      start = range.location + range.length
+    }
+    parts.append(source.substring(with: NSRange(location: start, length: source.length - start)))
+    return parts
+  }
+
+  private static func deterministicLaunchApp(
+    _ raw: String, requiresLaunchVerb: Bool
+  ) -> String? {
+    var part = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while let last = part.last, ".!?,;:".contains(last) {
+      part.removeLast()
+      part = part.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard !part.isEmpty else { return nil }
+    let direct = CommandLanguage.normalize(part)
+    if requiresLaunchVerb {
+      guard direct.lowercased().hasPrefix("open ") else { return nil }
+      guard case .open(let app)? = localAction(direct) else { return nil }
+      return app
+    }
+    if case .open(let app)? = localAction(direct) { return app }
+    let prefixed = CommandLanguage.normalize("open " + part)
+    if case .open(let app)? = localAction(prefixed) { return app }
+    return nil
+  }
 
   /// Called on every change, also when no window is there to notice.
   @ObservationIgnored public var onChange: ((State) -> Void)?
@@ -617,6 +689,8 @@ public enum AgentPrompt {
     log = []
     thinkTime = 0
     actTime = 0
+    planningTime = 0
+    firstActionTime = nil
     timings = []
     state = .thinking
     task = Task { [weak self] in
@@ -858,6 +932,11 @@ public enum AgentPrompt {
     inputDedup.reset()
     actionDedup.reset()
     contextStats = context.stats(pendingDirectiveCount: 0)
+    thinkTime = 0
+    actTime = 0
+    planningTime = 0
+    firstActionTime = nil
+    timings = []
     lastNotifiedSession = nil
     state = .idle
     notifySessionChange()
@@ -1169,8 +1248,18 @@ public enum AgentPrompt {
     var plannedGeneration: UInt64 = 0
     var plannedNextBatchIndex = 1
     let clock = ContinuousClock()
+    let taskStarted = clock.now
     func seconds(since start: ContinuousClock.Instant) -> Double {
       (clock.now - start) / .seconds(1)
+    }
+    func markFirstActionIfNeeded() {
+      guard firstActionTime == nil else { return }
+      let elapsed = seconds(since: taskStarted)
+      firstActionTime = elapsed
+      timings.append(String(format: "first act %.1f", elapsed))
+    }
+    func shouldPrepareVisualContext() -> Bool {
+      !Self.isDeterministicLaunchOnlyGoal(context.effectiveGoal)
     }
     func hasPendingCorrection() -> Bool {
       needsImmediateReplan
@@ -1239,6 +1328,7 @@ public enum AgentPrompt {
         let nowhere = ScreenState(app: "Desktop", window: "", lines: [])
         activeActionRun = run
         isPerformingAction = true
+        markFirstActionIfNeeded()
         do {
           try await world.perform(.url(opening.url), on: nowhere)
           finishAction(run: run)
@@ -1322,7 +1412,8 @@ public enum AgentPrompt {
             }
             var visualNote: String?
             var authorizedFrame: AuthorizedVisualFrame?
-            if isShown, let hook = captureHook {
+            // Deterministic launch-only goals need no pixels (and must not trigger Live prompts).
+            if isShown, let hook = captureHook, shouldPrepareVisualContext() {
               let selection = (brain as? any VisualAgentBrain)?.selection
               let outcome = await prepareVisualContext(
                 hook: hook,
@@ -1377,16 +1468,21 @@ public enum AgentPrompt {
                       discardStalePlanning()
                       continue
                     }
-                    let retryOutcome = await prepareVisualContext(
-                      hook: hook,
-                      screen: visible,
-                      goal: context.effectiveGoal,
-                      taskID: taskID,
-                      selection: selection,
-                      allowedApps: activeGranted,
-                      run: run
-                    )
-                    guard isCurrent(run) else { return }
+                    let retryOutcome: VisualHookOutcome
+                    if shouldPrepareVisualContext() {
+                      retryOutcome = await prepareVisualContext(
+                        hook: hook,
+                        screen: visible,
+                        goal: context.effectiveGoal,
+                        taskID: taskID,
+                        selection: selection,
+                        allowedApps: activeGranted,
+                        run: run
+                      )
+                      guard isCurrent(run) else { return }
+                    } else {
+                      retryOutcome = .none
+                    }
                     if isStalePlanning(generation) {
                       discardStalePlanning()
                       continue
@@ -1465,6 +1561,7 @@ public enum AgentPrompt {
             )
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
             let appliedDirectiveRevisionAtPrompt = directives.last?.revision ?? 0
+            let planningBegan = clock.now
             let planOutcome: PlanOutcome
             if let candidateFrame = authorizedFrame,
               let visualBrain = brain as? any VisualAgentBrain
@@ -1516,7 +1613,9 @@ public enum AgentPrompt {
               )
             }
             guard isCurrent(run) else { return }
-            thinkTime += seconds(since: began)
+            let thinkElapsed = seconds(since: began)
+            thinkTime += thinkElapsed
+            planningTime += seconds(since: planningBegan)
             recordedThink = true
 
             let used: Int
@@ -1845,6 +1944,7 @@ public enum AgentPrompt {
         var problem: String?
         activeActionRun = run
         isPerformingAction = true
+        markFirstActionIfNeeded()
         do { try await world.perform(step, on: screen) } catch is CancellationError {
           finishAction(run: run)
           return

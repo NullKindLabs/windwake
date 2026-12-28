@@ -75,6 +75,10 @@ actor AgentScriptedBrain: AgentBrain {
     "brave": "Brave Browser",
     "brave browser": "Brave Browser",
     "notes": "Notes",
+    "safari": "Safari",
+    "calculator": "Calculator",
+    "textedit": "TextEdit",
+    "text edit": "TextEdit",
     "mail": "Mail",
     "finder": "Finder",
     "terminal": "Terminal",
@@ -2681,7 +2685,182 @@ struct AgentTests {
     expect(pendingLoop.sessionSnapshot.phase == .stopped("Stopped during provider wait."))
   }
 
+  func deterministicLaunchOnlyGoalsSkipVisualContextAndKeepTimingContentFree() async throws {
+    expect(
+      AgentLoop.deterministicLaunchApps(in: "Open Calculator then Notes then Safari")
+        == ["Calculator", "Notes", "Safari"])
+    expect(
+      AgentLoop.deterministicLaunchApps(in: "open Safari, Notes, and Calculator")
+        == ["Safari", "Notes", "Calculator"])
+    expect(
+      AgentLoop.deterministicLaunchApps(in: "Launch Notes and then open TextEdit")
+        == ["Notes", "TextEdit"])
+    expect(AgentLoop.deterministicLaunchApps(in: "Open Calculator") == ["Calculator"])
+    expect(AgentLoop.isDeterministicLaunchOnlyGoal("Open Calculator then Notes then Safari"))
+    for nonLaunch in [
+      "Open Calculator and tell me what is on screen",
+      "Look at this chart and open Notes",
+      "Open Safari then click Sign in",
+      "Open Terminal then Notes",
+      "Summarize the chart",
+      "Open Calculator then Notes — then look at the screen",
+    ] {
+      expect(
+        AgentLoop.deterministicLaunchApps(in: nonLaunch) == nil,
+        "unexpected launch-only parse for \(nonLaunch)")
+    }
+
+    let world = AgentTestWorld(app: "Finder")
+    let brain = AgentScriptedBrain(
+      replies: [
+        try json(["do": "open", "app": "Calculator"]),
+        try json(["do": "open", "app": "Notes"]),
+        try json(["do": "open", "app": "Safari"]),
+        try json(["do": "answer", "text": "Opened all three."]),
+      ],
+      delay: .milliseconds(15))
+    let hook = AgentFakeVisualHook([
+      .requestConsent(id: UUID(), prompt: "Allow Live frames?")
+    ])
+    let loop = AgentLoop(world: world)
+    loop.captureHook = hook
+    loop.start(
+      goal: "Open Calculator then Notes then Safari",
+      granted: ["Finder", "Calculator", "Notes", "Safari"], brain: brain)
+    try await waitForState(loop, "finished launch-only") {
+      $0 == .finished("Opened all three.")
+    }
+    expect(hook.prepareCalls == 0)
+    expect(loop.pendingVisualConsentID == nil)
+    expect(world.performed == [.open("Calculator"), .open("Notes"), .open("Safari")])
+    let prompts = await brain.prompts
+    expect(prompts.count == 4)
+    expect(prompts.allSatisfy { !$0.contains("Allow Live frames?") })
+
+    // Timings are finite monotonic durations with no goal, answer, or screen content.
+    let firstAction = try require(loop.firstActionTime)
+    expect(firstAction.isFinite && firstAction >= 0)
+    expect(loop.planningTime.isFinite && loop.planningTime > 0)
+    expect(loop.actTime.isFinite && loop.actTime >= 0)
+    let timingLines = loop.timings.joined(separator: " | ")
+    expect(timingLines.contains("first act"))
+    expect(timingLines.contains("model"))
+    expect(timingLines.contains("act"))
+    for forbidden in ["Calculator", "Notes", "Safari", "Opened all three"] {
+      expect(!timingLines.contains(forbidden))
+    }
+
+    // A new answer-only task clears first-action timing and resets planning time.
+    let answerBrain = AgentScriptedBrain(
+      replies: [try json(["do": "answer", "text": "Done."])],
+      delay: .milliseconds(15))
+    loop.start(goal: "Say done", granted: ["Finder"], brain: answerBrain)
+    try await waitForState(loop, "answer-only reset") {
+      $0 == .finished("Done.")
+    }
+    expect(loop.firstActionTime == nil)
+    expect(loop.planningTime > 0)
+    expect(!loop.timings.joined(separator: " ").contains("Say done"))
+  }
+
+  func visualContextPreservedForVisualTasksFallbackConsentAndChangedGoals() async throws {
+    // A genuine visual task still prepares visual context and requires explicit consent.
+    let visualID = UUID()
+    let visualWorld = AgentTestWorld(app: "Brave Browser", page: "article")
+    let visualBrain = AgentScriptedBrain(replies: [
+      try json(["do": "answer", "text": "Saw the chart."])
+    ])
+    let visualHook = AgentFakeVisualHook([
+      .requestConsent(id: visualID, prompt: "Allow sending this chart frame?"),
+      .noteOnly("Approved chart frame attached."),
+    ])
+    let visualLoop = AgentLoop(world: visualWorld)
+    visualLoop.captureHook = visualHook
+    visualLoop.start(
+      goal: "Look at this chart and summarize it", granted: ["Brave Browser"], brain: visualBrain)
+    try await waitUntil("visual consent for genuine visual task") {
+      visualLoop.pendingVisualConsentID == visualID
+    }
+    expect(visualHook.prepareCalls == 1)
+    expect(visualLoop.resolveVisualConsent(id: visualID, approved: true))
+    try await waitForState(visualLoop, "visual task finished") {
+      $0 == .finished("Saw the chart.")
+    }
+    expect(visualHook.prepareCalls == 2)
+    expect(visualHook.declinedTaskIDs.isEmpty)
+    let visualPrompts = await visualBrain.prompts
+    expect(visualPrompts.count == 1)
+    expect(visualPrompts[0].contains("Approved chart frame attached."))
+
+    // Accessibility fallback from the hook still reaches the prompt without an image.
+    let axWorld = AgentTestWorld(app: "Brave Browser", page: "article")
+    let axBrain = AgentScriptedBrain(replies: [
+      try json(["do": "answer", "text": "Used visible text."])
+    ])
+    let axHook = AgentFakeVisualHook([.noteOnly("Accessibility fallback: no image attached.")])
+    let axLoop = AgentLoop(world: axWorld)
+    axLoop.captureHook = axHook
+    axLoop.start(goal: "Read this chart", granted: ["Brave Browser"], brain: axBrain)
+    try await waitForState(axLoop, "AX fallback finished") {
+      $0 == .finished("Used visible text.")
+    }
+    expect(axHook.prepareCalls == 1)
+    let axPrompts = await axBrain.prompts
+    expect(axPrompts.count == 1)
+    expect(axPrompts[0].contains("Accessibility fallback: no image attached."))
+
+    // A correction that changes a launch-only goal into a visual task enables visual preparation
+    // and explicit consent instead of reusing the launch-only skip decision.
+    let changeID = UUID()
+    let changeWorld = AgentTestWorld(app: "Finder")
+    let changeBrain = AgentCancelAwareBrain(
+      replies: [
+        try json(["do": "open", "app": "Calculator"]),
+        try json(["do": "answer", "text": "Stale plan."]),
+        try json(["do": "answer", "text": "Visual after goal change."]),
+      ],
+      delay: .milliseconds(150))
+    let changeHook = AgentFakeVisualHook([
+      .requestConsent(id: changeID, prompt: "Allow chart image?"),
+      .noteOnly("Visual context for changed goal."),
+    ])
+    let changeLoop = AgentLoop(world: changeWorld)
+    changeLoop.captureHook = changeHook
+    changeLoop.start(
+      goal: "Open Calculator then Notes",
+      granted: ["Finder", "Calculator", "Notes"], brain: changeBrain)
+    try await waitUntil("launch-only first plan") { await changeBrain.callCount == 1 }
+    try await waitUntil("second launch-only planning call") { await changeBrain.callCount == 2 }
+    expect(changeHook.prepareCalls == 0)
+    let correction = changeLoop.correct(
+      "Actually look at this chart and describe it", source: .typed)
+    guard case .accepted(_, _, let interrupted) = correction else {
+      expect(false)
+      return
+    }
+    expect(interrupted)
+    try await waitUntil("visual consent after goal change") {
+      changeLoop.pendingVisualConsentID == changeID
+    }
+    expect(changeHook.prepareCalls == 1)
+    expect(changeLoop.resolveVisualConsent(id: changeID, approved: true))
+    try await waitForState(changeLoop, "finished visual goal change") {
+      $0 == .finished("Visual after goal change.")
+    }
+    expect(changeHook.prepareCalls == 2)
+    expect(changeHook.declinedTaskIDs.isEmpty)
+    expect(changeWorld.performed == [.open("Calculator")])
+    expect(changeLoop.discardedPlanCount >= 1)
+    let changePrompts = await changeBrain.prompts
+    let lastPrompt = try require(changePrompts.last)
+    expect(lastPrompt.contains("Actually look at this chart and describe it"))
+    expect(lastPrompt.contains("Visual context for changed goal."))
+    expect(!lastPrompt.contains("Allow chart image?"))
+  }
+
   func all() async throws {
+    try await deterministicLaunchOnlyGoalsSkipVisualContextAndKeepTimingContentFree()
+    try await visualContextPreservedForVisualTasksFallbackConsentAndChangedGoals()
     try await steeringValidationAndDeduplication()
     try await correctionInterruptsPlanningAndSupersedesStalePrompts()
     try await correctionPromptMarksOldDirectivesAndFailsClosedPolicy()
