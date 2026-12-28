@@ -369,7 +369,7 @@ import WebKit
           if (node.localName === "iframe") {
             // Another page inside this one, such as a payment form. It cannot be read, so it is named.
             const rect = node.getBoundingClientRect();
-            if (rect.width < 120 || rect.height < 60 || !node.checkVisibility({ visibilityProperty: true })) return;
+            if (rect.width < 60 || rect.height < 16 || !node.checkVisibility({ visibilityProperty: true })) return;
             let host = ""; try { host = new URL(node.src).host; } catch {}
             put({ t: "(another page is embedded here and cannot be read or used: " + (clean(node.title) || host || "no name").slice(0, 100) + ")", h: isOut(rect) }, node);
             unread = true;
@@ -464,8 +464,11 @@ import WebKit
           el.dispatchEvent(new Event("change", { bubbles: true }));
           if (el.value !== whole) { await new Promise(r => setTimeout(r, 60)); if (!el.value) return "The field did not take the text."; }
         }
-        if (submit && pressedBy(el) !== w.returns[id - 1]) return "The form changed while typing, so Return was not pressed.";
-        if (submit) { await new Promise(r => setTimeout(r, 40)); key(el, "Enter"); }
+        if (submit) {
+          await new Promise(r => setTimeout(r, 40));
+          if (pressedBy(el) !== w.returns[id - 1]) return "The form changed while typing, so Return was not pressed.";
+          key(el, "Enter");
+        }
         return "";
       };
       w.press = name => {

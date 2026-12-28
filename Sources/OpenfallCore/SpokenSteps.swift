@@ -274,6 +274,7 @@ private struct Reader {
     "translate", "draft", "reply", "email", "message", "call", "navigate", "visit", "switch", "take",
     "add", "save", "launch", "start", "bring", "pull", "google", "then", "also", "please", "let",
     "ask", "book", "buy", "print", "share", "put", "you", "in", "can", "could", "get", "see",
+    "say", "describe", "remind", "remember", "count",
   ]
   private static let after: [[String]] = [
     ["for", "me"], ["dot", "com"], ["dot", "org"], ["app"], ["application"], ["browser"],

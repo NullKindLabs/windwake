@@ -244,22 +244,27 @@ enum PlanAhead {
       // SCREEN puts short lines on one, with | between them. All must be there, and one must be new.
       let pieces = see.split(separator: "|").map { Told(String($0)) }.filter { !$0.words.isEmpty }
       guard !pieces.isEmpty else { return false }
-      var hasNew = false
-      var spots: [[Int]] = []
+      // For each piece the lines that show it, and whether that is news there.
+      var spots: [[Int: Bool]] = []
+      var isNew = false
       for piece in pieces {
         if isNewTitle, title.tells(piece) {
-          hasNew = true
+          isNew = true
           continue
         }
         let places = shown.filter { texts[$0].tells(piece) }
         guard !places.isEmpty else { return false }
         // "Sent 13" after "Sent 12" says nothing about "Sent": something else counted on.
-        hasNew = hasNew || places.contains { new.contains($0) && (piece.hasNumber || !oldKinds.contains(texts[$0].withoutNumbers)) }
-        spots.append(places)
+        spots.append(
+          Dictionary(uniqueKeysWithValues: places.map {
+            ($0, new.contains($0) && (piece.hasNumber || !oldKinds.contains(texts[$0].withoutNumbers)))
+          }))
       }
-      guard hasNew, isTogether(spots) else { return false }
+      guard let end = together(spots), end || isNew else { return false }
       // Of a message, only what was nowhere before speaks: there may be others that were sent.
-      return !sends || isNewTitle || !isTogether(pieces.map { piece in oldTexts.indices.filter { oldTexts[$0].tells(piece) } })
+      return !sends || isNewTitle || together(pieces.map { piece in
+          Dictionary(uniqueKeysWithValues: oldTexts.indices.filter { oldTexts[$0].tells(piece) }.map { ($0, false) })
+        }) == nil
     }
   }
 
@@ -285,13 +290,19 @@ enum PlanAhead {
 
 extension PlanAhead {
   /// Whether the pieces stand together in their order, each at most one line after the one before: the
-  /// state of one row does not prove anything about another. False when one of them is nowhere.
-  static func isTogether(_ spots: [[Int]]) -> Bool {
-    guard var ends = spots.first else { return true }
+  /// state of one row does not prove anything about another. Nil when they do not, else whether one of
+  /// those very lines is new.
+  static func together(_ spots: [[Int: Bool]]) -> Bool? {
+    guard var ends = spots.first else { return false }
     for places in spots.dropFirst() {
-      ends = places.filter { place in ends.contains { place >= $0 && place - $0 <= 2 } }
+      var next: [Int: Bool] = [:]
+      for (place, isNew) in places {
+        let before = (place - 2...place).compactMap { ends[$0] }
+        if !before.isEmpty { next[place] = isNew || before.contains(true) }
+      }
+      ends = next
     }
-    return !ends.isEmpty
+    return ends.isEmpty ? nil : ends.values.contains(true)
   }
 }
 

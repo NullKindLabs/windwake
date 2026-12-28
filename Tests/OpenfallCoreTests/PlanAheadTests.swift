@@ -294,6 +294,8 @@ private actor Shaky {
       PlannedFinish(say: "x", see: "Order 7 | Open"), from: ScreenState(app: "A", window: "Home", lines: []),
       to: ScreenState(app: "A", window: "Orders", lines: rows), goal: "open order 7")
     expect(!other, "a new page is no excuse")
+    let far7 = [ScreenLine.text("Order 7"), .text("Open")] + (1...9).map { .text("Row \($0)") }
+    expect(!reached(far7 + [.text("Open today")], see: "Order 7 | Open", before: far7), "the news is elsewhere")
     expect(!reached([.text("Sent an hour ago"), .text("Sam")], see: "Sent", goal: "send Sam a note", before: [.text("Sent a minute ago"), .text("Sam")]))
     expect(!reached([.text("Not opened: job 143")], see: "Opened 143"))
     expect(!reached([.text("Opened 7 of 143")], see: "Opened 143"), "another number is another thing")
@@ -333,7 +335,7 @@ private actor Shaky {
     let numbers = TripWorld()
     numbers.site = "trips.example/form"
     let (third, _) = try await run(numbers, [
-      type, #"{"do":"type","id":1,"text":"DE89 3704 0044 0532 0130 00"}"#, #"{"do":"type","id":1,"text":"4111 1111 1111 1111"}"#, done,
+      type, #"{"do":"type","id":1,"text":"kim@example.com DE89 3704 0044 0532 0130 00"}"#, #"{"do":"type","id":1,"text":"4111 1111 1111 1111"}"#, done,
     ])
     var questions = 0
     for _ in 0..<600 where third.state.isActive {

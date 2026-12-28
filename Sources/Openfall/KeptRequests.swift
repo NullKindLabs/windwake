@@ -173,6 +173,9 @@ import UserNotifications
                 return self.say("The window in \(app.localizedName ?? "the app") shows something else now, so I did not do this: \(request)")
               }
               guard !Task.isCancelled else { return }
+              guard NSWorkspace.shared.frontmostApplication == app else {
+                return self.say("\(app.localizedName ?? "The app") did not come forward, so I did not do this: \(request)")
+              }
             } else if app != nil {
               return self.say("The app was closed, so I did not do this: \(request)")
             }

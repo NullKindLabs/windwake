@@ -93,14 +93,25 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     let said = AgentPolicy.words(ScreenState.folded(goal, limit: 20_000))
     switch start {
     case .tool(let name):
-      // It can reach nothing, so it may be described in any words. That there is to be one, and which,
+      // It can reach nothing, so it may be described in any words. That one is to be made, and which,
       // is for the user to say.
       let small: Set<String> = ["app", "tool", "mini", "game", "small", "little", "with", "the", "and", "for"]
-      return AgentPolicy.words(ScreenState.folded(name)).contains { word in
-        !small.contains(word) && word.count >= 3
-          && said.contains { $0.commonPrefix(with: word).count >= min(4, word.count) }
+      return said.contains(where: Self.making.contains)
+        && AgentPolicy.words(ScreenState.folded(name)).contains { word in
+          !small.contains(word) && word.count >= 3
+            && said.contains { $0.commonPrefix(with: word).count >= min(4, word.count) }
+        }
+    case .time(_, _?):
+      guard said.contains(where: Self.repeating.contains) else { return false }
+    case .time:
+      let isTimed = said.indices.contains { at in
+        Self.times.contains(said[at]) || Self.repeating.contains(said[at])
+          // "At 5", "um neun". The number of an order is no time.
+          || at > 0 && Self.beforeTimes.contains(said[at - 1])
+            && (said[at].contains(where: \.isNumber) || Self.numbers.contains(said[at]))
+          || said[at].wholeMatch(of: /\d{1,2}(am|pm|h|min|uhr)/) != nil
       }
-    case .time where !said.contains(where: Self.speaksOfTime): return false
+      guard isTimed else { return false }
     default: break
     }
     let small: Set<String> = [
@@ -112,25 +123,40 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     return own.allSatisfy(known.contains)
   }
 
-  /// Words for a time in the languages most often heard here. One that is missing costs a question.
+  // Words in the languages most often heard here. One that is missing costs a question, no more.
   private static let times: Set<String> = [
-    "minute", "minutes", "hour", "hours", "day", "days", "daily", "week", "weekly", "weekday", "weekdays", "weekend",
-    "weekends", "month", "later", "soon", "tonight", "today", "tomorrow", "morning", "mornings", "afternoon", "evening",
-    "evenings", "night", "noon", "midnight", "every", "each", "half", "quarter", "oclock", "pm", "am", "monday", "mondays",
-    "tuesday", "tuesdays", "wednesday", "wednesdays", "thursday", "thursdays", "friday", "fridays", "saturday",
-    "saturdays", "sunday", "sundays", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    "eleven", "twelve", "fifteen", "twenty", "thirty", "forty",
-    "minuten", "stunde", "stunden", "tag", "tage", "taglich", "woche", "wochentag", "spater", "heute", "morgen", "morgens",
-    "abend", "abends", "mittag", "nacht", "jede", "jeden", "jeder", "halb", "uhr", "montag", "dienstag", "mittwoch",
-    "donnerstag", "freitag", "samstag", "sonntag",
-    "heure", "heures", "jour", "jours", "semaine", "demain", "soir", "matin", "midi", "chaque", "lundi", "mardi",
-    "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
-    "minuto", "minutos", "hora", "horas", "dia", "dias", "semana", "manana", "tarde", "noche", "cada", "lunes", "martes",
-    "miercoles", "jueves", "viernes", "sabado", "domingo",
-    "minat", "ghante", "ghanta", "baje", "kal", "aaj", "subah", "shaam", "raat", "roz", "har", "din", "baad",
-    "मिनट", "घंटे", "घंटा", "बजे", "कल", "आज", "सुबह", "शाम", "रात", "रोज", "रोज़", "हर", "दिन", "बाद",
+    "minute", "minutes", "min", "mins", "hour", "hours", "days", "week", "weeks", "weekend", "month", "later", "tonight", "today", "tomorrow",
+    "morning", "afternoon", "evening", "noon", "midnight", "oclock", "pm", "am", "monday", "tuesday", "wednesday",
+    "thursday", "friday", "saturday", "sunday",
+    "minuten", "stunde", "stunden", "tage", "tagen", "woche", "spater", "heute", "morgen", "abend", "mittag", "uhr",
+    "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+    "heure", "heures", "jours", "semaine", "demain", "soir", "matin", "midi", "lundi", "mardi", "mercredi", "jeudi",
+    "vendredi", "samedi", "dimanche",
+    "minuto", "minutos", "hora", "horas", "dias", "semana", "manana", "tarde", "noche", "lunes", "martes", "miercoles",
+    "jueves", "viernes", "sabado", "domingo",
+    "minat", "ghante", "ghanta", "baje", "kal", "aaj", "subah", "shaam", "raat", "baad",
+    "मिनट", "घंटे", "घंटा", "बजे", "कल", "आज", "सुबह", "शाम", "रात", "बाद",
   ]
-  private static func speaksOfTime(_ word: String) -> Bool { word.contains(where: \.isNumber) || times.contains(word) }
+  private static let repeating: Set<String> = [
+    "every", "each", "daily", "weekly", "weekdays", "weekends", "mornings", "evenings", "nightly", "mondays", "tuesdays",
+    "wednesdays", "thursdays", "fridays", "saturdays", "sundays", "jede", "jeden", "jedes", "jeder", "taglich", "wochentlich",
+    "werktags", "morgens", "abends", "montags", "dienstags", "mittwochs", "donnerstags", "freitags", "samstags", "sonntags",
+    "chaque", "tous", "toutes", "quotidien", "cada", "todos", "todas", "diario", "diariamente", "roz", "har", "rozana",
+    "रोज", "रोज़", "हर", "रोज़ाना",
+  ]
+  private static let beforeTimes: Set<String> = ["at", "by", "in", "around", "um", "gegen", "nach", "a", "las", "vers", "dans", "en"]
+  private static let numbers: Set<String> = [
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "half", "quarter",
+    "ein", "eins", "zwei", "drei", "vier", "funf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwolf", "halb",
+  ]
+  private static let making: Set<String> = [
+    "make", "build", "create", "write", "design", "generate", "code", "program", "want", "need", "change", "update", "edit", "fix",
+    "add", "improve", "give", "app", "tool", "widget", "game",
+    "mach", "mache", "bau", "baue", "erstelle", "erstell", "schreib", "schreibe", "programmiere", "will", "brauche", "mochte",
+    "andere", "andre", "spiel", "fais", "fabrique", "cree", "ecris", "veux", "besoin", "modifie", "jeu", "appli", "haz", "hazme",
+    "crea", "creame", "escribe", "quiero", "necesito", "cambia", "juego", "banao", "bana", "banado", "banaiye", "chahiye",
+    "बनाओ", "बना", "बनाइए", "चाहिए", "ऐप",
+  ]
 
   public func title(calendar: Calendar = .current) -> String {
     switch start {

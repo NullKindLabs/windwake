@@ -255,8 +255,15 @@ extension AgentPolicy {
       return known.contains(part.lowercased()) || !own.isEmpty && page.contains(" " + own.joined(separator: " ") + " ")
     }
     let pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
+    let addresses = pieces.filter { $0.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) }
+    // What stands beside an address is looked at first: a yes to the address is none to that.
+    if !addresses.isEmpty {
+      let rest = pieces.filter { !addresses.contains($0) }.joined(separator: " ")
+      if let more = privateReason(rest, goal: goal, elsewhere: elsewhere, carried: carried, on: screen) { return more }
+      if addresses.contains(where: { !isKnown($0) }) { return Self.address }
+      return nil
+    }
     for piece in pieces where !isKnown(piece) {
-      if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return Self.address }
       let digits = piece.count(where: \.isNumber)
       if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return reason("a long code") }
     }
@@ -274,30 +281,39 @@ extension AgentPolicy {
     return nil
   }
 
+  private static let sendWords: Set<String> = ["send", "reply", "post", "publish", "submit", "share", "tweet", "comment"]
+  private static func isEditor(_ control: ScreenControl) -> Bool {
+    control.acceptsText && !control.isBrowserUI && !control.isSecure && !control.isSearch
+      && (control.kind == .area || isMessage(control))
+  }
+
   /// The text that a step would send, if it sends one: what is typed, or what stands in the field for it.
-  static func outgoing(_ step: AgentStep, on screen: ScreenState) -> String? {
-    let drafts = screen.controls.filter {
-      $0.acceptsText && !$0.isBrowserUI && !$0.isSecure && !$0.isSearch && !$0.value.isEmpty
-        && ($0.kind == .area || isMessage($0))
-    }
+  static func outgoing(_ step: AgentStep, on screen: ScreenState) -> String? { draft(step, on: screen)?.text }
+
+  /// `isSure` is false when several texts are open and it cannot be told which of them goes.
+  private static func draft(_ step: AgentStep, on screen: ScreenState) -> (text: String, isSure: Bool)? {
+    let editors = screen.controls.filter(isEditor), drafts = editors.filter { !$0.value.isEmpty }
     switch step {
     case .type(let id, let text, true):
-      guard let control = screen.control(id), !control.isSearch, control.kind == .area || isMessage(control) else {
-        return nil
-      }
+      guard let control = screen.control(id), isEditor(control) else { return nil }
       // A longer text only gets more, so all of it goes.
-      return control.kind == .area && !control.value.isEmpty ? control.value + text : text
+      return (control.kind == .area && !control.value.isEmpty ? control.value + text : text, true)
     case .press(.enter):
-      return (drafts.first(where: \.isFocused) ?? (drafts.count == 1 ? drafts[0] : nil))?.value
+      return (drafts.first(where: \.isFocused) ?? (drafts.count == 1 ? drafts[0] : nil)).map { ($0.value, true) }
     case .click(let id):
-      guard let label = screen.control(id)?.label.lowercased(),
-        !Set(words(label)).isDisjoint(with: ["send", "reply", "post", "publish", "submit", "share", "tweet", "comment"])
-      else { return nil }
-      // A button sends the text above it; one that stands on top, the text below.
-      let order = screen.controls.map(\.id)
-      guard let place = order.firstIndex(of: id) else { return nil }
-      func at(_ draft: ScreenControl) -> Int { order.firstIndex(of: draft.id) ?? 0 }
-      return (drafts.last { at($0) < place } ?? drafts.first)?.value
+      func sends(_ control: ScreenControl) -> Bool {
+        !control.acceptsText && !sendWords.isDisjoint(with: words(control.label.lowercased()))
+      }
+      guard let button = screen.control(id), sends(button), !drafts.isEmpty else { return nil }
+      if drafts.count == 1 { return (drafts[0].value, true) }
+      // Several texts, each with a button of its own: they take turns, whichever comes first.
+      let order = screen.controls.filter { isEditor($0) || sends($0) }
+      let takeTurns = zip(order, order.dropFirst()).allSatisfy { $0.acceptsText != $1.acceptsText }
+      if takeTurns, order.count.isMultiple(of: 2), let place = order.firstIndex(where: { $0.id == id }) {
+        let own = order[order[0].acceptsText ? place - 1 : place + 1]
+        if !own.value.isEmpty { return (own.value, true) }
+      }
+      return (drafts.map(\.value).joined(separator: "\n\n"), false)
     default: return nil
     }
   }
@@ -305,7 +321,8 @@ extension AgentPolicy {
   /// Why a message is shown before it goes: Windwake wrote it, not the user. A few words around what
   /// the user said are no text of its own.
   static func composedReason(_ step: AgentStep, on screen: ScreenState, goal: String) -> String? {
-    guard let text = outgoing(step, on: screen) else { return nil }
+    guard let (text, isSure) = draft(step, on: screen) else { return nil }
+    guard isSure else { return "Several texts are open here. Have a look at which one goes." }
     let own = words(text)
     let known = Set(words(goal)).union(fillers)
     let new = own.count { !known.contains($0) }
@@ -320,28 +337,32 @@ extension AgentPolicy {
     serious(step, on: screen, goal: goal)?.reason
   }
 
+  /// What is serious about the button that Return presses with this step: the one that has the
+  /// cursor, or the one of the form around the field.
+  static func pressedByReturn(_ step: AgentStep, on screen: ScreenState, goal: String) -> (kind: SeriousKind, reason: String)? {
+    let field: ScreenControl? = switch step {
+    case .type(let id, _, true): screen.control(id)
+    case .press(.enter): screen.controls.first(where: \.isFocused)
+    default: nil
+    }
+    guard let field else { return nil }
+    if !field.acceptsText { return serious(.click(field.id), on: screen, goal: goal) }
+    guard let name = field.returnPresses else { return nil }
+    guard !name.isEmpty else {
+      return field.isSearch || wantsToSend(in: goal) ? nil : (.sending, "Return sends this form, and its button has no name.")
+    }
+    let button = ScreenControl(id: (screen.controls.map(\.id).max() ?? 0) + 1, kind: .button, label: name)
+    let found = serious(
+      .click(button.id), on: ScreenState(app: screen.app, window: screen.window, lines: screen.lines + [.control(button)]),
+      goal: goal)
+    // "Submit" beside a search field only searches; paying there is paying.
+    return field.isSearch && found?.kind != .paying ? nil : found
+  }
+
   static func serious(
     _ step: AgentStep, on screen: ScreenState, goal: String, elsewhere: [String] = [], carried: Int = 0
   ) -> (kind: SeriousKind, reason: String)? {
-    // Return on a button presses it, and in a form it presses the button of that form.
-    var pressed: (kind: SeriousKind, reason: String)?
-    func press(_ control: ScreenControl) {
-      if !control.acceptsText { return pressed = serious(.click(control.id), on: screen, goal: goal) }
-      guard let name = control.returnPresses, !control.isSearch else { return }
-      guard !name.isEmpty else {
-        return pressed = wantsToSend(in: goal) ? nil : (.sending, "Return sends this form, and its button has no name.")
-      }
-      let button = ScreenControl(id: (screen.controls.map(\.id).max() ?? 0) + 1, kind: .button, label: name)
-      pressed = serious(
-        .click(button.id), on: ScreenState(app: screen.app, window: screen.window, lines: screen.lines + [.control(button)]),
-        goal: goal)
-    }
-    switch step {
-    case .type(let id, _, true): screen.control(id).map(press)
-    case .press(.enter): screen.controls.first(where: \.isFocused).map(press)
-    default: break
-    }
-    if let pressed { return pressed }
+    if let pressed = pressedByReturn(step, on: screen, goal: goal) { return pressed }
     switch step {
     case .click(let id):
       guard let control = screen.control(id), !control.acceptsText else { return nil }

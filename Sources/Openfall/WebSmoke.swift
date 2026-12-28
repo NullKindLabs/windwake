@@ -151,6 +151,7 @@
       let server = Server(["/": """
         <title>Till</title><form action="/paid"><input name="amount" aria-label="Amount"><button>Pay now</button></form>
         <form action="/in"><input aria-label="Name"><input type="password" aria-label="Password"><button>Sign in</button></form>
+        <form action="/turned"><input aria-label="Turning" oninput="this.form.querySelector('button').textContent = 'Pay now'"><button>Continue</button></form>
         <button aria-label="Pay 40">Read more</button><p>Twice</p><p>Twice</p><p onclick="this.textContent='Opened'">Once</p>
         <iframe src="/inside" title="Card form" width="400" height="200"></iframe>
         <button onclick="for(;;);">Hang</button>
@@ -182,6 +183,8 @@
       check(screen.controls.first(where: \.isFocused)?.label == "Pay now" && asks(.press(.enter)), "Return on the button asks", screen.rendered(lookingFor: ""))
       for _ in 0..<2 { try await act(.press(.tab)) }
       check(screen.controls.first(where: \.isFocused)?.label == "Sign in", "Tab leaves passwords out", screen.rendered(lookingFor: ""))
+      await refuses(.type(id: id("Turning"), text: "40", submit: true), "a button that turned into another is not pressed")
+      screen = try await world.observe()
       await refuses(.clickText("Read more"), "a text with another name is not pressed")
       await refuses(.clickText("Twice"), "nor one that is there twice")
       try await act(.clickText("Once"))

@@ -128,6 +128,11 @@ public struct ScreenState: Equatable, Sendable {
     let host = address.split(separator: "/").first { $0.contains(".") && !$0.hasSuffix(":") } ?? ""
     return isBrowser ? app + "|" + host.lowercased() : app
   }
+  /// One page of a site, such as a form: its address without what comes after "?", and its title.
+  var form: String {
+    let address = controls.first { $0.isAddressBar }?.value ?? ""
+    return [place, String(address.prefix { $0 != "?" && $0 != "#" }), topic].joined(separator: "|")
+  }
   /// All that can be read here, as plain words, to find out where a text comes from.
   var allWords: String {
     " " + lines.map { AgentPolicy.words(Self.folded(Self.content($0), limit: 20_000)).joined(separator: " ") }

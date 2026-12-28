@@ -131,6 +131,10 @@ import Foundation
     let tool = order(#"{"do":"make","name":"Tip calculator","text":"adds a tip and splits the bill"}"#)
     expect(tool?.start == .tool("Tip calculator") && tool!.isFrom("make me a tip calculator"), "it can reach nothing")
     expect(!tool!.isFrom("what does this page say"), "but the user must want one")
+    let weather = KeptOrder(start: .tool("Paris weather"), request: "x")
+    expect(!weather.isFrom("show Paris weather") && weather.isFrom("make me an app for the weather in Paris"))
+    func soonFrom(_ goal: String) -> Bool { timed("2099-01-01 09:00").isFrom(goal) }
+    expect(soonFrom("at five open Mail") && soonFrom("open Mail in 20 minutes") && soonFrom("open Mail at 17:30") && !soonFrom("open Mail"))
     expect(order(#"{"do":"background"}"#) == nil && order(#"{"do":"make","text":"x"}"#) == nil)
     let several = try AgentPrompt.parsePlan(
       #"{"steps":[{"do":"open","app":"Mail"},{"do":"later","in":5,"text":"close Mail"}]}"#)
@@ -161,6 +165,16 @@ import Foundation
       .control(ScreenControl(id: 4, kind: .button, label: "Send")),
     ])
     expect(AgentPolicy.outgoing(.click(2), on: two) == "short one" && AgentPolicy.outgoing(.click(4), on: two)?.hasPrefix("a much") == true)
+    // Buttons on top of their texts, and two texts for one button.
+    func lines(_ parts: [(ScreenControl.Kind, String, String)]) -> ScreenState {
+      ScreenState(app: "Chat", window: "", lines: parts.enumerated().map {
+        .control(ScreenControl(id: $0.offset + 1, kind: $0.element.0, label: $0.element.1, value: $0.element.2))
+      })
+    }
+    let above = lines([(.button, "Send", ""), (.area, "Reply", "the first"), (.button, "Send", ""), (.area, "Reply", "the second")])
+    expect(AgentPolicy.outgoing(.click(3), on: above) == "the second" && AgentPolicy.outgoing(.click(1), on: above) == "the first")
+    let unsure = lines([(.area, "Reply", "thanks Sam"), (.area, "Reply", "something else"), (.button, "Send", "")])
+    expect(AgentPolicy.seriousReason(.click(3), on: unsure, goal: "send thanks Sam") != nil)
     expect(AgentPolicy.outgoing(.type(id: 1, text: " and more", submit: true), on: two) == "short one and more")
     let standing = Approvals(standing: [StandingApproval(app: "Chat", kind: .sending)])
     let verdict = AgentPolicy.decide(.click(2), on: screen(text), goal: goal, granted: ["Chat"], approvals: standing)
@@ -188,6 +202,9 @@ import Foundation
     let daily = #"{"do":"later","in":null,"at":"2099-01-01 09:00","every":"day","text":"open Mail"}"#
     let sly = try await run("open Mail", daily, answer: false)
     expect(sly.asked && sly.kept.isEmpty, "once does not mean every day")
+    let orders = daily.replacingOccurrences(of: "open Mail", with: "check order 123")
+    let number = try await run("check order 123", orders, answer: false)
+    expect(number.asked && number.kept.isEmpty, "a number is no time")
     for goal in ["open Mail every day at 9", "öffne jeden Tag um neun Mail, open Mail", "roz subah open Mail"] {
       let wanted = try await run(goal, daily)
       expect(!wanted.asked && wanted.kept.count == 1, goal)

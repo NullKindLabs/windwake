@@ -2423,8 +2423,10 @@ public enum AgentPrompt {
         }
 
         // Return right after typing is the same as typing with Return, and is judged like it.
+        // A form can change with what is typed, so what Return presses is what it presses now.
         let isSubmit = step == .press(.enter) && typed?.screen.app == visible.app
-        let judged = isSubmit ? typed! : step.judged(on: visible)
+        let pressesNow = isSubmit && AgentPolicy.pressedByReturn(step, on: visible, goal: context.policyUserWords) != nil
+        let judged = isSubmit && !pressesNow ? typed! : step.judged(on: visible)
         let lastTyped = typed
         if step != .wait { typed = nil }
         let effectFingerprint = AgentActionDeduplicator.effectFingerprint(
@@ -2457,7 +2459,7 @@ public enum AgentPrompt {
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
           continue
-        case .confirm(let reason) where typingAllowed.contains(judged.1.place + "|" + reason): break
+        case .confirm(let reason) where typingAllowed.contains(judged.1.form + "|" + reason): break
         case .confirm(let reason):
           requiredConfirmation = true
           let confirmedFingerprint = AgentActionDeduplicator.confirmedEffectFingerprint(
@@ -2523,7 +2525,7 @@ public enum AgentPrompt {
             }
             actual = held
             if offer?.approval.kind == .typing, AgentPolicy.holdsForForm(reason), !judged.1.place.hasSuffix("|") {
-              typingAllowed.insert(judged.1.place + "|" + reason)
+              typingAllowed.insert(judged.1.form + "|" + reason)
             }
           }
         }
