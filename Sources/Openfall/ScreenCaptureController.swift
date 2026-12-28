@@ -11,6 +11,7 @@ import OpenfallCore
 /// task-scoped live capture, optional local MP4 replay recording, consent preview, and teardown.
 @MainActor @Observable final class ScreenCaptureController: VisualCaptureHook {
   private static let policyKey = "windwake.capture.policy.v1"
+  private static let persistentConsentKey = "windwake.capture.persistentConsent.v1"
 
   var policy: CapturePolicy {
     didSet {
@@ -153,6 +154,7 @@ import OpenfallCore
 
   @ObservationIgnored let consentStore = VisualConsentStore()
   @ObservationIgnored let replayStore: ScreenReplayStore
+  @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored var currentSelection: () -> ModelSelection? = { nil }
   @ObservationIgnored var onStatusMessage: ((String) -> Void)?
   @ObservationIgnored var onConsentDismissed: ((UUID) -> Void)?
@@ -182,11 +184,20 @@ import OpenfallCore
     @ObservationIgnored private let pickerBridge = ContentSharingPickerBridge()
   #endif
 
-  init(replayStore: ScreenReplayStore = ScreenReplayStore()) {
+  init(
+    replayStore: ScreenReplayStore = ScreenReplayStore(),
+    defaults: UserDefaults = .standard
+  ) {
     self.replayStore = replayStore
-    self.policy = Self.loadPolicy()
+    self.defaults = defaults
+    self.policy = Self.loadPolicy(defaults: defaults)
     self.permissionGranted = ScreenCaptureService.preflightPermission()
     self.replays = replayStore.list()
+    if let restored = Self.loadPersistedPersistentConsent(policy: policy, defaults: defaults) {
+      consentStore.restorePersistentGrant(restored)
+    } else {
+      defaults.removeObject(forKey: Self.persistentConsentKey)
+    }
     refreshConsentSummary()
     refreshStatus()
     #if canImport(AppKit)
@@ -443,6 +454,106 @@ import OpenfallCore
 
   // MARK: Consent Management
 
+  /// Explicit, optional persistent grant for ONLY the selected user-approved, non-excluded apps
+  /// (or the explicitly approved display), scoped to the current provider/account/model/mode/target.
+  /// Revocable at any time; never implied or created implicitly.
+  @discardableResult
+  func grantConsentForPersistentApps(
+    approvedApps: [VisualApprovedApp],
+    approveCurrentDisplay: Bool = false
+  ) -> Bool {
+    guard let selection = pendingConsentSelection ?? currentSelection() else {
+      lastError = "Select a provider and vision-capable model before granting persistent visual consent."
+      return false
+    }
+    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else {
+      lastError = "The selected model does not advertise verified image input in the catalog."
+      return false
+    }
+    if let current = currentSelection(),
+      current.account != selection.account || current.provider != selection.provider
+        || current.modelID != selection.modelID
+    {
+      _ = expireConsentIfSelectionChanged(selection: selection)
+      lastError = "AI provider, account, or model changed. Review visual sharing again."
+      return false
+    }
+    if let frame = pendingPreviewFrame,
+      !isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: pendingConsentTaskID)
+    {
+      lastError = "This preview is no longer eligible for persistent approval. Capture a fresh preview."
+      clearPendingConsent(notifyDismissed: false)
+      return false
+    }
+    let result = grantPersistentVisualConsent(
+      selection: selection,
+      approvedApps: approvedApps,
+      approveCurrentDisplay: approveCurrentDisplay,
+      now: Date()
+    )
+    switch result {
+    case .granted:
+      let resolvedID = pendingConsentRequestID
+      pendingConsentReason = nil
+      pendingConsentRequestID = nil
+      showsConsentSheet = false
+      if let resolvedID {
+        _ = visualConsentPromptTracker.resolve(requestID: resolvedID, approved: true)
+      }
+      lastError = nil
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      refreshConsentSummary()
+      refreshStatus()
+      return true
+    case .rejected(let denial):
+      lastError = denial.localizedDescription
+      refreshConsentSummary()
+      return false
+    }
+  }
+
+  /// Removes a single approved app from the active persistent grant, invalidating in-flight
+  /// uploads and preserving narrower approvals for the remaining selected apps.
+  @discardableResult
+  func revokePersistentApp(_ app: VisualApprovedApp) -> Bool {
+    let removed = revokeApprovedPersistentApp(appName: app.appName, bundleID: app.bundleID)
+    if removed {
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      refreshConsentSummary()
+      refreshStatus()
+    }
+    return removed
+  }
+
+  /// Explicitly revokes the active persistent selected-app grant (other narrow consent scopes
+  /// are unaffected). Clears pending review and invalidates in-flight uploads immediately.
+  @discardableResult
+  func revokePersistentVisualConsent() -> Bool {
+    let revoked = consentStore.revokePersistent()
+    if revoked {
+      consentGeneration &+= 1
+      lastAuthorizedConsentGeneration = nil
+      lastAuthorizedStateGeneration = nil
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedConsumedOnce = false
+      lastAuthorizedOnceFrameID = nil
+      visualConsentPromptTracker.resetAll()
+      clearPendingConsent(notifyDismissed: true)
+      refreshConsentSummary()
+      refreshStatus()
+    }
+    return revoked
+  }
+
   var canGrantOnceForPendingFrame: Bool {
     guard let frame = pendingPreviewFrame else { return false }
     guard let selection = pendingConsentSelection ?? currentSelection() else { return false }
@@ -689,7 +800,23 @@ import OpenfallCore
   }
 
   private func refreshConsentSummary() {
-    consentSummary = consentStore.current()?.summary ?? "Remote visual upload off"
+    let current = consentStore.current()
+    consentSummary = current?.summary ?? "Remote visual upload off"
+    persistPersistentConsent(current)
+  }
+
+  /// Persists only explicit `.persistent` selected-app grants across launches; every other scope
+  /// remains ephemeral and any revocation/expiry removes the stored grant immediately.
+  private func persistPersistentConsent(_ record: VisualConsentRecord?) {
+    guard let record, record.isPersistentScoped else {
+      defaults.removeObject(forKey: Self.persistentConsentKey)
+      return
+    }
+    guard let data = try? JSONEncoder().encode(record) else {
+      defaults.removeObject(forKey: Self.persistentConsentKey)
+      return
+    }
+    defaults.set(data, forKey: Self.persistentConsentKey)
   }
 
   /// Invalidates in-flight authorization snapshots, pending prompts, and tracker state after a
@@ -1840,9 +1967,9 @@ import OpenfallCore
       guard let selection else {
         return .noteOnly("No model selected for visual capture; continuing with Accessibility only.")
       }
-      // If the user just approved the exact previewed frame (either one-time or task/provider
-      // consent from the preview sheet), send THAT previewed frame instead of discarding it
-      // or falling back to an unseen capture.
+      // If the user just approved the exact previewed frame (one-time, task, session, persistent,
+      // or legacy provider consent from the preview sheet), send THAT previewed frame instead of
+      // discarding it or falling back to an unseen capture.
       let expectedSource: CaptureFrameSource? = {
         switch policySnapshot.mode {
         case .live: .liveSample
@@ -1863,6 +1990,14 @@ import OpenfallCore
           targetScopeKey: pending.targetScopeKey,
           source: pending.source
         )
+        let matchesPersistentPending = consentStore.matchesPersistent(
+          selection: selection,
+          policy: policySnapshot,
+          appName: pending.targetAppName,
+          bundleID: pending.targetBundleID,
+          targetScopeKey: pending.targetScopeKey,
+          source: pending.source
+        )
         guard
           consentStore.matchesOnce(frame: pending, selection: selection, taskID: taskID)
             || consentStore.matchesTaskOrProvider(
@@ -1870,7 +2005,8 @@ import OpenfallCore
               taskID: taskID,
               targetScopeKey: pending.targetScopeKey
             )
-            || matchesSessionPending,
+            || matchesSessionPending
+            || matchesPersistentPending,
           LiveObservationRouter.isFrameEligible(
             pending,
             expectedSource: expectedSource,
@@ -2098,6 +2234,15 @@ import OpenfallCore
           taskID: taskID,
           targetScopeKey: frame.targetScopeKey
         ) else { return false }
+      case .persistent:
+        guard consentStore.matchesPersistent(
+          selection: selection,
+          policy: policy,
+          appName: frame.targetAppName,
+          bundleID: running.bundleID,
+          targetScopeKey: frame.targetScopeKey,
+          source: frame.source
+        ) else { return false }
       case .once:
         // A fresh active `.once` record here is never the one just consumed by authorize().
         return false
@@ -2292,10 +2437,20 @@ import OpenfallCore
     status = .armed(mode: policy.mode, target: policy.target.displayLabel)
   }
 
-  // MARK: Policy Persistence (consent is never restored silently across launches)
+  // MARK: Policy Persistence (only explicit revalidated persistent consent restores across launches)
 
-  private static func loadPolicy() -> CapturePolicy {
-    guard let data = UserDefaults.standard.data(forKey: policyKey),
+  private static func loadPersistedPersistentConsent(
+    policy: CapturePolicy,
+    defaults: UserDefaults
+  ) -> VisualConsentRecord? {
+    guard let data = defaults.data(forKey: persistentConsentKey),
+      let decoded = try? JSONDecoder().decode(VisualConsentRecord.self, from: data)
+    else { return nil }
+    return decoded.validatedForPersistedRestore(policy: policy)
+  }
+
+  private static func loadPolicy(defaults: UserDefaults) -> CapturePolicy {
+    guard let data = defaults.data(forKey: policyKey),
       let decoded = try? JSONDecoder().decode(CapturePolicy.self, from: data)
     else {
       return .accessibilityDefault
@@ -2305,6 +2460,6 @@ import OpenfallCore
 
   private func persistPolicy() {
     guard let data = try? JSONEncoder().encode(policy) else { return }
-    UserDefaults.standard.set(data, forKey: Self.policyKey)
+    defaults.set(data, forKey: Self.policyKey)
   }
 }

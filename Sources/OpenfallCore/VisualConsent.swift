@@ -202,6 +202,7 @@ public enum VisualConsentScopeKind: String, Equatable, Codable, Sendable {
   case task
   case session
   case provider
+  case persistent
 }
 
 public enum VisualSessionGrantResult: Equatable, Sendable {
@@ -251,6 +252,16 @@ public enum VisualConsentScope: Equatable, Codable, Sendable {
     provider: Provider,
     modelID: String
   )
+  /// Explicit, revocable persistent grant for only the selected user-approved apps (or an
+  /// explicitly approved display) scoped to one account, provider, model, observation mode,
+  /// and capture target selection. Persists across tasks and sessions, never created implicitly.
+  case persistent(
+    account: ProviderAccountRef,
+    provider: Provider,
+    modelID: String,
+    targetBinding: VisualSessionTargetBinding,
+    authorizedMode: ObservationMode
+  )
 }
 
 public struct VisualConsentRecord: Equatable, Codable, Sendable {
@@ -282,11 +293,17 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
     case .task: .task
     case .session: .session
     case .provider: .provider
+    case .persistent: .persistent
     }
   }
 
   public var isSessionScoped: Bool {
     if case .session = scope { return true }
+    return false
+  }
+
+  public var isPersistentScoped: Bool {
+    if case .persistent = scope { return true }
     return false
   }
 
@@ -296,8 +313,11 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
   }
 
   public var authorizedMode: ObservationMode? {
-    if case .session(_, _, _, _, _, let mode) = scope { return mode }
-    return nil
+    switch scope {
+    case .session(_, _, _, _, _, let mode): mode
+    case .persistent(_, _, _, _, let mode): mode
+    default: nil
+    }
   }
 
   public var account: ProviderAccountRef? {
@@ -307,6 +327,7 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
     case .task(_, let account, _, _, _): account
     case .session(_, let account, _, _, _, _): account
     case .provider(let account, _, _): account
+    case .persistent(let account, _, _, _, _): account
     }
   }
 
@@ -317,6 +338,7 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
     case .task(_, _, let provider, _, _): provider
     case .session(_, _, let provider, _, _, _): provider
     case .provider(_, let provider, _): provider
+    case .persistent(_, let provider, _, _, _): provider
     }
   }
 
@@ -327,6 +349,15 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
     case .task(_, _, _, let modelID, _): modelID
     case .session(_, _, _, let modelID, _, _): modelID
     case .provider(_, _, let modelID): modelID
+    case .persistent(_, _, let modelID, _, _): modelID
+    }
+  }
+
+  public var targetBinding: VisualSessionTargetBinding? {
+    switch scope {
+    case .session(_, _, _, _, let binding, _): binding
+    case .persistent(_, _, _, let binding, _): binding
+    default: nil
     }
   }
 
@@ -336,11 +367,11 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
   }
 
   public var approvedDisplayScopeKeys: Set<String> {
-    sessionTargetBinding?.approvedDisplayScopeKeys ?? []
+    targetBinding?.approvedDisplayScopeKeys ?? []
   }
 
   public var approvedApps: [VisualApprovedApp] {
-    guard case .session(_, _, _, _, let binding, _) = scope else { return [] }
+    guard let binding = targetBinding else { return [] }
     return binding.approvedApps.sorted {
       let lhs = "\($0.normalizedAppName)|\($0.bundleID ?? "")"
       let rhs = "\($1.normalizedAppName)|\($1.bundleID ?? "")"
@@ -380,7 +411,51 @@ public struct VisualConsentRecord: Equatable, Codable, Sendable {
       return "Session sharing · \(scopeLabel) (\(mode.shortLabel) → \(provider.shortName) · \(modelID))"
     case .provider(_, let provider, let modelID):
       return "Allowed across tasks for \(provider.shortName) · \(modelID)"
+    case .persistent(_, let provider, let modelID, let binding, let mode):
+      let scopeLabel: String
+      if !binding.approvedDisplayScopeKeys.isEmpty && binding.approvedApps.isEmpty {
+        scopeLabel = "selected display"
+      } else {
+        let names = binding.sortedAppNames
+        if names.count <= 2 {
+          scopeLabel = names.joined(separator: ", ")
+        } else {
+          scopeLabel = "\(names.prefix(2).joined(separator: ", ")) +\(names.count - 2)"
+        }
+      }
+      return "Persistent sharing · \(scopeLabel) (\(mode.shortLabel) → \(provider.shortName) · \(modelID))"
     }
+  }
+
+  /// Revalidates a decoded persistent grant before restoring it across launches.
+  /// Fails closed unless the observation mode and target selection still match the current
+  /// policy and at least one approved app/display remains non-excluded.
+  public func validatedForPersistedRestore(policy: CapturePolicy) -> VisualConsentRecord? {
+    guard case .persistent(let account, let provider, let modelID, let binding, let authorizedMode) = scope,
+      policy.mode.usesScreenCapture,
+      authorizedMode == policy.mode,
+      binding.policyTargetScopeKey == policy.target.scopeKey
+    else { return nil }
+    let remainingApps = binding.approvedApps.filter { !$0.isExcluded(by: policy.exclusions) }
+    let remainingDisplays = binding.approvedDisplayScopeKeys.filter { $0 == policy.target.scopeKey }
+    let prunedBinding = VisualSessionTargetBinding(
+      policyTargetScopeKey: binding.policyTargetScopeKey,
+      approvedApps: remainingApps,
+      approvedDisplayScopeKeys: remainingDisplays
+    )
+    guard !prunedBinding.isEmpty else { return nil }
+    if prunedBinding == binding { return self }
+    return VisualConsentRecord(
+      scope: .persistent(
+        account: account,
+        provider: provider,
+        modelID: modelID,
+        targetBinding: prunedBinding,
+        authorizedMode: authorizedMode
+      ),
+      grantedAt: grantedAt,
+      disclosureVersion: disclosureVersion
+    )
   }
 }
 
@@ -494,25 +569,28 @@ public final class VisualConsentStore: @unchecked Sendable {
     notify(callbacks, record: newRecord, reason: nil)
   }
 
-  /// Grants explicit scoped upload consent across user-approved, non-excluded apps within one active session.
-  /// Always rejects Accessibility mode, non-vision/unverified models, empty approved sets, and excluded apps.
-  @discardableResult
-  public func grantForSession(
-    sessionID: UUID,
+  private struct ValidatedTargetBinding {
+    let binding: VisualSessionTargetBinding
+    let accepted: [VisualApprovedApp]
+    let rejected: [VisualApprovedApp]
+  }
+
+  /// Shared explicit grant validation for scoped session and persistent selected-app grants.
+  private static func validateTargetBinding(
     selection: ModelSelection,
     policy: CapturePolicy,
     approvedApps: [VisualApprovedApp],
-    approvedDisplayScopeKeys: Set<String> = [],
-    now: Date = Date()
-  ) -> VisualSessionGrantResult {
+    approvedDisplayScopeKeys: Set<String>,
+    scopeLabel: String
+  ) -> Result<ValidatedTargetBinding, VisualUploadDenial> {
     guard policy.mode.usesScreenCapture else {
-      return .rejected(.accessibilityMode)
+      return .failure(.accessibilityMode)
     }
     guard selection.model.isVerified else {
-      return .rejected(.visionCapabilityUnverified(selection.modelID))
+      return .failure(.visionCapabilityUnverified(selection.modelID))
     }
     guard selection.model.capabilities.supportsImageInput else {
-      return .rejected(.visionModelUnavailable(selection.modelID))
+      return .failure(.visionModelUnavailable(selection.modelID))
     }
 
     var accepted: [VisualApprovedApp] = []
@@ -539,31 +617,31 @@ public final class VisualConsentStore: @unchecked Sendable {
     }()
 
     // Fixed window/application targets authorize only the pinned app for that target. Other
-    // supplied apps are not approved into the session binding (they could never match the pinned
-    // target scope anyway), so removing the pinned app expires the session cleanly.
+    // supplied apps are not approved into the binding (they could never match the pinned
+    // target scope anyway), so removing the pinned app expires the grant cleanly.
     switch policy.target {
     case .window(_, let pinnedName, let pinnedBundle, _):
       if accepted.isEmpty {
         if !rejected.isEmpty {
-          return .rejected(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
+          return .failure(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
         }
-        return .rejected(.consentRequired("Select the target app to approve for session visual upload."))
+        return .failure(.consentRequired("Select the target app to approve for \(scopeLabel) visual upload."))
       }
       let pinned = accepted.filter { $0.matches(appName: pinnedName, bundleID: pinnedBundle) }
       guard !pinned.isEmpty else {
-        return .rejected(.unapprovedTarget(pinnedName))
+        return .failure(.unapprovedTarget(pinnedName))
       }
       accepted = pinned
     case .application(let pinnedBundle, let pinnedName):
       if accepted.isEmpty {
         if !rejected.isEmpty {
-          return .rejected(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
+          return .failure(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
         }
-        return .rejected(.consentRequired("Select the target app to approve for session visual upload."))
+        return .failure(.consentRequired("Select the target app to approve for \(scopeLabel) visual upload."))
       }
       let pinned = accepted.filter { $0.matches(appName: pinnedName, bundleID: pinnedBundle) }
       guard !pinned.isEmpty else {
-        return .rejected(.unapprovedTarget(pinnedName))
+        return .failure(.unapprovedTarget(pinnedName))
       }
       accepted = pinned
     case .frontTaskWindow, .display:
@@ -578,27 +656,55 @@ public final class VisualConsentStore: @unchecked Sendable {
 
     if case .display = policy.target {
       guard !binding.approvedDisplayScopeKeys.isEmpty else {
-        return .rejected(
+        return .failure(
           .consentRequired(
-            "Explicitly approve the selected display scope before enabling session upload."
+            "Explicitly approve the selected display scope before enabling \(scopeLabel) upload."
           ))
       }
     } else if binding.approvedApps.isEmpty {
       if !rejected.isEmpty {
-        return .rejected(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
+        return .failure(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
       }
-      return .rejected(
+      return .failure(
         .consentRequired(
-          "Select at least one non-excluded app to approve for session visual upload."
+          "Select at least one non-excluded app to approve for \(scopeLabel) visual upload."
         ))
     } else if case .application(let pinnedBundleID, let pinnedAppName) = policy.target {
       guard binding.approvedApps.contains(where: { $0.matches(appName: pinnedAppName, bundleID: pinnedBundleID) }) else {
-        return .rejected(.unapprovedTarget(pinnedAppName))
+        return .failure(.unapprovedTarget(pinnedAppName))
       }
     } else if case .window(_, let pinnedAppName, let pinnedBundleID, _) = policy.target {
       guard binding.approvedApps.contains(where: { $0.matches(appName: pinnedAppName, bundleID: pinnedBundleID) }) else {
-        return .rejected(.unapprovedTarget(pinnedAppName))
+        return .failure(.unapprovedTarget(pinnedAppName))
       }
+    }
+
+    return .success(ValidatedTargetBinding(binding: binding, accepted: accepted, rejected: rejected))
+  }
+
+  /// Grants explicit scoped upload consent across user-approved, non-excluded apps within one active session.
+  /// Always rejects Accessibility mode, non-vision/unverified models, empty approved sets, and excluded apps.
+  @discardableResult
+  public func grantForSession(
+    sessionID: UUID,
+    selection: ModelSelection,
+    policy: CapturePolicy,
+    approvedApps: [VisualApprovedApp],
+    approvedDisplayScopeKeys: Set<String> = [],
+    now: Date = Date()
+  ) -> VisualSessionGrantResult {
+    let validated: ValidatedTargetBinding
+    switch Self.validateTargetBinding(
+      selection: selection,
+      policy: policy,
+      approvedApps: approvedApps,
+      approvedDisplayScopeKeys: approvedDisplayScopeKeys,
+      scopeLabel: "session"
+    ) {
+    case .failure(let denial):
+      return .rejected(denial)
+    case .success(let value):
+      validated = value
     }
 
     let newRecord = VisualConsentRecord(
@@ -607,7 +713,7 @@ public final class VisualConsentStore: @unchecked Sendable {
         account: selection.account,
         provider: selection.provider,
         modelID: selection.modelID,
-        targetBinding: binding,
+        targetBinding: validated.binding,
         authorizedMode: policy.mode
       ),
       grantedAt: now
@@ -619,7 +725,52 @@ public final class VisualConsentStore: @unchecked Sendable {
       return Array(observers.values)
     }
     notify(callbacks, record: newRecord, reason: nil)
-    return .granted(record: newRecord, acceptedApps: accepted, rejectedExcludedApps: rejected)
+    return .granted(record: newRecord, acceptedApps: validated.accepted, rejectedExcludedApps: validated.rejected)
+  }
+
+  /// Grants an explicit, revocable persistent visual consent for ONLY the selected user-approved,
+  /// non-excluded apps (or an explicitly approved display), scoped to the exact account, provider,
+  /// model, observation mode, and capture target selection. Never implied or created implicitly.
+  @discardableResult
+  public func grantForPersistent(
+    selection: ModelSelection,
+    policy: CapturePolicy,
+    approvedApps: [VisualApprovedApp],
+    approvedDisplayScopeKeys: Set<String> = [],
+    now: Date = Date()
+  ) -> VisualSessionGrantResult {
+    let validated: ValidatedTargetBinding
+    switch Self.validateTargetBinding(
+      selection: selection,
+      policy: policy,
+      approvedApps: approvedApps,
+      approvedDisplayScopeKeys: approvedDisplayScopeKeys,
+      scopeLabel: "persistent"
+    ) {
+    case .failure(let denial):
+      return .rejected(denial)
+    case .success(let value):
+      validated = value
+    }
+
+    let newRecord = VisualConsentRecord(
+      scope: .persistent(
+        account: selection.account,
+        provider: selection.provider,
+        modelID: selection.modelID,
+        targetBinding: validated.binding,
+        authorizedMode: policy.mode
+      ),
+      grantedAt: now
+    )
+    let callbacks: [Observer] = lock.withLock {
+      record = newRecord
+      lastExpiration = nil
+      stateRevision &+= 1
+      return Array(observers.values)
+    }
+    notify(callbacks, record: newRecord, reason: nil)
+    return .granted(record: newRecord, acceptedApps: validated.accepted, rejectedExcludedApps: validated.rejected)
   }
 
   /// Explicitly adds newly user-approved, non-excluded apps to an already active matching `.session` grant.
@@ -729,6 +880,204 @@ public final class VisualConsentStore: @unchecked Sendable {
     }
     notify(result.callbacks, record: result.record, reason: nil)
     return .granted(record: result.record, acceptedApps: accepted, rejectedExcludedApps: rejected)
+  }
+
+  /// Explicitly adds newly user-approved, non-excluded apps to an active persistent selected-app
+  /// grant for the same account/provider/model/mode/target. Never creates consent implicitly,
+  /// never expands fixed window/application/display targets, and never weakens bundle-ID pins.
+  @discardableResult
+  public func approveAppsInPersistent(
+    selection: ModelSelection,
+    policy: CapturePolicy,
+    additionalApps: [VisualApprovedApp],
+    now: Date = Date()
+  ) -> VisualSessionGrantResult {
+    guard policy.mode.usesScreenCapture else {
+      return .rejected(.accessibilityMode)
+    }
+    guard selection.model.isVerified else {
+      return .rejected(.visionCapabilityUnverified(selection.modelID))
+    }
+    guard selection.model.capabilities.supportsImageInput else {
+      return .rejected(.visionModelUnavailable(selection.modelID))
+    }
+
+    var accepted: [VisualApprovedApp] = []
+    var rejected: [VisualApprovedApp] = []
+    var seenKeys = Set<String>()
+    for app in additionalApps {
+      guard !app.normalizedAppName.isEmpty else { continue }
+      let dedupeKey = "\(app.normalizedAppName)|\(app.bundleID ?? "")"
+      guard seenKeys.insert(dedupeKey).inserted else { continue }
+      if app.isExcluded(by: policy.exclusions) {
+        rejected.append(app)
+      } else {
+        accepted.append(app)
+      }
+    }
+    guard !accepted.isEmpty else {
+      if !rejected.isEmpty {
+        return .rejected(.excludedTarget(rejected.map(\.appName).joined(separator: ", ")))
+      }
+      return .rejected(
+        .consentRequired("Select at least one non-excluded app to add to persistent sharing.")
+      )
+    }
+
+    let result: (record: VisualConsentRecord, callbacks: [Observer])? = lock.withLock {
+      guard
+        case .persistent(
+          let existingAccount,
+          let existingProvider,
+          let existingModelID,
+          let existingBinding,
+          let existingMode
+        ) = record?.scope,
+        existingAccount == selection.account,
+        existingProvider == selection.provider,
+        existingModelID == selection.modelID,
+        existingMode == policy.mode,
+        existingBinding.policyTargetScopeKey == policy.target.scopeKey,
+        existingBinding.allowsFrontTaskWindowSwitching
+      else {
+        return nil
+      }
+      var mergedApps = existingBinding.approvedApps
+      for candidate in accepted {
+        let sameName = mergedApps.filter { $0.normalizedAppName == candidate.normalizedAppName }
+        if let candidateBundle = candidate.bundleID, !candidateBundle.isEmpty {
+          if sameName.contains(where: { $0.bundleID == candidateBundle }) { continue }
+          for unpinned in sameName where unpinned.bundleID == nil {
+            mergedApps.remove(unpinned)
+          }
+          mergedApps.insert(candidate)
+        } else {
+          if !sameName.isEmpty { continue }
+          mergedApps.insert(candidate)
+        }
+      }
+      let merged = VisualSessionTargetBinding(
+        policyTargetScopeKey: existingBinding.policyTargetScopeKey,
+        approvedApps: mergedApps,
+        approvedDisplayScopeKeys: existingBinding.approvedDisplayScopeKeys
+      )
+      let updated = VisualConsentRecord(
+        scope: .persistent(
+          account: existingAccount,
+          provider: existingProvider,
+          modelID: existingModelID,
+          targetBinding: merged,
+          authorizedMode: existingMode
+        ),
+        grantedAt: now
+      )
+      record = updated
+      lastExpiration = nil
+      stateRevision &+= 1
+      return (updated, Array(observers.values))
+    }
+
+    guard let result else {
+      return .rejected(
+        .consentRequired(
+          "No matching active front-window persistent consent exists to expand. Approve persistent sharing again."
+        ))
+    }
+    notify(result.callbacks, record: result.record, reason: nil)
+    return .granted(record: result.record, acceptedApps: accepted, rejectedExcludedApps: rejected)
+  }
+
+  /// Removes a single approved app from the active persistent selected-app grant.
+  /// Expires the entire persistent consent immediately if no approved apps or display scopes remain.
+  @discardableResult
+  public func revokeAppFromPersistent(
+    appName: String,
+    bundleID: String? = nil
+  ) -> Bool {
+    let targetName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let targetBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let update: (newRecord: VisualConsentRecord?, reason: VisualConsentExpirationReason?, callbacks: [Observer])? = lock.withLock {
+      guard
+        case .persistent(
+          let existingAccount,
+          let existingProvider,
+          let existingModelID,
+          let existingBinding,
+          let existingMode
+        ) = record?.scope
+      else {
+        return nil
+      }
+      let remaining = existingBinding.approvedApps.filter { entry in
+        if entry.normalizedAppName != targetName { return true }
+        if let targetBundle, !targetBundle.isEmpty, let entryBundle = entry.bundleID {
+          return entryBundle != targetBundle
+        }
+        return false
+      }
+      guard remaining.count != existingBinding.approvedApps.count else { return nil }
+      if remaining.isEmpty && existingBinding.approvedDisplayScopeKeys.isEmpty {
+        record = nil
+        lastExpiration = .lastApprovedAppRemoved
+        stateRevision &+= 1
+        return (nil, .lastApprovedAppRemoved, Array(observers.values))
+      }
+      let merged = VisualSessionTargetBinding(
+        policyTargetScopeKey: existingBinding.policyTargetScopeKey,
+        approvedApps: remaining,
+        approvedDisplayScopeKeys: existingBinding.approvedDisplayScopeKeys
+      )
+      let updated = VisualConsentRecord(
+        scope: .persistent(
+          account: existingAccount,
+          provider: existingProvider,
+          modelID: existingModelID,
+          targetBinding: merged,
+          authorizedMode: existingMode
+        ),
+        grantedAt: record?.grantedAt ?? Date(),
+        disclosureVersion: record?.disclosureVersion ?? VisualConsentRecord.currentDisclosureVersion
+      )
+      record = updated
+      lastExpiration = nil
+      stateRevision &+= 1
+      return (updated, nil, Array(observers.values))
+    }
+    guard let update else { return false }
+    notify(update.callbacks, record: update.newRecord, reason: update.reason)
+    return true
+  }
+
+  /// Permanently revokes only the active persistent selected-app grant (preserving `.session`,
+  /// `.task`, `.once`, and legacy `.provider` consent). Returns false when none was active.
+  @discardableResult
+  public func revokePersistent(reason: VisualConsentExpirationReason = .revokedByUser) -> Bool {
+    let callbacks: [Observer]? = lock.withLock {
+      guard case .persistent = record?.scope else { return nil }
+      record = nil
+      lastExpiration = reason
+      stateRevision &+= 1
+      return Array(observers.values)
+    }
+    guard let callbacks else { return false }
+    notify(callbacks, record: nil, reason: reason)
+    return true
+  }
+
+  /// Restores an explicitly persisted persistent selected-app grant (for example after an app
+  /// relaunch) after its caller has revalidated policy/exclusions/mode/target with
+  /// `validatedForPersistedRestore(policy:)`. Rejects non-persistent records.
+  @discardableResult
+  public func restorePersistentGrant(_ persisted: VisualConsentRecord) -> Bool {
+    guard persisted.isPersistentScoped else { return false }
+    let callbacks: [Observer] = lock.withLock {
+      record = persisted
+      lastExpiration = nil
+      stateRevision &+= 1
+      return Array(observers.values)
+    }
+    notify(callbacks, record: persisted, reason: nil)
+    return true
   }
 
   /// Removes a single approved app from the active `.session` grant.
@@ -909,8 +1258,9 @@ public final class VisualConsentStore: @unchecked Sendable {
     }
   }
 
-  /// Permanently expires active `.once`, `.task`, `.session`, and (by default) `.provider` consent
-  /// when the selected provider, account, or model changes so switching back later cannot silently resurrect consent.
+  /// Permanently expires active `.once`, `.task`, `.session`, and (by default) `.provider`/`.persistent`
+  /// consent when the selected provider, account, or model changes so switching back later cannot
+  /// silently resurrect consent.
   @discardableResult
   public func expireIfSelectionChanged(
     to selection: ModelSelection?,
@@ -921,7 +1271,8 @@ public final class VisualConsentStore: @unchecked Sendable {
       switch current.scope {
       case .none:
         return nil
-      case .provider(let account, let provider, let modelID):
+      case .provider(let account, let provider, let modelID),
+        .persistent(let account, let provider, let modelID, _, _):
         guard includeProvider else { return nil }
         guard let selection else {
           record = nil
@@ -1025,6 +1376,52 @@ public final class VisualConsentStore: @unchecked Sendable {
           }
         }
         return nil
+      case .persistent(let account, let provider, let modelID, let binding, let authorizedMode):
+        if policy.mode != authorizedMode {
+          record = nil
+          lastExpiration = .modeChanged
+          stateRevision &+= 1
+          return (nil, .modeChanged, Array(observers.values))
+        }
+        if policy.target.scopeKey != binding.policyTargetScopeKey {
+          record = nil
+          lastExpiration = .targetChanged
+          stateRevision &+= 1
+          return (nil, .targetChanged, Array(observers.values))
+        }
+        // Immediately prune any app the user just added to exclusions; expire if none remain.
+        if !binding.approvedApps.isEmpty {
+          let remaining = binding.approvedApps.filter { !$0.isExcluded(by: policy.exclusions) }
+          if remaining.count != binding.approvedApps.count {
+            if remaining.isEmpty && binding.approvedDisplayScopeKeys.isEmpty {
+              record = nil
+              lastExpiration = .lastApprovedAppRemoved
+              stateRevision &+= 1
+              return (nil, .lastApprovedAppRemoved, Array(observers.values))
+            }
+            let prunedBinding = VisualSessionTargetBinding(
+              policyTargetScopeKey: binding.policyTargetScopeKey,
+              approvedApps: remaining,
+              approvedDisplayScopeKeys: binding.approvedDisplayScopeKeys
+            )
+            let updated = VisualConsentRecord(
+              scope: .persistent(
+                account: account,
+                provider: provider,
+                modelID: modelID,
+                targetBinding: prunedBinding,
+                authorizedMode: authorizedMode
+              ),
+              grantedAt: current.grantedAt,
+              disclosureVersion: current.disclosureVersion
+            )
+            record = updated
+            lastExpiration = nil
+            stateRevision &+= 1
+            return (updated, nil, Array(observers.values))
+          }
+        }
+        return nil
       case .task(_, _, _, _, let targetScopeKey):
         if policy.target != .frontTaskWindow && policy.target.scopeKey != targetScopeKey {
           record = nil
@@ -1050,13 +1447,13 @@ public final class VisualConsentStore: @unchecked Sendable {
     return true
   }
 
-  /// Permanently expires task/session-scoped consent when observation mode changes.
-  /// Preserves an explicit `.provider` opt-in (which is scoped by provider/account/model, not mode).
+  /// Permanently expires task/session/persistent-scoped consent when observation mode changes.
+  /// Preserves an explicit legacy `.provider` opt-in (scoped by provider/account/model, not mode).
   @discardableResult
   public func expireForModeChange() -> Bool {
     let callbacks: [Observer]? = lock.withLock {
       switch record?.scope {
-      case .once, .task, .session:
+      case .once, .task, .session, .persistent:
         record = nil
         lastExpiration = .modeChanged
         stateRevision &+= 1
@@ -1070,13 +1467,13 @@ public final class VisualConsentStore: @unchecked Sendable {
     return true
   }
 
-  /// Permanently expires task/session-scoped consent when capture target selection changes.
-  /// Preserves an explicit `.provider` opt-in (still validated against target/exclusions by the upload gate).
+  /// Permanently expires task/session/persistent-scoped consent when capture target selection changes.
+  /// Preserves an explicit legacy `.provider` opt-in (still validated by the upload gate).
   @discardableResult
   public func expireForTargetChange() -> Bool {
     let callbacks: [Observer]? = lock.withLock {
       switch record?.scope {
-      case .once, .task, .session:
+      case .once, .task, .session, .persistent:
         record = nil
         lastExpiration = .targetChanged
         stateRevision &+= 1
@@ -1109,6 +1506,11 @@ public final class VisualConsentStore: @unchecked Sendable {
         stateRevision &+= 1
         return Array(observers.values)
       case .provider(let acct, _, _) where acct == account:
+        record = nil
+        lastExpiration = .accountDisconnected
+        stateRevision &+= 1
+        return Array(observers.values)
+      case .persistent(let acct, _, _, _, _) where acct == account:
         record = nil
         lastExpiration = .accountDisconnected
         stateRevision &+= 1
@@ -1208,8 +1610,51 @@ public final class VisualConsentStore: @unchecked Sendable {
     return targetBinding.matches(appName: appName, bundleID: bundleID, targetScopeKey: targetScopeKey)
   }
 
+  /// Non-consuming check whether an explicit persistent selected-app grant authorizes this exact
+  /// selection, observation mode, capture target, source type, app/display binding, and exclusion state.
+  public func matchesPersistent(
+    selection: ModelSelection,
+    policy: CapturePolicy,
+    appName: String,
+    bundleID: String?,
+    targetScopeKey: String,
+    source: CaptureFrameSource? = nil
+  ) -> Bool {
+    guard policy.mode.usesScreenCapture else { return false }
+    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else {
+      return false
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    guard
+      case .persistent(
+        let account,
+        let provider,
+        let modelID,
+        let targetBinding,
+        let authorizedMode
+      ) = record?.scope
+    else { return false }
+    guard account == selection.account,
+      provider == selection.provider,
+      modelID == selection.modelID,
+      authorizedMode == policy.mode,
+      targetBinding.policyTargetScopeKey == policy.target.scopeKey
+    else { return false }
+    if let source, !Self.source(source, isAllowedBy: authorizedMode) {
+      return false
+    }
+    if !targetScopeKey.hasPrefix("display:"),
+      policy.exclusions.isExcludedApplication(name: appName, bundleID: bundleID)
+    {
+      return false
+    }
+    return targetBinding.matches(appName: appName, bundleID: bundleID, targetScopeKey: targetScopeKey)
+  }
+
   /// Non-consuming check whether `.task` or `.provider` consent authorizes this selection/task/scope.
-  /// Intentionally returns `false` for `.session` so legacy callers without `sessionID`/app validation fail closed.
+  /// Intentionally returns `false` for `.session` and `.persistent` so legacy callers without
+  /// policy/app/session validation fail closed.
   public func matchesTaskOrProvider(
     selection: ModelSelection,
     taskID: UUID?,
@@ -1252,7 +1697,7 @@ public final class VisualConsentStore: @unchecked Sendable {
     return false
   }
 
-  /// Session-aware planning check supporting `.task`, `.provider`, `.session`, and exact `.once` previews.
+  /// Session-aware planning check supporting `.task`, `.provider`, `.session`, `.persistent`, and exact `.once` previews.
   public func matchesForSessionPlanning(
     selection: ModelSelection?,
     taskID: UUID?,
@@ -1270,6 +1715,16 @@ public final class VisualConsentStore: @unchecked Sendable {
     }
     if matchesSession(
       sessionID: sessionID,
+      selection: selection,
+      policy: policy,
+      appName: appName,
+      bundleID: bundleID,
+      targetScopeKey: targetScopeKey,
+      source: source
+    ) {
+      return true
+    }
+    if matchesPersistent(
       selection: selection,
       policy: policy,
       appName: appName,
@@ -1332,6 +1787,21 @@ public final class VisualConsentStore: @unchecked Sendable {
       guard case .session(let existingID, _, _, _, _, _) = record?.scope,
         existingID == expectedSessionID
       else { return nil }
+      record = nil
+      lastExpiration = reason
+      stateRevision &+= 1
+      return Array(observers.values)
+    }
+    if let callbacks {
+      notify(callbacks, record: nil, reason: reason)
+    }
+  }
+
+  /// Atomically expires the active persistent grant when gate verification detects
+  /// provider/account/model/mode/target drift.
+  func expirePersistentIfMatched(reason: VisualConsentExpirationReason) {
+    let callbacks: [Observer]? = lock.withLock {
+      guard case .persistent = record?.scope else { return nil }
       record = nil
       lastExpiration = reason
       stateRevision &+= 1
@@ -1735,6 +2205,62 @@ public enum VisualUploadGate {
         return .failure(
           .consentRequired("Visual consent was granted for a different account, provider, or model.")
         )
+      }
+    case .persistent(let account, let provider, let modelID, let targetBinding, let authorizedMode):
+      if provider != selection.provider {
+        consentStore.expirePersistentIfMatched(reason: .providerChanged)
+        return .failure(
+          .consentRequired(VisualConsentExpirationReason.providerChanged.message)
+        )
+      }
+      if account != selection.account {
+        consentStore.expirePersistentIfMatched(reason: .accountChanged)
+        return .failure(
+          .consentRequired(VisualConsentExpirationReason.accountChanged.message)
+        )
+      }
+      if modelID != selection.modelID {
+        consentStore.expirePersistentIfMatched(reason: .modelChanged)
+        return .failure(
+          .consentRequired(VisualConsentExpirationReason.modelChanged.message)
+        )
+      }
+      if policy.mode != authorizedMode {
+        consentStore.expirePersistentIfMatched(reason: .modeChanged)
+        return .failure(
+          .consentRequired(VisualConsentExpirationReason.modeChanged.message)
+        )
+      }
+      switch authorizedMode {
+      case .screenshot:
+        if frame.source != .still {
+          return .failure(
+            .consentRequired("Persistent consent covers still screenshots only; Live sampled frames require explicit Live approval.")
+          )
+        }
+      case .live:
+        if frame.source != .liveSample {
+          return .failure(
+            .consentRequired("Persistent consent covers Live sampled frames only; still frames require explicit approval.")
+          )
+        }
+      case .adaptive:
+        break
+      case .accessibility:
+        return .failure(.accessibilityMode)
+      }
+      if policy.target.scopeKey != targetBinding.policyTargetScopeKey {
+        consentStore.expirePersistentIfMatched(reason: .targetChanged)
+        return .failure(
+          .consentRequired(VisualConsentExpirationReason.targetChanged.message)
+        )
+      }
+      guard targetBinding.matches(
+        appName: frame.targetAppName,
+        bundleID: frame.targetBundleID,
+        targetScopeKey: frame.targetScopeKey
+      ) else {
+        return .failure(.unapprovedTarget(frame.targetAppName))
       }
     }
 

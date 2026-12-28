@@ -14,9 +14,20 @@ import OpenfallCore
     return record
   }
 
-  /// True whenever any remote visual upload consent (`.once`, `.task`, `.session`, or `.provider`) is active.
+  /// True whenever any remote visual upload consent (`.once`, `.task`, `.session`, `.provider`, or `.persistent`) is active.
   var hasActiveVisualConsent: Bool {
     activeVisualConsent != nil
+  }
+
+  /// Active explicit persistent selected-app grant, or nil for other scope kinds.
+  var activePersistentVisualConsent: VisualConsentRecord? {
+    guard let record = activeVisualConsent, record.isPersistentScoped else { return nil }
+    return record
+  }
+
+  /// True only while an explicit persistent selected-app grant is active.
+  var hasActivePersistentVisualConsent: Bool {
+    activePersistentVisualConsent != nil
   }
 
   /// True when the visible sharing pill should be displayed (active capture, active consent, or pending prompt).
@@ -132,6 +143,61 @@ import OpenfallCore
       dismissPendingPreview()
     }
     return expired
+  }
+
+  /// Explicitly grants an optional persistent selected-app grant scoped to the current
+  /// provider/account/model/observation mode/capture target. Only non-excluded checked apps
+  /// (or the explicitly approved display) are stored; never granted implicitly or by default.
+  @discardableResult
+  func grantPersistentVisualConsent(
+    selection: ModelSelection? = nil,
+    approvedApps: [VisualApprovedApp],
+    approveCurrentDisplay: Bool = false,
+    now: Date = Date()
+  ) -> VisualSessionGrantResult {
+    guard let resolved = selection ?? pendingConsentSelection ?? currentSelection() else {
+      return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
+    }
+    var displayScopes: Set<String> = []
+    if approveCurrentDisplay, case .display(let id, _, _, _) = policy.target {
+      displayScopes = ["display:\(id)"]
+    }
+    return consentStore.grantForPersistent(
+      selection: resolved,
+      policy: policy,
+      approvedApps: approvedApps,
+      approvedDisplayScopeKeys: displayScopes,
+      now: now
+    )
+  }
+
+  /// Explicitly adds user-approved, non-excluded apps to an active front-window persistent grant.
+  /// Never creates consent implicitly or widens account/provider/model/mode/target.
+  @discardableResult
+  func approveAppsForPersistentVisualSharing(
+    selection: ModelSelection? = nil,
+    additionalApps: [VisualApprovedApp],
+    now: Date = Date()
+  ) -> VisualSessionGrantResult {
+    guard let resolved = selection ?? pendingConsentSelection ?? currentSelection() else {
+      return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
+    }
+    return consentStore.approveAppsInPersistent(
+      selection: resolved,
+      policy: policy,
+      additionalApps: additionalApps,
+      now: now
+    )
+  }
+
+  /// Removes a single approved app from the active persistent selected-app grant.
+  @discardableResult
+  func revokeApprovedPersistentApp(appName: String, bundleID: String? = nil) -> Bool {
+    let removed = consentStore.revokeAppFromPersistent(appName: appName, bundleID: bundleID)
+    if removed && activeVisualConsent == nil {
+      dismissPendingPreview()
+    }
+    return removed
   }
 
   /// Explicitly grants scoped session image sharing for `approvedApps` (and/or the currently

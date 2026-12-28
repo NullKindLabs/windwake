@@ -335,6 +335,30 @@ public enum VisualPrivacyCopy {
   public static let providerScopeWarning =
     "Persists across tasks and sessions until revoked or the provider/account/model changes. Prefer “Allow for this session” or “Allow for this task” for temporary sharing."
 
+  public static let persistentScopeWarning =
+    "Persistent sharing grants only the checked apps, scoped to the current AI provider, account, model, observation mode, and capture target. It persists across tasks and sessions until you revoke it or any of those scopes change; excluded/sensitive apps stay blocked, local replay video is never uploaded, and audio is always off."
+
+  public static let persistentExpirationSummary =
+    "Persists across tasks and sessions for the selected apps only; expires when you revoke, switch provider/account/model/mode/target, add exclusions that remove all selected apps, or use Accessibility-only mode."
+
+  public static func persistentScopeExplanation(
+    approvedApps: [VisualApprovedApp],
+    selection: ModelSelection?,
+    mode: ObservationMode,
+    target: CaptureTargetSelection
+  ) -> String {
+    let targetSummary: String
+    switch target {
+    case .frontTaskWindow:
+      let names = approvedApps.map(\.appName).joined(separator: ", ")
+      targetSummary = names.isEmpty ? "no approved apps selected" : "approved apps (\(names))"
+    case .window, .application, .display:
+      targetSummary = target.displayLabel
+    }
+    let destination = selection?.sourceLabel ?? "selected vision model"
+    return "Persistently allows sending sampled still frames from \(targetSummary) to \(destination) in \(mode.title) mode for this capture target only. Excluded, sensitive, and unselected apps stay blocked; changing the provider, account, model, mode, or target expires the grant. You can revoke it or remove an app at any time. Local replay video stays on this Mac and is never uploaded; audio is always off."
+  }
+
   public static func sessionScopeExplanation(
     approvedApps: [VisualApprovedApp],
     selection: ModelSelection?,
@@ -393,7 +417,7 @@ public struct VisualSharingDescriptor: Equatable, Sendable {
     let destination = activeConsent?.destinationLabel
 
     let approvedAppsLabel: String? = {
-      guard let activeConsent, case .session(_, _, _, _, let binding, _) = activeConsent.scope else {
+      guard let activeConsent, let binding = activeConsent.targetBinding else {
         return nil
       }
       if !binding.approvedDisplayScopeKeys.isEmpty && binding.approvedApps.isEmpty {
@@ -470,6 +494,27 @@ public struct VisualSharingDescriptor: Equatable, Sendable {
           : "Allowed across tasks → \(provider.shortName) · \(modelID)"
         detail = isPaused ?? "Persistent opt-in for this account/provider/model. Exclusions and approvals still apply."
         expirationSummary = "Expires when you revoke, disconnect this account, or the provider/account/model changes."
+      case .persistent(_, let provider, let modelID, let binding, let mode):
+        symbol = isPaused != nil ? "pause.circle.fill" : (isRecording ? "record.circle.fill" : "pin.circle.fill")
+        let names = binding.sortedAppNames
+        let scopeShort: String
+        if names.isEmpty {
+          scopeShort = "Selected display"
+        } else if names.count <= 2 {
+          scopeShort = names.joined(separator: ", ")
+        } else {
+          scopeShort = "\(names.prefix(2).joined(separator: ", ")) +\(names.count - 2)"
+        }
+        shortLabel = isPaused != nil ? "Paused · Persistent" : "Sharing · Persistent (\(scopeShort))"
+        if isPaused != nil {
+          label = "Paused · Persistent (\(scopeShort)) → \(provider.shortName) · \(modelID)"
+        } else if isRecording {
+          label = "Sharing persistently · \(scopeShort) + Local MP4 → \(provider.shortName) · \(modelID)"
+        } else {
+          label = "Sharing persistently · \(scopeShort) (\(mode.shortLabel)) → \(provider.shortName) · \(modelID)"
+        }
+        detail = isPaused ?? "Selected apps only, scoped to this provider/account/model/mode/target. Local replay video is never uploaded; audio is off."
+        expirationSummary = VisualPrivacyCopy.persistentExpirationSummary
       }
     } else if hasPendingPrompt {
       symbol = "hand.raised.fill"

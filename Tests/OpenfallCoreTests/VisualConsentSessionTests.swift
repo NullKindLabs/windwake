@@ -2282,6 +2282,782 @@ struct VisualConsentSessionTests {
     expect(declaration.contains("init(\n    frame: CapturedFrame,"))
   }
 
+  func persistentGrantsAreExplicitSelectedAppScopedAndEnforceExclusions() {
+    let store = VisualConsentStore()
+    let selection = visionSelection()
+    let screenshot = CapturePolicy(mode: .screenshot)
+    let live = CapturePolicy(mode: .live)
+
+    // Accessibility, unverified/text-only models, empty sets, and excluded-only apps fail closed.
+    if case .rejected(.accessibilityMode) = store.grantForPersistent(
+      selection: selection, policy: .accessibilityDefault, approvedApps: [brave]
+    ) {} else { fatalError("Expected persistent accessibility rejection") }
+    let textOnly = visionSelection(modelID: "text-only", supportsImageInput: false)
+    if case .rejected(.visionModelUnavailable("text-only")) = store.grantForPersistent(
+      selection: textOnly, policy: screenshot, approvedApps: [brave]
+    ) {} else { fatalError("Expected persistent vision rejection") }
+    let unverified = visionSelection(modelID: "custom-p", isVerified: false, isCustom: true)
+    if case .rejected(.visionCapabilityUnverified("custom-p")) = store.grantForPersistent(
+      selection: unverified, policy: screenshot, approvedApps: [brave]
+    ) {} else { fatalError("Expected persistent unverified rejection") }
+    if case .rejected(.consentRequired) = store.grantForPersistent(
+      selection: selection, policy: screenshot, approvedApps: []
+    ) {} else { fatalError("Expected persistent empty rejection") }
+    if case .rejected(.excludedTarget) = store.grantForPersistent(
+      selection: selection, policy: screenshot, approvedApps: [onePassword]
+    ) {} else { fatalError("Expected persistent excluded rejection") }
+    expect(store.current() == nil)
+
+    // Explicit mixed selection accepts only non-excluded apps and reports excluded ones.
+    let observer = ObserverLog()
+    let token = store.addObserver { record, reason in observer.append(record, reason) }
+    let mixed = store.grantForPersistent(
+      selection: selection,
+      policy: screenshot,
+      approvedApps: [brave, onePassword, notes, brave]
+    )
+    guard case .granted(let record, let accepted, let rejected) = mixed else {
+      fatalError("Expected persistent mixed grant")
+    }
+    expect(Set(accepted) == Set([brave, notes]))
+    expect(rejected == [onePassword])
+    expect(record.isPersistentScoped)
+    expect(!record.isSessionScoped)
+    expect(record.scopeKind == .persistent)
+    expect(record.sessionID == nil)
+    expect(record.authorizedMode == .screenshot)
+    expect(record.approvedAppNames == ["Brave Browser", "Notes"])
+    expect(record.targetBinding?.policyTargetScopeKey == CaptureTargetSelection.frontTaskWindow.scopeKey)
+    expect(record.destinationLabel?.contains("OpenCode Go") == true)
+    expect(record.destinationLabel?.contains("vision-model") == true)
+    expect(record.summary.contains("Persistent sharing"))
+    expect(record.summary.contains("Brave Browser") && record.summary.contains("Notes"))
+    expect(observer.count == 1 && observer.last?.record == record && observer.last?.reason == nil)
+    store.removeObserver(token)
+
+    // Fixed application and window targets stay pinned to their exact app/scope.
+    let appPolicy = CapturePolicy(
+      mode: .screenshot,
+      target: .application(bundleID: "com.apple.Notes", appName: "Notes")
+    )
+    if case .rejected(.unapprovedTarget("Notes")) = store.grantForPersistent(
+      selection: selection, policy: appPolicy, approvedApps: [brave]
+    ) {} else { fatalError("Expected persistent fixed-app rejection") }
+    guard case .granted(let fixedAppRecord, let fixedAccepted, _) = store.grantForPersistent(
+      selection: selection, policy: appPolicy, approvedApps: [brave, notes]
+    ) else { fatalError("Expected persistent fixed-app grant") }
+    expect(fixedAccepted == [notes])
+    expect(fixedAppRecord.approvedApps == [notes])
+    expect(fixedAppRecord.targetBinding?.policyTargetScopeKey == appPolicy.target.scopeKey)
+
+    let windowTarget = CaptureTargetSelection.window(
+      windowID: 555, appName: "Notes", bundleID: "com.apple.Notes", title: "Draft"
+    )
+    let windowPolicy = CapturePolicy(mode: .screenshot, target: windowTarget)
+    guard case .granted(let fixedWindowRecord, _, _) = store.grantForPersistent(
+      selection: selection, policy: windowPolicy, approvedApps: [notes]
+    ) else { fatalError("Expected persistent fixed-window grant") }
+    expect(fixedWindowRecord.targetBinding?.policyTargetScopeKey == windowTarget.scopeKey)
+
+    // Display requires explicit matching approval.
+    let displayTarget = CaptureTargetSelection.display(displayID: 7, label: "Main", width: 100, height: 100)
+    let displayPolicy = CapturePolicy(mode: .screenshot, target: displayTarget)
+    if case .rejected(.consentRequired) = store.grantForPersistent(
+      selection: selection, policy: displayPolicy, approvedApps: []
+    ) {} else { fatalError("Expected persistent display consentRequired") }
+    if case .rejected(.consentRequired) = store.grantForPersistent(
+      selection: selection,
+      policy: displayPolicy,
+      approvedApps: [],
+      approvedDisplayScopeKeys: ["display:8"]
+    ) {} else { fatalError("Expected persistent mismatched display rejection") }
+    guard case .granted(let displayRecord, _, _) = store.grantForPersistent(
+      selection: selection,
+      policy: displayPolicy,
+      approvedApps: [],
+      approvedDisplayScopeKeys: ["display:7"]
+    ) else { fatalError("Expected persistent display grant") }
+    expect(displayRecord.approvedDisplayScopeKeys == ["display:7"])
+    expect(displayRecord.approvedApps.isEmpty)
+    expect(displayRecord.summary.contains("selected display"))
+
+    // Live persistent grant is bound to live mode and never upgrades from still approval.
+    guard case .granted(let liveRecord, _, _) = store.grantForPersistent(
+      selection: selection, policy: live, approvedApps: [brave]
+    ) else { fatalError("Expected persistent live grant") }
+    expect(liveRecord.authorizedMode == .live)
+    expect(store.matchesPersistent(
+      selection: selection,
+      policy: live,
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      targetScopeKey: "window:101:com.brave.browser",
+      source: .liveSample
+    ))
+    expect(!store.matchesPersistent(
+      selection: selection,
+      policy: live,
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      targetScopeKey: "window:101:com.brave.browser",
+      source: .still
+    ))
+    expect(!store.matchesPersistent(
+      selection: selection,
+      policy: screenshot,
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      targetScopeKey: "window:101:com.brave.browser",
+      source: .still
+    ))
+  }
+
+  func persistentGrantsAuthorizeSelectedAppsAndEnforcePrivacyBoundaries() {
+    let store = VisualConsentStore()
+    let selection = visionSelection()
+    let policy = CapturePolicy(mode: .screenshot)
+    let task1 = UUID()
+    let task2 = UUID()
+    let allowed: Set<String> = ["Brave Browser", "Notes", "Slack"]
+    guard case .granted = store.grantForPersistent(
+      selection: selection,
+      policy: policy,
+      approvedApps: [brave, notes]
+    ) else { fatalError("Expected persistent grant") }
+
+    let braveFrame = sampleFrame(
+      appName: "Brave Browser", bundleID: "com.brave.Browser", windowID: 101,
+      scopeKey: "window:101:com.brave.browser", taskID: task1
+    )
+    let notesFrame = sampleFrame(
+      appName: "Notes", bundleID: "com.apple.Notes", windowID: 202,
+      scopeKey: "window:202:com.apple.notes", taskID: task2
+    )
+    func authorize(
+      _ frame: CapturedFrame,
+      taskID: UUID?,
+      policy: CapturePolicy = policy,
+      selection: ModelSelection? = nil,
+      allowedApps: Set<String> = allowed
+    ) -> Result<AuthorizedVisualFrame, VisualUploadDenial> {
+      VisualUploadGate.authorize(
+        frame: frame,
+        policy: policy,
+        selection: selection ?? self.visionSelection(),
+        consentStore: store,
+        activeTaskID: taskID,
+        allowedTargetApps: allowedApps,
+        activeSessionID: nil
+      )
+    }
+
+    // Persistent selected apps authorize across tasks and without a session ID.
+    if case .success = authorize(braveFrame, taskID: task1) {} else {
+      fatalError("Expected persistent Brave authorization")
+    }
+    if case .success = authorize(notesFrame, taskID: task2) {} else {
+      fatalError("Expected persistent Notes authorization across task boundary")
+    }
+
+    // Unselected apps, sensitive context, and excluded apps remain blocked without losing the grant.
+    let slackFrame = sampleFrame(
+      appName: "Slack", bundleID: "com.tinyspeck.slackmacgap", windowID: 303,
+      scopeKey: "window:303:com.tinyspeck.slackmacgap", taskID: task1
+    )
+    if case .failure(.unapprovedTarget("Slack")) = authorize(slackFrame, taskID: task1) {} else {
+      fatalError("Expected unselected Slack denial")
+    }
+    if case .failure(.sensitiveContext) = authorize(sampleFrame(isSensitive: true, taskID: task1), taskID: task1) {} else {
+      fatalError("Expected sensitive frame denial with persistent grant")
+    }
+    let excludedFrame = sampleFrame(
+      appName: "1Password", bundleID: "com.1password.1password", windowID: 404,
+      scopeKey: "window:404:com.1password.1password", taskID: task1
+    )
+    if case .failure(.excludedTarget("1Password")) = authorize(
+      excludedFrame, taskID: task1, allowedApps: allowed.union(["1Password"])
+    ) {} else {
+      fatalError("Expected excluded app denial even with persistent grant")
+    }
+    expect(store.current()?.isPersistentScoped == true)
+
+    // Video and audio uploads remain hard-locked off under a persistent grant.
+    for forbiddenMIME in ["video/mp4", "audio/mpeg"] {
+      if case .failure(.videoUploadForbidden) = authorize(
+        sampleFrame(mimeType: forbiddenMIME, taskID: task1), taskID: task1
+      ) {} else { fatalError("Expected \(forbiddenMIME) upload denial") }
+    }
+    expect(store.current()?.isPersistentScoped == true)
+
+    // Source/mode mismatch is rejected without consuming or widening the grant.
+    if case .failure(.consentRequired) = authorize(
+      sampleFrame(source: .liveSample, taskID: task1), taskID: task1
+    ) {} else { fatalError("Expected live sample rejection for screenshot grant") }
+    expect(store.current()?.isPersistentScoped == true)
+
+    // Model drift fails closed and permanently expires the persistent grant.
+    let otherModel = visionSelection(modelID: "vision-other")
+    if case .failure(.consentRequired) = authorize(braveFrame, taskID: task1, selection: otherModel) {} else {
+      fatalError("Expected model drift denial")
+    }
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .modelChanged)
+
+    // Provider and account drift also expire with truthful reasons.
+    _ = store.grantForPersistent(selection: selection, policy: policy, approvedApps: [brave])
+    let otherProvider = visionSelection(provider: .chatGPT, modelID: "vision-gpt")
+    if case .failure(.consentRequired) = authorize(braveFrame, taskID: task1, selection: otherProvider) {} else {
+      fatalError("Expected provider drift denial")
+    }
+    expect(store.lastExpirationReason() == .providerChanged)
+    _ = store.grantForPersistent(selection: selection, policy: policy, approvedApps: [brave])
+    let otherAccount = visionSelection(accountID: "acct-other")
+    if case .failure(.consentRequired) = authorize(braveFrame, taskID: task1, selection: otherAccount) {} else {
+      fatalError("Expected account drift denial")
+    }
+    expect(store.lastExpirationReason() == .accountChanged)
+
+    // Mode drift expires the persistent grant.
+    let livePolicy = CapturePolicy(mode: .live)
+    _ = store.grantForPersistent(selection: selection, policy: policy, approvedApps: [brave])
+    if case .failure(.consentRequired) = authorize(braveFrame, taskID: task1, policy: livePolicy) {} else {
+      fatalError("Expected mode drift denial")
+    }
+    expect(store.lastExpirationReason() == .modeChanged)
+
+    // Target drift expires after the frame passes global target validation.
+    let notesTarget = CaptureTargetSelection.application(bundleID: "com.apple.Notes", appName: "Notes")
+    let notesPolicy = CapturePolicy(mode: .screenshot, target: notesTarget)
+    _ = store.grantForPersistent(selection: selection, policy: policy, approvedApps: [brave])
+    let notesAppFrame = sampleFrame(
+      appName: "Notes", bundleID: "com.apple.Notes", windowID: nil,
+      scopeKey: notesTarget.scopeKey, taskID: task1
+    )
+    if case .failure(.consentRequired) = authorize(notesAppFrame, taskID: task1, policy: notesPolicy, allowedApps: ["Notes"]) {} else {
+      fatalError("Expected target drift denial")
+    }
+    expect(store.lastExpirationReason() == .targetChanged)
+
+    // Fixed target grant authorizes only its exact scope; display requires exact approved display.
+    guard case .granted = store.grantForPersistent(
+      selection: selection, policy: notesPolicy, approvedApps: [notes]
+    ) else { fatalError("Expected persistent fixed-target grant") }
+    if case .success = authorize(notesAppFrame, taskID: task1, policy: notesPolicy, allowedApps: ["Notes"]) {} else {
+      fatalError("Expected fixed persistent target success")
+    }
+    let wrongWindowFrame = sampleFrame(
+      appName: "Notes", bundleID: "com.apple.Notes", windowID: 101,
+      scopeKey: "window:101:com.apple.notes", taskID: task1
+    )
+    if case .failure(.unapprovedTarget("Notes")) = authorize(
+      wrongWindowFrame, taskID: task1, policy: notesPolicy, allowedApps: ["Notes"]
+    ) {} else { fatalError("Expected fixed target mismatch rejection") }
+
+    let displayTarget = CaptureTargetSelection.display(displayID: 7, label: "Main", width: 100, height: 100)
+    let displayPolicy = CapturePolicy(mode: .screenshot, target: displayTarget)
+    guard case .granted = store.grantForPersistent(
+      selection: selection,
+      policy: displayPolicy,
+      approvedApps: [],
+      approvedDisplayScopeKeys: ["display:7"]
+    ) else { fatalError("Expected persistent display grant") }
+    let displayFrame = sampleFrame(
+      appName: "Display", bundleID: nil, windowID: nil, displayID: 7,
+      scopeKey: "display:7", taskID: task1
+    )
+    if case .success = authorize(displayFrame, taskID: task1, policy: displayPolicy, allowedApps: []) {} else {
+      fatalError("Expected approved display persistent success")
+    }
+    let wrongDisplayFrame = sampleFrame(
+      appName: "Display", bundleID: nil, windowID: nil, displayID: 8,
+      scopeKey: "display:7", taskID: task1
+    )
+    if case .failure(.unapprovedTarget("Display")) = authorize(
+      wrongDisplayFrame, taskID: task1, policy: displayPolicy, allowedApps: []
+    ) {} else { fatalError("Expected wrong display rejection") }
+
+    // Live persistent grants authorize only live samples; adaptive accepts both sources.
+    let liveStore = VisualConsentStore()
+    _ = liveStore.grantForPersistent(selection: selection, policy: livePolicy, approvedApps: [brave])
+    let liveSample = sampleFrame(source: .liveSample, taskID: task1)
+    if case .success = VisualUploadGate.authorize(
+      frame: liveSample, policy: livePolicy, selection: selection, consentStore: liveStore,
+      activeTaskID: task1, allowedTargetApps: allowed
+    ) {} else { fatalError("Expected live persistent success") }
+    if case .failure(.consentRequired) = VisualUploadGate.authorize(
+      frame: sampleFrame(source: .still, taskID: task1), policy: livePolicy, selection: selection,
+      consentStore: liveStore, activeTaskID: task1, allowedTargetApps: allowed
+    ) {} else { fatalError("Expected still frame rejected by live persistent grant") }
+    let adaptivePolicy = CapturePolicy(mode: .adaptive)
+    let adaptiveStore = VisualConsentStore()
+    _ = adaptiveStore.grantForPersistent(selection: selection, policy: adaptivePolicy, approvedApps: [brave])
+    for source in [CaptureFrameSource.still, .liveSample] {
+      if case .success = VisualUploadGate.authorize(
+        frame: sampleFrame(source: source, taskID: task1), policy: adaptivePolicy, selection: selection,
+        consentStore: adaptiveStore, activeTaskID: task1, allowedTargetApps: allowed
+      ) {} else { fatalError("Expected adaptive persistent success for \(source.rawValue)") }
+    }
+  }
+
+  func persistentGrantsExpireRevokeAndPreserveOtherScopeBoundaries() {
+    let store = VisualConsentStore()
+    let selection = visionSelection()
+    let policy = CapturePolicy(mode: .screenshot)
+    let taskID = UUID()
+    let sessionID = UUID()
+    let frame = sampleFrame(taskID: taskID)
+
+    func grant(_ policy: CapturePolicy = policy, apps: [VisualApprovedApp]? = nil) {
+      _ = store.grantForPersistent(
+        selection: selection, policy: policy, approvedApps: apps ?? [brave, notes]
+      )
+    }
+
+    // Task, session, and non-provider cleanup never clears an explicit persistent grant.
+    grant()
+    store.revokeTask(taskID)
+    store.revokeTaskScopedConsent()
+    store.revokeSession(sessionID, reason: .sessionEnded)
+    store.revokeSession(nil, reason: .sessionEnded)
+    store.revokeNonProviderConsent()
+    expect(store.current()?.isPersistentScoped == true)
+    expect(store.matchesPersistent(
+      selection: selection,
+      policy: policy,
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      targetScopeKey: frame.targetScopeKey,
+      source: .still
+    ))
+
+    // Legacy matchesTaskOrProvider/matchesForPlanning fail closed for persistent grants.
+    expect(!store.matchesTaskOrProvider(
+      selection: selection, taskID: taskID, targetScopeKey: frame.targetScopeKey
+    ))
+    expect(!store.matchesForPlanning(
+      selection: selection, taskID: taskID, targetScopeKey: frame.targetScopeKey, pendingFrame: nil
+    ))
+    expect(store.matchesForSessionPlanning(
+      selection: selection,
+      taskID: taskID,
+      sessionID: nil,
+      policy: policy,
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      targetScopeKey: frame.targetScopeKey,
+      source: .still,
+      pendingFrame: nil
+    ))
+
+    // Selection changes expire persistent with truthful reasons; includeProvider=false preserves it.
+    expect(!store.expireIfSelectionChanged(to: visionSelection(modelID: "vision-other"), includeProvider: false))
+    expect(store.current()?.isPersistentScoped == true)
+    expect(store.expireIfSelectionChanged(to: visionSelection(modelID: "vision-other")))
+    expect(store.lastExpirationReason() == .modelChanged)
+    grant()
+    expect(store.expireIfSelectionChanged(to: visionSelection(accountID: "acct-other")))
+    expect(store.lastExpirationReason() == .accountChanged)
+    grant()
+    expect(store.expireIfSelectionChanged(to: visionSelection(provider: .chatGPT, modelID: "vision-gpt")))
+    expect(store.lastExpirationReason() == .providerChanged)
+    grant()
+    expect(store.expireIfSelectionChanged(to: nil))
+    expect(store.lastExpirationReason() == .selectionCleared)
+
+    // Mode and target changes expire persistent grants (unlike legacy provider opt-in).
+    grant()
+    expect(store.expireIfPolicyChanged(to: CapturePolicy(mode: .live)))
+    expect(store.lastExpirationReason() == .modeChanged)
+    grant()
+    expect(store.expireIfPolicyChanged(to: CapturePolicy(
+      mode: .screenshot,
+      target: .application(bundleID: "com.apple.Notes", appName: "Notes")
+    )))
+    expect(store.lastExpirationReason() == .targetChanged)
+    grant()
+    expect(store.expireForModeChange())
+    expect(store.lastExpirationReason() == .modeChanged)
+    grant()
+    expect(store.expireForTargetChange())
+    expect(store.lastExpirationReason() == .targetChanged)
+
+    // Exclusions prune approved apps immediately and expire when none remain.
+    var excludedPolicy = policy
+    excludedPolicy.exclusions.toggleExcludedBundleID("com.brave.Browser")
+    grant()
+    expect(store.expireIfPolicyChanged(to: excludedPolicy))
+    expect(store.current()?.approvedApps == [notes])
+    expect(store.lastExpirationReason() == nil)
+    excludedPolicy.exclusions.toggleExcludedBundleID("com.apple.Notes")
+    expect(store.expireIfPolicyChanged(to: excludedPolicy))
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .lastApprovedAppRemoved)
+
+    // Accessibility expires persistent alongside everything else.
+    grant()
+    expect(store.expireIfPolicyChanged(to: .accessibilityDefault))
+    expect(store.lastExpirationReason() == .accessibilityMode)
+
+    // Per-app removal preserves remaining approvals; removing the last app expires cleanly.
+    let observer = ObserverLog()
+    let token = store.addObserver { record, reason in observer.append(record, reason) }
+    grant()
+    expect(store.revokeAppFromPersistent(appName: "Brave Browser", bundleID: "com.brave.Browser"))
+    expect(store.current()?.approvedApps == [notes])
+    expect(!store.revokeAppFromPersistent(appName: "Brave Browser", bundleID: "com.brave.Browser"))
+    expect(store.revokeAppFromPersistent(appName: "Notes", bundleID: "com.apple.Notes"))
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .lastApprovedAppRemoved)
+    expect(observer.last?.reason == .lastApprovedAppRemoved)
+    store.removeObserver(token)
+
+    // Explicit revokePersistent clears only persistent; legacy/session scopes are untouched.
+    grant()
+    expect(store.revokePersistent(reason: .revokedByUser))
+    expect(store.lastExpirationReason() == .revokedByUser)
+    expect(!store.revokePersistent())
+    guard case .granted = store.grantForSession(
+      sessionID: sessionID, selection: selection, policy: policy, approvedApps: [brave]
+    ) else { fatalError("Expected session grant") }
+    expect(!store.revokePersistent())
+    expect(store.current()?.isSessionScoped == true)
+
+    // Account disconnect clears only matching persistent grants.
+    grant()
+    store.revokeAccount(visionSelection(accountID: "acct-other").account)
+    expect(store.current()?.isPersistentScoped == true)
+    store.revokeAccount(selection.account)
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .accountDisconnected)
+
+    // Revoke all clears persistent as well.
+    grant()
+    store.revokeAll(reason: .revokedByUser)
+    expect(store.current() == nil)
+
+    // approveAppsInPersistent expands only matching front-window grants and never weakens pins.
+    grant(apps: [brave])
+    guard case .granted(let expanded, let acceptedApps, _) = store.approveAppsInPersistent(
+      selection: selection, policy: policy, additionalApps: [notes, onePassword, notes]
+    ) else { fatalError("Expected persistent expansion") }
+    expect(acceptedApps == [notes])
+    expect(expanded.approvedApps.contains(notes) && expanded.approvedApps.contains(brave))
+    if case .rejected(.excludedTarget) = store.approveAppsInPersistent(
+      selection: selection, policy: policy, additionalApps: [onePassword]
+    ) {} else { fatalError("Expected excluded persistent expansion rejection") }
+    if case .rejected(.consentRequired) = store.approveAppsInPersistent(
+      selection: selection, policy: policy, additionalApps: []
+    ) {} else { fatalError("Expected empty persistent expansion rejection") }
+    if case .rejected(.consentRequired) = store.approveAppsInPersistent(
+      selection: visionSelection(modelID: "other"), policy: policy, additionalApps: [slack]
+    ) {} else { fatalError("Expected selection mismatch persistent expansion rejection") }
+    if case .rejected(.consentRequired) = store.approveAppsInPersistent(
+      selection: selection, policy: CapturePolicy(mode: .live), additionalApps: [slack]
+    ) {} else { fatalError("Expected mode mismatch persistent expansion rejection") }
+    let fixedPolicy = CapturePolicy(
+      mode: .screenshot,
+      target: .application(bundleID: "com.apple.Notes", appName: "Notes")
+    )
+    _ = store.grantForPersistent(selection: selection, policy: fixedPolicy, approvedApps: [notes])
+    if case .rejected(.consentRequired) = store.approveAppsInPersistent(
+      selection: selection, policy: fixedPolicy, additionalApps: [brave]
+    ) {} else { fatalError("Expected fixed target persistent expansion rejection") }
+  }
+
+  func persistentGrantCodableRestoreAndRevalidationFailClosed() throws {
+    let selection = visionSelection()
+    let policy = CapturePolicy(mode: .screenshot)
+    let store = VisualConsentStore()
+    guard case .granted(let record, _, _) = store.grantForPersistent(
+      selection: selection, policy: policy, approvedApps: [brave, notes]
+    ) else { fatalError("Expected persistent grant") }
+    let encoded = try JSONEncoder().encode(record)
+    let decoded = try JSONDecoder().decode(VisualConsentRecord.self, from: encoded)
+    expect(decoded == record)
+    expect(decoded.isPersistentScoped)
+    expect(decoded.scopeKind == .persistent)
+    expect(decoded.approvedAppNames == ["Brave Browser", "Notes"])
+    expect(decoded.authorizedMode == .screenshot)
+
+    // Restored persistent record authorizes only selected apps across tasks.
+    let restored = VisualConsentStore()
+    expect(restored.restorePersistentGrant(decoded))
+    let taskID = UUID()
+    let frame = sampleFrame(taskID: taskID)
+    if case .success = VisualUploadGate.authorize(
+      frame: frame, policy: policy, selection: selection, consentStore: restored,
+      activeTaskID: taskID, allowedTargetApps: ["Brave Browser", "Notes"]
+    ) {} else { fatalError("Expected restored persistent grant to authorize") }
+
+    // Non-persistent records are never restored by the persistent restore path.
+    guard case .granted(let sessionRecord, _, _) = store.grantForSession(
+      sessionID: UUID(), selection: selection, policy: policy, approvedApps: [brave]
+    ) else { fatalError("Expected session grant") }
+    expect(VisualConsentStore().restorePersistentGrant(sessionRecord) == false)
+
+    // Persisted restore validation fails closed on accessibility, mode/target mismatch, and excludes.
+    expect(decoded.validatedForPersistedRestore(policy: .accessibilityDefault) == nil)
+    expect(decoded.validatedForPersistedRestore(policy: CapturePolicy(mode: .live)) == nil)
+    expect(decoded.validatedForPersistedRestore(policy: CapturePolicy(
+      mode: .screenshot,
+      target: .application(bundleID: "com.apple.Notes", appName: "Notes")
+    )) == nil)
+    expect(decoded.validatedForPersistedRestore(policy: policy) == decoded)
+    var excludedPolicy = policy
+    excludedPolicy.exclusions.toggleExcludedBundleID("com.brave.Browser")
+    let pruned = try require(decoded.validatedForPersistedRestore(policy: excludedPolicy))
+    expect(pruned.approvedAppNames == ["Notes"])
+    excludedPolicy.exclusions.toggleExcludedBundleID("com.apple.Notes")
+    expect(decoded.validatedForPersistedRestore(policy: excludedPolicy) == nil)
+
+    // Display binding survives restore only for its exact policy display scope.
+    let displayTarget = CaptureTargetSelection.display(displayID: 7, label: "Main", width: 100, height: 100)
+    let displayPolicy = CapturePolicy(mode: .screenshot, target: displayTarget)
+    guard case .granted(let displayRecord, _, _) = store.grantForPersistent(
+      selection: selection, policy: displayPolicy, approvedApps: [], approvedDisplayScopeKeys: ["display:7"]
+    ) else { fatalError("Expected display persistent grant") }
+    expect(displayRecord.validatedForPersistedRestore(policy: displayPolicy) == displayRecord)
+    expect(displayRecord.validatedForPersistedRestore(policy: CapturePolicy(
+      mode: .screenshot,
+      target: .display(displayID: 8, label: "Other", width: 100, height: 100)
+    )) == nil)
+  }
+
+  func persistentGrantPromptTrackerDescriptorAndCopyAreTruthful() {
+    let store = VisualConsentStore()
+    let tracker = VisualConsentPromptTracker()
+    let selection = visionSelection()
+    let policy = CapturePolicy(mode: .screenshot)
+    let sessionID = UUID()
+    guard case .granted(let record, _, _) = store.grantForPersistent(
+      selection: selection, policy: policy, approvedApps: [brave, notes]
+    ) else { fatalError("Expected persistent grant") }
+
+    // Persistent selected apps authorize planning/prompting without a session; others still prompt.
+    if case .alreadyAuthorized = tracker.evaluate(
+      selection: selection,
+      policy: policy,
+      consentStore: store,
+      sessionID: sessionID,
+      taskID: UUID(),
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      windowID: 101,
+      frameScopeKey: "window:101:com.brave.browser",
+      source: .still,
+      isSensitiveContext: false,
+      targetApproved: true,
+      allowedTargetApps: ["Brave Browser", "Notes", "Slack"],
+      isExplicitUserAction: false
+    ) {} else { fatalError("Expected persistent authorization in prompt tracker") }
+    guard case .promptRequired(let slackRequestID, _, _, _) = tracker.evaluate(
+      selection: selection,
+      policy: policy,
+      consentStore: store,
+      sessionID: sessionID,
+      taskID: UUID(),
+      appName: "Slack",
+      bundleID: "com.tinyspeck.slackmacgap",
+      windowID: 303,
+      frameScopeKey: "window:303:com.tinyspeck.slackmacgap",
+      source: .still,
+      isSensitiveContext: false,
+      targetApproved: true,
+      allowedTargetApps: ["Brave Browser", "Notes", "Slack"],
+      isExplicitUserAction: false
+    ) else { fatalError("Expected prompt for unselected Slack despite persistent grant") }
+    expect(tracker.resolve(requestID: slackRequestID, approved: false))
+    if case .blocked(.excludedTarget("1Password")) = tracker.evaluate(
+      selection: selection,
+      policy: policy,
+      consentStore: store,
+      sessionID: sessionID,
+      taskID: UUID(),
+      appName: "1Password",
+      bundleID: "com.1password.1password",
+      windowID: 404,
+      frameScopeKey: "window:404:com.1password.1password",
+      source: .still,
+      isSensitiveContext: false,
+      targetApproved: true,
+      allowedTargetApps: ["1Password"]
+    ) {} else { fatalError("Expected excluded block despite persistent grant") }
+
+    // Selection drift during evaluation expires persistent consent permanently.
+    guard case .promptRequired = tracker.evaluate(
+      selection: visionSelection(modelID: "vision-other"),
+      policy: policy,
+      consentStore: store,
+      sessionID: sessionID,
+      taskID: UUID(),
+      appName: "Brave Browser",
+      bundleID: "com.brave.Browser",
+      windowID: 101,
+      frameScopeKey: "window:101:com.brave.browser",
+      source: .still,
+      isSensitiveContext: false,
+      targetApproved: true,
+      allowedTargetApps: ["Brave Browser"]
+    ) else { fatalError("Expected prompt after persistent selection expiry") }
+    expect(store.current() == nil)
+    expect(store.lastExpirationReason() == .modelChanged)
+
+    let armed = VisualSharingDescriptor.make(
+      consent: record,
+      status: .armed(mode: .screenshot, target: "Front task window"),
+      policy: policy
+    )
+    expect(armed.showsIndicator)
+    expect(armed.isSharingEnabled)
+    expect(armed.canRevokeImmediately)
+    expect(armed.scopeKind == .persistent)
+    expect(armed.approvedAppsLabel?.contains("Brave Browser") == true)
+    expect(armed.approvedAppsLabel?.contains("Notes") == true)
+    expect(armed.label.lowercased().contains("persistent"))
+    expect(armed.destinationLabel?.contains("OpenCode Go") == true)
+    expect(armed.detail.contains("Selected apps only"))
+    expect(armed.detail.contains("Local replay video is never uploaded"))
+    expect(armed.expirationSummary.contains("revoke"))
+    expect(armed.accessibilityLabel.contains("Approved apps: Brave Browser, Notes"))
+    expect(armed.accessibilityLabel.contains("Revoke available immediately"))
+
+    let recording = VisualSharingDescriptor.make(
+      consent: record,
+      status: .live(
+        target: "Brave Browser", sampledFrames: 4, droppedIdleFrames: 1,
+        isRecording: true, recordingSeconds: 9
+      ),
+      policy: CapturePolicy(mode: .live)
+    )
+    expect(recording.isRecordingLocalReplay)
+    expect(recording.label.contains("Local MP4"))
+    expect(recording.label.lowercased().contains("persistent"))
+    expect(recording.detail.contains("Local replay video is never uploaded"))
+
+    expect(VisualPrivacyCopy.persistentScopeWarning.contains("checked apps"))
+    expect(VisualPrivacyCopy.persistentScopeWarning.contains("provider, account, model, observation mode, and capture target"))
+    expect(VisualPrivacyCopy.persistentScopeWarning.contains("excluded/sensitive apps stay blocked"))
+    expect(VisualPrivacyCopy.persistentScopeWarning.contains("never uploaded"))
+    expect(VisualPrivacyCopy.persistentScopeWarning.contains("audio is always off"))
+    expect(VisualPrivacyCopy.persistentExpirationSummary.contains("revoke"))
+    let explanation = VisualPrivacyCopy.persistentScopeExplanation(
+      approvedApps: [brave, notes],
+      selection: selection,
+      mode: .screenshot,
+      target: .frontTaskWindow
+    )
+    expect(explanation.contains("Persistently"))
+    expect(explanation.contains("Brave Browser") && explanation.contains("Notes"))
+    expect(explanation.contains("OpenCode Go") && explanation.contains("vision-model"))
+    expect(explanation.contains("Excluded, sensitive, and unselected apps stay blocked"))
+    expect(explanation.contains("revoke it or remove an app at any time"))
+    expect(explanation.contains("Local replay video stays on this Mac and is never uploaded"))
+    expect(explanation.contains("audio is always off"))
+  }
+
+  func persistentControllerAndSheetContractFixesClippingAndExposesChoices() throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let controllerURL = root.appendingPathComponent("Sources/Openfall/ScreenCaptureController.swift")
+    let extensionURL = root.appendingPathComponent("Sources/Openfall/ScreenCaptureController+SessionConsent.swift")
+    let viewsURL = root.appendingPathComponent("Sources/Openfall/ScreenCaptureViews.swift")
+    guard FileManager.default.fileExists(atPath: controllerURL.path),
+      FileManager.default.fileExists(atPath: extensionURL.path),
+      FileManager.default.fileExists(atPath: viewsURL.path)
+    else { return }
+    let controller = try String(contentsOf: controllerURL, encoding: .utf8)
+    let extensionSource = try String(contentsOf: extensionURL, encoding: .utf8)
+    let views = try String(contentsOf: viewsURL, encoding: .utf8)
+
+    for token in [
+      "private static let persistentConsentKey",
+      "defaults: UserDefaults = .standard",
+      "func grantConsentForPersistentApps(",
+      "func revokePersistentApp(",
+      "func revokePersistentVisualConsent()",
+      "grantPersistentVisualConsent(",
+      "revokeApprovedPersistentApp(",
+      "consentStore.revokePersistent()",
+      "consentStore.restorePersistentGrant(",
+      "validatedForPersistedRestore(policy: policy)",
+      "persistPersistentConsent(",
+      "matchesPersistentPending",
+      "matchesPersistent(",
+      "case .persistent:",
+      "loadPersistedPersistentConsent(",
+    ] {
+      expect(controller.contains(token), "controller missing token: \(token)")
+    }
+    for token in [
+      "var activePersistentVisualConsent: VisualConsentRecord?",
+      "var hasActivePersistentVisualConsent: Bool",
+      "func grantPersistentVisualConsent(",
+      "consentStore.grantForPersistent(",
+      "func approveAppsForPersistentVisualSharing(",
+      "func revokeApprovedPersistentApp(",
+      "consentStore.revokeAppFromPersistent(",
+    ] {
+      expect(extensionSource.contains(token), "extension missing token: \(token)")
+    }
+    // Extension remains access-control safe.
+    let extensionCode = extensionSource
+      .split(separator: "\n", omittingEmptySubsequences: false)
+      .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+      .joined(separator: "\n")
+    for forbidden in [
+      "activeSessionID =", "visualConsentPromptTracker", "lastAuthorizedConsumedOnce",
+      "lastAuthorizedOnceFrameID", "clearPendingConsent", "consentGeneration",
+      "stateGeneration", "activeTaskID =", "pendingPreviewFrame =",
+      "pendingConsentSelection =", "pendingConsentTaskID =", "pendingConsentRequestID =",
+      "pendingPreviewGeneration =", "lastAuthorized",
+    ] {
+      expect(!extensionCode.contains(forbidden), "extension unexpectedly touches \(forbidden)")
+    }
+
+    for token in [
+      "Persistent visual sharing",
+      "persistentApprovalControls",
+      "grantConsentForPersistentApps(",
+      "revokePersistentApp(",
+      "revokePersistentVisualConsent()",
+      "VisualPrivacyCopy.persistentScopeWarning",
+      "VisualPrivacyCopy.persistentScopeExplanation(",
+      "Local only",
+      "Ask each time",
+      "Allow persistently",
+      "Allow for this session",
+      "ViewThatFits(in: .horizontal)",
+      "decisionButtons",
+      "ScrollView",
+    ] {
+      expect(views.contains(token), "views missing token: \(token)")
+    }
+
+    // The approval sheet must scroll its body and keep decision controls outside the scroll
+    // with an adaptive footer instead of a fixed-width clipped VStack.
+    let sheetStart = try require(views.range(of: "struct VisualConsentSheet: View")?.lowerBound)
+    let sheetEnd = try require(
+      views.range(of: "/// Strictly local replay player", range: sheetStart..<views.endIndex)?.lowerBound
+    )
+    let sheet = String(views[sheetStart..<sheetEnd])
+    expect(!sheet.contains(".frame(width: 560)"))
+    expect(sheet.contains("ScrollView"))
+    expect(sheet.contains(".frame(maxHeight: 420)"))
+    expect(sheet.contains("Divider()\n      footer"))
+    expect(sheet.contains(".frame(minWidth: 520, idealWidth: 580, maxWidth: 640)"))
+    expect(sheet.contains("Button(\"Local only\")"))
+    expect(sheet.contains("Button(\"Ask each time\")"))
+    expect(sheet.contains("Button(\"Allow persistently\")"))
+    expect(sheet.contains("Button(\"Allow for this session\")"))
+    expect(sheet.contains("grantConsentForPersistentApps("))
+    expect(sheet.contains("onGrantPersistent"))
+    // The sheet keeps failure visible for retry and never grants implicitly.
+    expect(sheet.contains("guard approved else"))
+    expect(sheet.contains("didResolve = false"))
+  }
+
   func all() throws {
     try approvedAppsAndBindingsNormalizeAndMatchStrictly()
     sessionGrantValidatesModeVisionAppsExclusionsAndTargets()
@@ -2299,6 +3075,12 @@ struct VisualConsentSessionTests {
     try sessionRecordCodableRoundTripsAndAuthorizes()
     try accessControlAcrossExtensionBoundariesIsPreserved()
     try sessionLifecycleWiringIsBoundedExplicitAndAppWide()
+    persistentGrantsAreExplicitSelectedAppScopedAndEnforceExclusions()
+    persistentGrantsAuthorizeSelectedAppsAndEnforcePrivacyBoundaries()
+    persistentGrantsExpireRevokeAndPreserveOtherScopeBoundaries()
+    try persistentGrantCodableRestoreAndRevalidationFailClosed()
+    persistentGrantPromptTrackerDescriptorAndCopyAreTruthful()
+    try persistentControllerAndSheetContractFixesClippingAndExposesChoices()
   }
 }
 
