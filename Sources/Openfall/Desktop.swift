@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import OpenfallCore
 
 @MainActor enum Desktop {
