@@ -294,6 +294,7 @@ import Foundation
     expect(Lesson.address("https://example.com/join?invite=AbCdEfGh") == "https://example.com/join")
     expect(Lesson.address("https://example.com/team?inviteId=AbCdEfGh&tab=people") == "https://example.com/team?tab=people")
     expect(Lesson.address("https://example.com/join?c=AbCdEfGh#x") == "https://example.com/join")
+    expect(Lesson.address("https://example.com/join/?c=AbCdEfGh") == "https://example.com/join/")
     expect(Lesson.address("https://example.com/login/xYzAbCd") == "https://example.com/login")
     expect(Lesson.address("https://example.com/login/help") == "https://example.com/login/help")
     expect(Lesson.address("https://example.com/orders/1234/edit") == "https://example.com/orders/1234/edit")
@@ -374,10 +375,11 @@ import Foundation
   private func asksToWatch() {
     func order(_ name: String) -> KeptOrder { KeptOrder(start: .lesson(name), request: nil) }
     expect(order("weekly check").isFrom("watch me and learn this as weekly check") && order("report").isFrom("learn how I do the report"))
-    for said in ["summarize this report", "show me the report", "help me learn this report", "watch the report video", "record the report", "do not watch me create the report", "don't learn this report"] {
+    for said in ["summarize this report", "show me the report", "help me learn this report", "watch the report video", "record the report", "do not watch me create the report", "don't learn this report", "You shouldn't watch me create the report",
+      "you shouldnt watch me do the report", "you can’t watch me do the report", "she said watch me do the report"] {
       expect(!order("report").isFrom(said), "nobody is watched because of a word in a request: \(said)")
     }
-    for said in ["let me show you the report", "watch me do the report", "learn this as report", "I'll teach you the report"] {
+    for said in ["let me show you the report", "watch me do the report", "learn this as report", "I'll teach you the report", "Hey Windwake, please watch me do the report", "I want to show you the report"] {
       expect(order("report").isFrom(said), said)
     }
   }

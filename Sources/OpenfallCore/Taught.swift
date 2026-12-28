@@ -213,7 +213,7 @@ public struct Lesson: Equatable, Sendable {
       let isMixed = piece.contains(where: \.isUppercase) && piece.contains(where: \.isLowercase)
       if isMaybeKey, isMixed || piece.count >= 16 || piece.contains(where: \.isNumber) { break }
       let words = AgentPolicy.words(String(piece))
-      isKey = !always.isDisjoint(with: words)
+      isKey = isKey || !always.isDisjoint(with: words)
       isMaybeKey = isMaybeKey || !sometimes.isDisjoint(with: words)
       way.append(piece)
     }
