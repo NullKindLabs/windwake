@@ -159,6 +159,10 @@ for required_phrase in ("off-screen", "browser history", "without query or fragm
         fail(f"README.md: privacy disclosure missing '{required_phrase}'")
 if re.search(r"all processing is local|everything stays on (this|your) mac", build_app, re.I):
     fail("scripts/build-app.sh: Info.plist usage string must not claim all processing is local")
+if "NullKindLabs/openfall" in readme:
+    fail("README.md: still references legacy repository URL NullKindLabs/openfall")
+if "https://github.com/NullKindLabs/windwake/releases/latest" not in readme:
+    fail("README.md: missing canonical Releases URL for NullKindLabs/windwake")
 
 # 7. Privacy fixture suite presence and main.swift wiring check (note only while split across agents).
 privacy_tests = root / "Tests/OpenfallCoreTests/PrivacyTests.swift"

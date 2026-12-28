@@ -1,19 +1,19 @@
 <div align="center">
 
-<a href="https://github.com/NullKindLabs/openfall/releases/latest">
+<a href="https://github.com/NullKindLabs/windwake/releases/latest">
   <img src="assets/github/hero.svg" alt="Windwake — Say it, and your Mac does it." width="100%">
 </a>
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-v0.0.2-5EAAFF?style=flat-square&labelColor=0C1F42)](https://github.com/NullKindLabs/openfall/releases/tag/v0.0.2)
+[![Version](https://img.shields.io/badge/version-v0.0.4-5EAAFF?style=flat-square&labelColor=0C1F42)](https://github.com/NullKindLabs/windwake/releases/tag/v0.0.4)
 [![Platform](https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-E5FAFF?style=flat-square&labelColor=0C1F42)](#install)
 [![Speech](https://img.shields.io/badge/speech-on%20device-55D6A0?style=flat-square&labelColor=0C1F42)](#privacy)
 [![License](https://img.shields.io/badge/license-MIT-94D9FF?style=flat-square&labelColor=0C1F42)](LICENSE)
 [![Swift](https://img.shields.io/badge/SwiftUI-Native-63CBFF?style=flat-square&labelColor=0C1F42)](#architecture)
 
 <p><strong>Press ⌥Space, say or type what you want, and stay in control.</strong><br>
-Windwake (formerly Openfall) opens your apps and sites, reads window controls through macOS Accessibility, acts step by step with your guardrails, and reports honest results.</p>
+Windwake opens your apps and sites, reads window controls through macOS Accessibility, acts step by step with your guardrails, and reports honest results.</p>
 
 <p>
   <a href="#install"><strong>Install</strong></a> ·
@@ -52,7 +52,7 @@ Windwake (formerly Openfall) opens your apps and sites, reads window controls th
 - Simple local commands (apps, known sites, web searches) work **without cloud setup**
 - Tasks run step by step with visible status, approvals, and **Stop**
 - Speech transcription runs locally and independently of reasoning and desktop observation
-- Optional wake phrase (off by default); currently transitioning from `“Hey Openfall”` to `“Hey Windwake”` across code and tests
+- Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
 
 </td>
 </tr>
@@ -108,7 +108,7 @@ Real macOS 26 screenshots of **Windwake** (Airflow dark UI and Highwind Ice icon
 
 > **You need:** an Apple silicon Mac with **macOS 26 or later**. Typing and local app/site commands work without a cloud key. Longer AI tasks need a configured provider key.
 
-1. Download **`Windwake-0.0.1-arm64.dmg`** (or the matching release version) from [Releases](https://github.com/NullKindLabs/openfall/releases/latest).
+1. Download **`Windwake-0.0.4-arm64.dmg`** (or the matching release version) from [Releases](https://github.com/NullKindLabs/windwake/releases/latest).
 2. Open it and drag **Windwake** into **Applications**.
 3. Open Windwake. Unsigned/local builds are **not notarized by Apple**, so macOS blocks the first launch. Go to **System Settings → Privacy & Security → Open Anyway**.
 4. Grant **Accessibility** access for tasks, and **Microphone** access only if you want voice.
@@ -209,7 +209,7 @@ scripts/build-app.sh         # .build/Windwake.app (executable: Contents/MacOS/O
 scripts/build-dmg.sh         # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
 ```
 
-Set `VERSION` for a specific build (for example, `VERSION=0.0.2 scripts/build-app.sh && VERSION=0.0.2 scripts/build-dmg.sh`) and `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt`. `.github/workflows/ci.yml` runs the static privacy audit on Linux and the offline checks + DMG build on an Apple silicon `macos-26` runner. Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish `Windwake-<version>-arm64.dmg` and `SHA256SUMS.txt` (manual `workflow_dispatch` builds `0.0.1-dev` without publishing).
+Set `VERSION` for a specific build (for example, `VERSION=0.0.4 scripts/build-app.sh && VERSION=0.0.4 scripts/build-dmg.sh`) and `DIST_DIR=dist` on `build-dmg.sh` to collect the DMG and `SHA256SUMS.txt`. `.github/workflows/ci.yml` runs the static privacy audit on Linux and the offline checks + DMG build on an Apple silicon `macos-26` runner. Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and publish `Windwake-<version>-arm64.dmg` and `SHA256SUMS.txt` (manual `workflow_dispatch` builds `0.0.1-dev` without publishing).
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development checks, privacy architecture, upgrade identity details, and the macOS release gate.
 
@@ -221,7 +221,7 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development checks, privacy a
 - Builds are not notarized.
 - Speech helper (`scripts/build-speech-helper.sh`) requires Apple silicon build prerequisites (`cmake >= 3.20`, `git`, Rust/cargo, Xcode CLT) and upstream root `LICENSE` follow-up in `NullKindLabs/afterquill`.
 - Default Parakeet support covers **GGUF (`.gguf`)** via pinned `parakeet-cli` (`mudler/parakeet.cpp` `v0.6.1`); Parakeet ONNX (`sherpa-onnx-offline`) and CoreML (`.mlmodelc`, `parakeet-coreml-cli`) are detected but not bundled by default. `parakeet-cli --json` v0.6.1 omits language detection and does not accept `--lang` in JSON file mode, so `auto` transcripts ask for review before running.
-- Legacy repository URL (`NullKindLabs/openfall`) and internal Swift module/bundle identifiers remain in place pending any separate repository rename.
+- Repository is [`NullKindLabs/windwake`](https://github.com/NullKindLabs/windwake); internal Swift module/bundle identifiers remain preserved for upgrade compatibility.
 
 ## License
 
