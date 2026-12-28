@@ -469,8 +469,9 @@ import Foundation
       "enqueueLocalAction(",
       "performQueuedLocalAction(",
       "cancelPendingLocalActions()",
-      "NSWindow.didBeginSheetNotification",
+      "NSWindow.willBeginSheetNotification",
       "NSWindow.didEndSheetNotification",
+      "scheduleImagePreviewRestoreCheck()",
       "updatePanelForImagePreview()",
       "panel.orderOut(nil)",
       "setImagePreviewPresented(",
@@ -552,6 +553,8 @@ import Foundation
         && previewBlock.contains("panel.orderFrontRegardless()")
         && previewBlock.contains("fit(panel.frame.size)"),
         "floating panel is restored and refitted after the image preview closes")
+      check(previewBlock.contains("isImagePreviewOrSheetPresented()"),
+        "panel restoration checks whether any preview sheet is still presented")
     } else {
       check(false, "QuickBar image-preview panel handling stays inspectable")
     }
@@ -561,12 +564,21 @@ import Foundation
         range: start.upperBound..<quickBar.endIndex)
     {
       let observerBlock = String(quickBar[start.lowerBound..<end.lowerBound])
-      check(observerBlock.contains("NSWindow.didBeginSheetNotification")
+      check(observerBlock.contains("NSWindow.willBeginSheetNotification")
         && observerBlock.contains("NSWindow.didEndSheetNotification"),
         "image preview detection observes sheet presentation and dismissal")
+      check(!observerBlock.contains("didBeginSheetNotification"),
+        "QuickBar uses the AppKit-available willBeginSheetNotification name")
+      check(observerBlock.contains("scheduleImagePreviewRestoreCheck()")
+        && observerBlock.contains("Task { @MainActor [weak self] in")
+        && observerBlock.contains("await Task.yield()"),
+        "sheet dismissal schedules a main-actor restore check after AppKit clears the sheet")
     } else {
       check(false, "QuickBar image-preview observer stays inspectable")
     }
+    check(!quickBar.contains("didBeginSheetNotification")
+      && !quickBar.contains("willEndSheetNotification"),
+      "QuickBar only references AppKit sheet notifications that exist")
 
     // PR6: buffered busy/idle voice turns, spoken-name reconciliation, directive routing, exact IDs.
     for token in [

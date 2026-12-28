@@ -855,7 +855,7 @@ import SwiftUI
     guard sheetObserverTokens.isEmpty else { return }
     let center = NotificationCenter.default
     let begin = center.addObserver(
-      forName: NSWindow.didBeginSheetNotification, object: nil, queue: .main
+      forName: NSWindow.willBeginSheetNotification, object: nil, queue: .main
     ) { [weak self] _ in
       MainActor.assumeIsolated { self?.hidePanelForImagePreview() }
     }
@@ -864,10 +864,20 @@ import SwiftUI
     ) { [weak self] _ in
       MainActor.assumeIsolated {
         self?.updatePanelForImagePreview()
-        Task { @MainActor [weak self] in self?.updatePanelForImagePreview() }
+        self?.scheduleImagePreviewRestoreCheck()
       }
     }
     sheetObserverTokens = [begin, end]
+  }
+
+  /// AppKit can clear the sheet relationship just after `didEndSheetNotification`; re-check on the
+  /// next main-actor turn so the floating panel is always restored after the preview closes.
+  private func scheduleImagePreviewRestoreCheck() {
+    Task { @MainActor [weak self] in
+      await Task.yield()
+      guard let self else { return }
+      self.updatePanelForImagePreview()
+    }
   }
 
   private func isImagePreviewOrSheetPresented() -> Bool {
@@ -2231,7 +2241,10 @@ import SwiftUI
           voiceDraftText = nil
           opened = (words, .now)
           message = "Opening…"
-          Task { @MainActor [weak self] in self?.listenAgain() }
+          Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.listenAgain()
+          }
           return
         }
       }
