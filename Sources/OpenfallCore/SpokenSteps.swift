@@ -73,29 +73,22 @@ public struct SpokenNames: Sendable {
 
   /// Words for a speech recognizer to expect.
   public var vocabulary: [String] {
-    Array(Set(apps.values)).sorted() + Array(Set(places.values.map(\.name))).sorted()
+    Array(Set(apps.values.flatMap { AppNames.names(of: $0).map(AppNames.plain) })).sorted() + Array(Set(places.values.map(\.name))).sorted()
   }
 
   static func key(_ name: String) -> String {
     name.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "+" }.joined(separator: " ")
   }
 
-  /// "Microsoft Teams" is called "Teams", "Brave Browser" is called "Brave".
   private static func spoken(_ app: String) -> [String] {
-    let whole = key(app)
-    guard !whole.isEmpty else { return [] }
-    var words = whole.split(separator: " ").map(String.init)
-    var result = [whole]
-    let makers: Set<String> = ["microsoft", "google", "adobe", "apple", "jetbrains"]
-    if words.count > 1, makers.contains(words[0]) {
-      words.removeFirst()
-      result.append(words.joined(separator: " "))
+    var result: [String] = []
+    for whole in AppNames.names(of: app).map(key) where !whole.isEmpty {
+      for form in [whole] + AppNames.shortForms(of: whole) {
+        result.append(form)
+        result += AppNames.spokenNumbers(in: form)
+      }
+      if whole == "visual studio code" { result += ["vs code", "vscode", "v s code"] }
     }
-    if words.count > 1, ["browser", "app", "desktop"].contains(words[words.count - 1]) {
-      words.removeLast()
-      result.append(words.joined(separator: " "))
-    }
-    if whole == "visual studio code" { result += ["vs code", "vscode", "v s code"] }
     return result
   }
 }

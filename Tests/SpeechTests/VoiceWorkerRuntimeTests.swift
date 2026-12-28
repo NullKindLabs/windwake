@@ -248,6 +248,7 @@ struct VoiceWorkerRuntimeTests {
 
   static func main() async {
     await testWarmHelperReuseAndMetrics()
+    await testWarmHelperGetsTheMappedCopy()
     await testWarmHelperNoSpeechKeepsWorker()
     await testWarmHelperFailureFallsBackToCLI()
     await testWarmHelperCancellationKillsProcessGroup()
@@ -272,6 +273,7 @@ struct VoiceWorkerRuntimeTests {
     #!/bin/sh
     log=__LOG__
     printf 'spawn %s\n' "$$" >> "$log"
+    printf 'mapped %s\n' "$WINDWAKE_MAPPED_MODEL" >> "$log"
     while IFS= read -r line; do
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
       case "$line" in
@@ -400,6 +402,44 @@ struct VoiceWorkerRuntimeTests {
       check(false, "warm helper reuse succeeds", "\(error)")
     }
     await pool.shutdown()
+  }
+
+  /// The helper is told about the prepared weights of this very model, and about nothing else.
+  static func testWarmHelperGetsTheMappedCopy() async {
+    guard let fixture = try? makeFixture(helperScript: normalHelperScript) else {
+      check(false, "mapped copy fixture created")
+      return
+    }
+    defer { cleanup(fixture) }
+    func mapped(_ copies: URL?) async -> String? {
+      try? FileManager.default.removeItem(at: fixture.helperLog)
+      let pool = SpeechWarmWorkerPool(idleTimeout: nil, copies: copies)
+      let transcriber = makeTranscriber(fixture: fixture, pool: pool, metrics: SpeechWorkerMetrics())
+      let text = try? await transcriber.transcribe(
+        wavURL: fixture.wavURL, modelID: "local-whisper-tiny"
+      ).text
+      await pool.shutdown()
+      check(text == "Open Calculator", "speech works with or without a mapped copy", text ?? "nil")
+      return readLog(fixture.helperLog).split(separator: "\n").first { $0.hasPrefix("mapped ") }
+        .map { String($0.dropFirst(7)) }
+    }
+    let folder = fixture.root.appendingPathComponent("copies", isDirectory: true)
+    check(await mapped(nil) == "" , "no copy without a folder for it")
+    check(await mapped(folder) == "", "no copy until it is prepared")
+    guard let name = MappedWeights.name(for: fixture.modelURL.resolvingSymlinksInPath()) else {
+      check(false, "copy has a name")
+      return
+    }
+    let copy = folder.appendingPathComponent(name)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try? Data([1]).write(to: copy)
+    let told = await mapped(folder)
+    check(told == copy.path(percentEncoded: false), "helper is told about the prepared copy", told ?? "nil")
+    // The model was replaced: the copy of the old one must not be used.
+    try? FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 1_000_000)],
+      ofItemAtPath: fixture.modelURL.path(percentEncoded: false))
+    check(await mapped(folder) == "", "copy of another model is ignored")
   }
 
   static func testWarmHelperNoSpeechKeepsWorker() async {

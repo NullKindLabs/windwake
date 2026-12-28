@@ -14,6 +14,45 @@ struct KnownPlace: Equatable, Sendable {
     return URL(string: search.replacingOccurrences(of: "%@", with: words))
   }
 
+  private static let shops = [
+    "IN": "in", "GB": "co.uk", "DE": "de", "FR": "fr", "IT": "it", "ES": "es", "CA": "ca",
+    "JP": "co.jp", "AU": "com.au", "NL": "nl", "BR": "com.br", "MX": "com.mx",
+  ]
+
+  /// Sites with a search address, for the model to know.
+  static let searchable = all(region: nil).filter { $0.search != nil }.map(\.name)
+
+  /// True for the address of one of these sites' own search, with nothing in it but the user's words.
+  static func isSearch(_ url: URL, for goal: String) -> Bool {
+    guard url.scheme == "https", url.user() == nil, url.fragment() == nil,
+      let asked = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    else { return false }
+    return (["US"] + shops.keys).lazy.flatMap { all(region: $0) }.contains { place in
+      guard let search = place.search,
+        let known = URLComponents(string: search.replacingOccurrences(of: "%@", with: "QUERY")),
+        known.host == asked.host, known.port == asked.port
+      else { return false }
+      // Some have the words in the path.
+      let (path, askedPath) = (known.path.split(separator: "/"), asked.path.split(separator: "/"))
+      guard path.count == askedPath.count,
+        zip(path, askedPath).allSatisfy({
+          $0 == "QUERY" ? AgentPolicy.comesFromGoal(String($1), goal: goal) : $0 == $1
+        })
+      else { return false }
+      let (items, askedItems) = (known.queryItems ?? [], asked.queryItems ?? [])
+      return items.count == askedItems.count
+        && items.allSatisfy { item in
+          askedItems.contains { other in
+            other.name == item.name
+              && (item.value == "QUERY"
+                ? AgentPolicy.comesFromGoal(
+                  (other.value ?? "").replacingOccurrences(of: "+", with: " "), goal: goal)
+                : other.value == item.value)
+          }
+        }
+    }
+  }
+
   private static func place(_ name: String, _ home: String, _ search: String?, _ spoken: String...)
     -> KnownPlace
   {
@@ -22,10 +61,6 @@ struct KnownPlace: Equatable, Sendable {
   }
 
   static func all(region: String?) -> [KnownPlace] {
-    let shops = [
-      "IN": "in", "GB": "co.uk", "DE": "de", "FR": "fr", "IT": "it", "ES": "es", "CA": "ca",
-      "JP": "co.jp", "AU": "com.au", "NL": "nl", "BR": "com.br", "MX": "com.mx",
-    ]
     let shop = "https://www.amazon." + (shops[region ?? ""] ?? "com")
     return [
       place(

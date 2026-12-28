@@ -190,9 +190,9 @@ extension AgentPolicy {
     switch step {
     case .url(let url):
       // Text from a page could leave the Mac inside an address, so nobody asks: it is not opened.
-      if known.contains(where: { $0.url == url }) { return .allow }
+      if known.contains(where: { $0.url == url }) || KnownPlace.isSearch(url, for: goal) { return .allow }
       return url.query() != nil || SiteBook.acts(url)
-        ? .refuse("Open the plain address of the site and use its own controls, or use \"search\".")
+        ? .refuse("Open the plain address of the site and use its own search field, or use \"search\".")
         : .allow
     case .click, .type, .press, .scroll:
       // The model has not been shown this app, so it would act blindly.

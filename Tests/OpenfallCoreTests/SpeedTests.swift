@@ -50,7 +50,7 @@ struct SpeedTests {
         if case .text(let next) = line, case .text(let previous)? = result.last,
           previous.count + next.count < 280
         {
-          result[result.count - 1] = .text(previous + " " + next)
+          result[result.count - 1] = .text(previous + ((next.first.map { $0.isUppercase || $0.isNumber } ?? false) ? " | " : " ") + next)
         } else {
           result.append(line)
         }

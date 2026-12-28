@@ -15,7 +15,22 @@ public enum AgentPolicy {
     "openfall", "windwake", "script editor", "automator",
   ]
   public static func isBlocked(app: String) -> Bool {
-    blockedApps.contains(app.lowercased().trimmingCharacters(in: .whitespaces))
+    let name = app.lowercased().trimmingCharacters(in: .whitespaces)
+    return blockedApps.contains(name) || blockedApps.contains(AppNames.plain(name))
+      || AppNames.isRegisteredAsBlocked(name)
+  }
+
+  /// The same apps by what they are. A name can be changed or have a "(Beta)" after it.
+  private static let blockedIDs = [
+    "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.", "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.apple.keychainaccess",
+    "com.apple.passwords", "com.1password.", "com.agilebits.onepassword", "com.bitwarden.",
+    "com.lastpass.", "com.dashlane.", "org.keepassxc.", "com.apple.systempreferences",
+    "com.apple.scripteditor2", "com.apple.automator", "app.openfall.",
+  ]
+  public static func isBlocked(bundleID: String?) -> Bool {
+    guard let id = bundleID?.lowercased() else { return false }
+    return blockedIDs.contains { id.hasPrefix($0) }
   }
 
   /// A name or number that exists only on this Mac or its own network.
@@ -33,10 +48,7 @@ public enum AgentPolicy {
   public static func appsNamed(in goal: String, installed: [String]) -> [String] {
     let text = AppNames.normalizedName(goal)
     let builtins = AppNames.builtinNames.filter { name in
-      let word = name.lowercased()
-      return text.range(
-        of: #"\b(open|launch|start|switch to|in|into|to|from|using|use|with)\s+((the|my)\s+)?\#(word)\b"#,
-        options: .regularExpression) != nil
+      AppNames.isPlace(name.lowercased(), in: text)
     }
     return (builtins + AppNames.mentioned(in: goal, installedApps: installed))
       .filter { !isBlocked(app: $0) }
@@ -58,7 +70,7 @@ public enum AgentPolicy {
   static func words(_ text: String) -> [String] {
     text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
   }
-  static func isRisky(_ label: String) -> Bool {
+  public static func isRisky(_ label: String) -> Bool {
     let parts = words(label)
     let joined = " " + parts.joined(separator: " ") + " "
     return parts.contains(where: riskyWords.contains)
@@ -94,6 +106,7 @@ public enum AgentPolicy {
       else { return .refuse("Only web addresses can be opened.") }
       // Sites of the user's own that fit the request.
       let origin = KnownSite.origin(of: url)
+      if KnownPlace.isSearch(url, for: goal) { return .allow }
       if known.contains(where: { $0.url == url }) { return .allow }
       if url.query() == nil, !SiteBook.acts(url), known.contains(where: { $0.origin == origin }) { return .allow }
       // Without encryption anyone on the way can read and change a page; at home that is common.

@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 import OpenfallCore
 
 @MainActor enum Desktop {
-  static let apps: [String: String] = InstalledApps.apps
+  static var apps: [String: String] { InstalledApps.apps }
   #if DEBUG
     static var testSearchURL: URL?
   #endif

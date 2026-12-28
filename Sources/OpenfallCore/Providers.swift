@@ -1035,6 +1035,7 @@ public enum ProviderInference {
     credential: ProviderCredential,
     selection: ModelSelection,
     sessionID: UUID,
+    effort: String = "low",
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     try await VisualRequestBuilder.complete(
@@ -1054,6 +1055,7 @@ public enum ProviderInference {
     credential: ProviderCredential,
     selection: ModelSelection,
     sessionID: UUID,
+    effort: String = "low",
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     switch selection.model.transport {
@@ -1064,6 +1066,7 @@ public enum ProviderInference {
         credential: credential,
         selection: selection,
         sessionID: sessionID,
+        effort: effort,
         transport: transport
       )
     case .responses:
@@ -1072,6 +1075,7 @@ public enum ProviderInference {
         user: user,
         credential: credential,
         selection: selection,
+        effort: effort,
         transport: transport
       )
       return (result.text, result.tokens ?? 0)

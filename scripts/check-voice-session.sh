@@ -49,6 +49,8 @@ swift_sources=(
   "$root/Tests/SpeechTests/WindwakeSpeechTests.swift"
   "$root/Sources/Openfall/SpeechModelDiscovery.swift"
   "$root/Sources/Openfall/LocalSpeech.swift"
+  "$root/Sources/Openfall/MappedModel.swift"
+  "$root/Sources/OpenfallCore/MappedWeights.swift"
 )
 if [[ "$(uname -s)" == "Darwin" ]]; then
   swift_sources+=(
@@ -70,12 +72,16 @@ fallback_bin="$tmp/check-voice-fallback"
 swiftc "${swift_flags[@]}" -o "$fallback_bin" \
   "$root/Sources/Openfall/SpeechModelDiscovery.swift" \
   "$root/Sources/Openfall/LocalSpeech.swift" \
+  "$root/Sources/Openfall/MappedModel.swift" \
+  "$root/Sources/OpenfallCore/MappedWeights.swift" \
   "$root/Tests/SpeechTests/VoiceFallbackTests.swift"
 
 worker_bin="$tmp/check-voice-worker-runtime"
 swiftc "${swift_flags[@]}" -o "$worker_bin" \
   "$root/Sources/Openfall/SpeechModelDiscovery.swift" \
   "$root/Sources/Openfall/LocalSpeech.swift" \
+  "$root/Sources/Openfall/MappedModel.swift" \
+  "$root/Sources/OpenfallCore/MappedWeights.swift" \
   "$root/Tests/SpeechTests/VoiceWorkerRuntimeTests.swift"
 
 status=0

@@ -2348,7 +2348,8 @@ public enum VisualRequestBuilder {
     user: String,
     visualFrame: AuthorizedVisualFrame,
     credential: ProviderCredential,
-    selection: ModelSelection
+    selection: ModelSelection,
+    effort: String? = "low"
   ) throws -> URLRequest {
     guard selection.provider == .chatGPT, selection.model.transport == .responses else {
       throw Problem("Responses API visual requests require a ChatGPT model selection.")
@@ -2373,7 +2374,7 @@ public enum VisualRequestBuilder {
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
-    let body: [String: Any] = [
+    var body: [String: Any] = [
       "model": selection.modelID,
       "instructions": instructions + VisualAgentPrompt.untrustedImageAddendum,
       "input": [
@@ -2392,6 +2393,9 @@ public enum VisualRequestBuilder {
       "store": false,
       "stream": true,
     ]
+    if let effort = ReasoningEffort.value(effort, for: selection.modelID) {
+      body["reasoning"] = ["effort": effort]
+    }
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
@@ -2403,6 +2407,7 @@ public enum VisualRequestBuilder {
     credential: ProviderCredential,
     selection: ModelSelection,
     sessionID: UUID,
+    effort: String? = "low",
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     let token = try credential.bearerToken()
@@ -2414,7 +2419,8 @@ public enum VisualRequestBuilder {
         visualFrame: visualFrame,
         credential: credential,
         selection: selection,
-        sessionID: sessionID
+        sessionID: sessionID,
+        preferredReasoning: effort ?? "low"
       )
       try Task.checkCancellation()
       let (data, http) = try await transport.data(for: request)
@@ -2438,7 +2444,8 @@ public enum VisualRequestBuilder {
         user: user,
         visualFrame: visualFrame,
         credential: credential,
-        selection: selection
+        selection: selection,
+        effort: effort
       )
       try Task.checkCancellation()
       let (http, lines) = try await transport.streamLines(for: request)
@@ -2448,6 +2455,13 @@ public enum VisualRequestBuilder {
           try Task.checkCancellation()
           errorBody.append(contentsOf: line.utf8)
           if errorBody.count > 8192 { break }
+        }
+        if ReasoningEffort.value(effort, for: selection.modelID) != nil,
+          ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
+        {
+          return try await complete(
+            system: system, user: user, visualFrame: visualFrame, credential: credential,
+            selection: selection, sessionID: sessionID, effort: nil, transport: transport)
         }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,

@@ -306,7 +306,8 @@ struct TransportTests {
     let body = try tRequire(
       try JSONSerialization.jsonObject(with: try tRequire(request.httpBody)) as? [String: Any])
     tExpect(
-      Set(body.keys) == Set(["model", "instructions", "input", "store", "stream"]))
+      Set(body.keys) == Set(["model", "instructions", "input", "store", "stream", "reasoning"]))
+    tExpect((body["reasoning"] as? [String: String]) == ["effort": "low"])
     tExpect(body["model"] as? String == "gpt-6.1-terra")
     tExpect(body["instructions"] as? String == "sys")
     tExpect(body["store"] as? Bool == false)

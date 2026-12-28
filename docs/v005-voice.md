@@ -59,6 +59,16 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   state that nothing used. The model loads when the microphone opens and goes 20 seconds after it
   closes, or after 90 seconds without speech. A partial that is cancelled because the sentence ended no
   longer costs a new process and a new load of the model, unless waiting for it would take longer.
+- **Mapped weights:** after the first load of a Whisper model over 100 MB, `MappedModel` writes a second
+  copy of its numbers to `~/Library/Caches/<bundle id>/speech`, in the background and once per model.
+  They are the same bytes, only aligned, and are read back and compared before the copy gets its name.
+  The next helper maps that file (`scripts/patches/whisper-map-weights.patch`) instead of holding the
+  numbers in memory of its own, so macOS can drop the pages when it needs the room. Large v3 on an M4
+  Pro: 1,306 MB → 218 MB between requests, 2.1 GB → 1.0 GB at the peak of one; the text is identical and
+  a request takes equally long. While speech runs, the pages in use are still in RAM, as file cache.
+  The copy takes as much disk as the model (about 1.1 GB for Large v3) and is only written when 10 GB
+  stay free. The helper compares both ends of every tensor and the total size with the model; if
+  anything differs, or there is no copy, it loads the model as before.
 - **Safe partial/final dedup:** Already-emitted clauses are not emitted again on repeated partials
   or when the final transcript matches them (`SpeechFinalUpdate.duplicateSuppressed`, empty
   `stableClauses`). Prefix extensions on final emit only `uncommittedTail`. Identical final

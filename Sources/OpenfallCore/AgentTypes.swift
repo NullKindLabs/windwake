@@ -16,10 +16,14 @@ public struct ScreenControl: Equatable, Sendable {
   public let isBrowserUI: Bool
   /// The page itself says this is a search field.
   public let isSearch: Bool
+  /// What is typed now goes here. Only kept for fields.
+  public let isFocused: Bool
   public init(
     id: Int, kind: Kind, label: String, value: String = "", isSecure: Bool = false,
-    isAddressBar: Bool = false, isBrowserUI: Bool = false, isSearch: Bool = false
+    isAddressBar: Bool = false, isBrowserUI: Bool = false, isSearch: Bool = false,
+    isFocused: Bool = false
   ) {
+    self.isFocused = isFocused
     self.id = id
     self.kind = kind
     self.label = label
@@ -45,11 +49,17 @@ public struct ScreenState: Equatable, Sendable {
   public let lines: [ScreenLine]
   /// The lines in view, when the page has more than that.
   public let inView: Range<Int>?
+  /// Lines that are scrolled away or cut off at an edge.
+  public let hidden: Set<Int>
+  /// There was more than could be read, so what is missing here may still exist.
+  public let isPartial: Bool
   public init(
     app: String, window: String, isBrowser: Bool = false, lines: [ScreenLine],
-    inView: Range<Int>? = nil
+    inView: Range<Int>? = nil, hidden: Set<Int> = [], isPartial: Bool = false
   ) {
     self.inView = inView
+    self.hidden = hidden
+    self.isPartial = isPartial
     self.app = app
     self.window = window
     self.isBrowser = isBrowser
@@ -96,6 +106,8 @@ public struct ScreenState: Equatable, Sendable {
     else { return nil }
     switch step {
     case .click(let id): return counterpart(of: id, on: shown).map { .click($0) }
+    case .openItem(let id): return counterpart(of: id, on: shown).map { .openItem($0) }
+    case .clickText(let text): return line(named: text) == nil ? nil : step
     case .type(let id, let text, let submit):
       return counterpart(of: id, on: shown).map { .type(id: $0, text: text, submit: submit) }
     default: return step
@@ -125,21 +137,151 @@ public struct ScreenState: Equatable, Sendable {
   }
 
   static let maxCharacters = 18_000
+  /// What stands for the screen before the task has opened anything.
+  public static let noApp = "Desktop"
+
+  /// The field a search moved to when the one that was clicked only opened it.
+  func successor(of old: ScreenControl?) -> Int? {
+    let focused = controls.filter { $0.isFocused && $0.acceptsText && !$0.isSecure && !$0.isAddressBar }
+    guard let old, focused.count == 1, focused[0].isSearch || focused[0].label == old.label else { return nil }
+    return focused[0].id
+  }
 
   /// The screen as the model reads it. Values of secure fields never appear.
+  public var rendered: String { rendered(lookingFor: "") }
+
+  /// The screen as the model reads it.
   ///
   /// A page that fits is given whole. Of a longer one, what is in view comes first, and scrolling
   /// moves on from there. Written in one pass that stops at the limit: long pages have thousands of
-  /// lines, and only the first few hundred are ever sent.
-  public var rendered: String {
+  /// lines, and only the first few hundred are ever sent. Lines left out that hold a telling word of
+  /// `goal` are listed after it, so that nobody has to scroll for them.
+  public func rendered(lookingFor goal: String) -> String {
     var page = Page()
-    write(lines[...], to: &page)
+    var start = 0
+    var end = write(0, to: &page)
     if page.isOver, let inView, inView.lowerBound > 0, inView.upperBound <= lines.count {
       page = Page()
+      start = inView.lowerBound
       _ = page.add("(more above, scroll up to see it)")
-      write(lines[inView.lowerBound...], to: &page)
+      end = write(start, to: &page)
     }
-    return page.text.isEmpty ? "(nothing readable)" : page.text
+    guard !page.text.isEmpty else { return "(nothing readable)" }
+    var text = page.text
+    if page.isOver {
+      let others = Set(0..<start).union(end..<max(end, lines.count))
+      let rows = matches(for: goal, in: others).map { Self.row(lines[$0]) }
+      if !rows.isEmpty {
+        text += "ALSO ON THIS PAGE, not shown above:\n" + rows.joined(separator: "\n") + "\n"
+      }
+    }
+    if isPartial { text += "(there is more here than could be read at once; use find or scroll)\n" }
+    return text
+  }
+
+  /// Up to 25 lines among `candidates` with words of `goal` that are rare enough to say something.
+  private func matches(for goal: String, in candidates: Set<Int>) -> [Int] {
+    let wanted = Set(AgentPolicy.words(goal)).subtracting(Self.plainWords).filter { $0.count > 1 }
+    guard !wanted.isEmpty, !candidates.isEmpty else { return [] }
+    var found: [String: [Int]] = [:]
+    for index in candidates {
+      for word in Set(AgentPolicy.words(Self.content(lines[index]))) where wanted.contains(word) {
+        found[word, default: []].append(index)
+      }
+    }
+    var scores: [Int: Double] = [:]
+    for (_, places) in found where places.count <= 25 {
+      for place in places { scores[place, default: 0] += 1 / Double(places.count) + 1 }
+    }
+    return scores.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.prefix(25).map(\.key).sorted()
+  }
+  private static let plainWords: Set<String> = [
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "from", "with", "by", "is",
+    "are", "be", "it", "its", "this", "that", "these", "those", "me", "my", "i", "you", "your", "we",
+    "our", "can", "could", "would", "will", "please", "hey", "ok", "okay", "just", "then", "now",
+    "go", "open", "click", "press", "tap", "select", "choose", "find", "show", "tell", "give", "get",
+    "see", "look", "check", "search", "scroll", "down", "up", "left", "right", "page", "site",
+    "what", "which", "who", "where", "when", "how", "there", "here", "all", "any", "some", "do",
+    "does", "have", "has", "want", "need", "one", "into", "out", "if", "not", "no", "so", "use",
+  ]
+
+  /// The words of a line: its label and what is written in it, unless that is secret.
+  static func content(_ line: ScreenLine) -> String {
+    switch line {
+    case .text(let text): return text
+    case .control(let control):
+      return control.isSecure || control.value.isEmpty
+        ? control.label : control.label + " " + control.value
+    }
+  }
+
+  /// The same words, whatever the case and the spaces.
+  public static func isSame(_ a: String, _ b: String) -> Bool { folded(a) == folded(b) }
+  /// True when `text` holds `part`, whatever the case and the spaces.
+  public static func contains(_ text: String, _ part: String) -> Bool {
+    func plain(_ text: String) -> String {
+      text.precomposedStringWithCompatibilityMapping.lowercased().filter { !$0.isWhitespace }
+    }
+    let part = plain(part)
+    return !part.isEmpty && plain(text).contains(part)
+  }
+
+  private static func folded(_ text: String) -> String {
+    clean(text, 600).folding(
+      options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+      locale: Locale(identifier: "en_US_POSIX"))
+  }
+
+  /// The line that fits `text` best: the same words, then the words in it, then the letters in it.
+  /// A control comes before plain text, and what is in view before what is not.
+  public func find(_ text: String) -> Int? {
+    let wanted = Self.folded(text)
+    let words = AgentPolicy.words(wanted)
+    guard !wanted.isEmpty else { return nil }
+    var best: (score: Int, line: Int)?
+    for (index, line) in lines.enumerated() {
+      let content = Self.folded(Self.content(line))
+      guard !content.isEmpty else { continue }
+      var score = 0
+      if content == wanted {
+        score = 40
+      } else if !words.isEmpty {
+        let parts = AgentPolicy.words(content)
+        if (" " + parts.joined(separator: " ") + " ").contains(" " + words.joined(separator: " ") + " ") {
+          score = 30
+        } else if Set(words).isSubset(of: parts) {
+          score = 20
+        }
+      }
+      if score == 0, wanted.count > 2, Self.holds(content, wanted) { score = 10 }
+      guard score > 0 else { continue }
+      if case .control(let control) = line { score += control.isBrowserUI ? -8 : 4 }
+      if !hidden.contains(index) { score += 2 }
+      if best.map({ score > $0.score }) ?? true { best = (score, index) }
+    }
+    return best?.line
+  }
+
+  /// True when `part` is in `text`, but not as a piece of a longer number: 143 is not in 1434.
+  private static func holds(_ text: String, _ part: String) -> Bool {
+    var rest = text[...]
+    while let range = rest.range(of: part) {
+      let isCut =
+        part.first!.isNumber && range.lowerBound > text.startIndex
+          && text[text.index(before: range.lowerBound)].isNumber
+        || part.last!.isNumber && range.upperBound < text.endIndex && text[range.upperBound].isNumber
+      if !isCut { return true }
+      rest = text[text.index(after: range.lowerBound)...]
+    }
+    return false
+  }
+
+  /// The one line in view that says exactly `text`; nil when there is none or more than one.
+  public func line(named text: String) -> Int? {
+    let wanted = Self.folded(text)
+    guard !wanted.isEmpty else { return nil }
+    let found = lines.indices.filter { !hidden.contains($0) && Self.folded(Self.content(lines[$0])) == wanted }
+    return found.count == 1 ? found[0] : nil
   }
 
   /// Rows up to the limit, counted as they are added.
@@ -167,38 +309,58 @@ public struct ScreenState: Equatable, Sendable {
     }
   }
 
-  private func write(_ lines: ArraySlice<ScreenLine>, to page: inout Page) {
-    // Pages split a sentence into many pieces; neighbors become one line again.
+  /// Writes the lines from `start` on. Returns the first one that did not fit.
+  private func write(_ start: Int, to page: inout Page) -> Int {
+    // Pages split a sentence into many pieces; neighbors become one line again. A piece that begins
+    // like a name or a number may be a cell or a label of its own, which can be clicked by its text.
     var text: String?
     var length = 0
+    var from = start
+    var isHidden = false
     func flush() -> Bool {
       guard let whole = text else { return true }
       text = nil
       return page.add("- " + Self.clean(whole, 300))
     }
-    for line in lines {
-      switch line {
+    for index in start..<max(start, lines.count) {
+      if !hidden.isEmpty, hidden.contains(index) != isHidden {
+        guard flush() else { return from }
+        isHidden.toggle()
+        guard page.add(isHidden ? "--- out of view: ---" : "--- in view: ---") else { return index }
+      }
+      switch lines[index] {
       case .text(let next):
         let more = Self.length(next)
         if let previous = text, length + more < 280 {
-          text = previous + " " + next
+          let isOwn = next.first.map { $0.isUppercase || $0.isNumber } ?? false
+          text = previous + (isOwn ? " | " : " ") + next
           length = Self.length(text!)
         } else {
-          guard flush() else { return }
+          guard flush() else { return from }
           text = next
           length = more
+          from = index
         }
       case .control(let control):
-        guard flush(), page.add(Self.row(control)) else { return }
+        guard flush() else { return from }
+        guard page.add(Self.row(control)) else { return index }
       }
     }
-    _ = flush()
+    return flush() ? lines.count : from
+  }
+
+  private static func row(_ line: ScreenLine) -> String {
+    switch line {
+    case .text(let text): return "- " + clean(text, 300)
+    case .control(let control): return row(control)
+    }
   }
 
   private static func row(_ control: ScreenControl) -> String {
     var text = "[\(control.id)] \(control.kind.rawValue) \"\(clean(control.label, 100))\""
     if control.isAddressBar { text += " (address bar)" }
     if control.isSearch { text += " (search field)" }
+    if control.isFocused { text += " (has the cursor)" }
     if control.isSecure {
       text += " (password, off limits)"
     } else if !control.value.isEmpty {
@@ -256,6 +418,7 @@ public struct ScreenState: Equatable, Sendable {
 public enum AgentKey: String, CaseIterable, Sendable {
   case enter, escape, tab, up, down, left, right
   case newTab, closeTab, find, reload, back, address, new
+  case pageUp, pageDown, home, end
 }
 
 public enum AgentStep: Equatable, Sendable {
@@ -263,9 +426,16 @@ public enum AgentStep: Equatable, Sendable {
   case search(String)
   case url(URL)
   case click(Int)
+  /// Text without an id. Some pages make it work like a button and do not say so.
+  case clickText(String)
+  /// Opens a file, folder or row, as a double click does.
+  case openItem(Int)
   case type(id: Int, text: String, submit: Bool)
   case press(AgentKey)
-  case scroll(String)
+  /// Moves the part of the window that holds the control, or the main part.
+  case scroll(String, in: Int? = nil)
+  /// Looks for text on the whole page, scrolling as far as needed, and brings it into view.
+  case find(String)
   case wait
   case answer(String)
   case ask(String)
@@ -292,15 +462,34 @@ public enum AgentStep: Equatable, Sendable {
     case .click(let id):
       guard let control = screen.control(id), !control.acceptsText else { return false }
       return AgentPolicy.isRisky(control.label)
+    case .clickText(let text):
+      return AgentPolicy.isRisky(text)
     default:
       return false
+    }
+  }
+
+  /// The step as the rules look at it: every kind of click is a click on a control with that name.
+  func judged(on screen: ScreenState) -> (step: AgentStep, screen: ScreenState) {
+    switch self {
+    case .openItem(let id): return (.click(id), screen)
+    case .clickText(let text):
+      let id = (screen.controls.map(\.id).max() ?? 0) + 1
+      let control = ScreenControl(id: id, kind: .item, label: text)
+      return (
+        .click(id),
+        ScreenState(
+          app: screen.app, window: screen.window, isBrowser: screen.isBrowser,
+          lines: screen.lines + [.control(control)])
+      )
+    default: return (self, screen)
     }
   }
 
   /// True when the step acts on what is in front, so an approval holds only for that screen.
   var actsOnScreen: Bool {
     switch self {
-    case .click, .type, .press, .scroll: true
+    case .click, .clickText, .openItem, .type, .press, .scroll, .find: true
     default: false
     }
   }
@@ -331,10 +520,13 @@ public enum AgentStep: Equatable, Sendable {
     case .search(let query): return "Search the web for “\(query)”"
     case .url(let url): return "Go to \(url.absoluteString)"
     case .click(let id): return "Click \(name(id))"
+    case .clickText(let text): return "Click “\(ScreenState.clean(text, 60))”"
+    case .openItem(let id): return "Open \(name(id))"
     case .type(let id, let text, let submit):
       return "Type “\(ScreenState.clean(text, 80))” in \(name(id))" + (submit ? " and press Return" : "")
     case .press(let key): return "Press \(key.rawValue)"
-    case .scroll(let direction): return "Scroll \(direction)"
+    case .scroll(let direction, let id): return "Scroll \(direction)" + (id.map { " at \(name($0))" } ?? "")
+    case .find(let text): return "Look for “\(ScreenState.clean(text, 60))”"
     case .wait: return "Wait for the screen"
     case .answer(let text): return text
     case .ask(let text): return text
@@ -342,10 +534,38 @@ public enum AgentStep: Equatable, Sendable {
   }
 }
 
+/// What a step did, as far as the world could tell.
+public struct StepOutcome: Equatable, Sendable {
+  /// Whether anything moved; nil when the step does not move things.
+  public let moved: Bool?
+  /// Said to the model after the step.
+  public let note: String?
+  /// Whether the step did what it was for; nil when a changed screen tells.
+  public let didWork: Bool?
+  public init(moved: Bool? = nil, note: String? = nil, didWork: Bool? = nil) {
+    self.moved = moved
+    self.note = note
+    self.didWork = didWork
+  }
+}
+
+/// A click on a field put the cursor into another one, as search boxes that open a larger one do.
+/// Nothing was typed.
+public struct FieldMoved: Error, LocalizedError {
+  public init() {}
+  public var errorDescription: String? { "Clicking that field opened another one; nothing was typed yet." }
+}
+
 /// The desktop as the loop sees it. Tests use a simulated one.
 @MainActor public protocol AgentWorld: AnyObject {
   /// Resolves what the model called an app to one installed app.
   func resolveApp(_ name: String) -> String?
+  /// The apps that may be opened, for a model that asked for one that is not there.
+  func installedApps() -> [String]
+  /// What the last step did. Asked once after every step.
+  func takeOutcome() -> StepOutcome?
+  /// Brings a line of `screen` into view.
+  func reveal(line: Int, on screen: ScreenState) async throws
   func observe() async throws -> ScreenState
   /// Performs a step made for `screen`. Throws `Problem` when the target is gone or nothing was done.
   func perform(_ step: AgentStep, on screen: ScreenState) async throws
@@ -356,6 +576,9 @@ public enum AgentStep: Equatable, Sendable {
 
 extension AgentWorld {
   public func setUserHasControl(_ hasControl: Bool) {}
+  public func installedApps() -> [String] { [] }
+  public func takeOutcome() -> StepOutcome? { nil }
+  public func reveal(line: Int, on screen: ScreenState) async throws {}
 }
 
 /// Coarse wait stage reported while a brain is preparing an inference reply.
@@ -372,6 +595,8 @@ public protocol AgentBrain: Sendable {
   /// Called when a task starts, while the screen is read, to open the connection. Sends nothing of
   /// the task.
   func prepare() async
+  /// The same brain, asked to think longer: the last step did not work.
+  func thinkingHarder() -> any AgentBrain
   /// Reports coarse wait stages while replying when the brain supports them.
   func reply(
     system: String,
@@ -381,6 +606,7 @@ public protocol AgentBrain: Sendable {
 }
 extension AgentBrain {
   public func prepare() async {}
+  public func thinkingHarder() -> any AgentBrain { self }
   public func reply(
     system: String,
     user: String,

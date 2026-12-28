@@ -6,6 +6,9 @@
 import Dispatch
 import Foundation
 import Observation
+#if canImport(OpenfallCore)
+  import OpenfallCore
+#endif
 
 // MARK: - Errors
 
@@ -2368,8 +2371,12 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
   /// How long the last transcription took, to tell how long one that is under way still needs.
   private var lastRoundTrip: Duration?
 
-  init(idleTimeout: Duration? = .seconds(90)) {
+  /// Where prepared copies of the weights are kept; nil for programs without a name of their own.
+  private let copies: URL?
+
+  init(idleTimeout: Duration? = .seconds(90), copies: URL? = MappedModel.folder) {
     self.idleTimeout = idleTimeout
+    self.copies = copies
   }
 
   func transcribe(
@@ -2466,6 +2473,8 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     } catch {
       throw SpeechError.failed("Local transcription couldn’t create a private work directory.")
     }
+    // The helper checks the copy against the model and reads the model itself when they differ.
+    let copy = copies.flatMap { MappedWeights.ready(for: resolvedModelURL, in: $0) }
     let wrapped: (executableURL: URL, arguments: [String])
     do {
       wrapped = try SpeechSandbox.wrap(
@@ -2474,7 +2483,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
         readOnlyPaths: [
           runtimePaths.rootURL,
           resolvedModelURL.deletingLastPathComponent(),
-        ],
+        ] + (copy.map { [$0.deletingLastPathComponent()] } ?? []),
         writableTempDir: workDirectory,
         requireSandbox: requireSandbox
       )
@@ -2482,12 +2491,13 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       try? FileManager.default.removeItem(at: workDirectory)
       throw error
     }
-    let environment: [String: String] = [
+    var environment: [String: String] = [
       "PATH": "/usr/bin:/bin",
       "LC_ALL": "C",
       "HOME": workDirectory.path(percentEncoded: false),
       "TMPDIR": workDirectory.path(percentEncoded: false),
     ]
+    environment["WINDWAKE_MAPPED_MODEL"] = copy?.path(percentEncoded: false)
     let spawned = ContinuousClock.now
     let process: SpeechWarmHelperProcess
     do {
@@ -2521,6 +2531,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
         slot = Slot(
           process: process, identity: identity, loadTime: ContinuousClock.now - spawned)
       }
+      if copy == nil, let copies { MappedModel.prepare(resolvedModelURL, in: copies) }
     } catch {
       await discard(process)
       if Task.isCancelled || error is CancellationError {

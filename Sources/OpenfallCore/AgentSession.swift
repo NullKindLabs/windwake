@@ -281,12 +281,13 @@ struct AgentBoundedContext: Sendable {
     }
   }
 
-  mutating func appendNote(_ line: String) {
+  mutating func appendNote(_ line: String, limit: Int? = nil) {
     guard budget.maxNotes > 0 else {
       droppedNotesCount += 1
       return
     }
-    let bounded = Self.truncate(line, limit: budget.maxNoteCharacters)
+    let bounded = Self.truncate(line, limit: limit ?? budget.maxNoteCharacters)
+    if notes.last == bounded { return }
     notes.append(bounded)
     while notes.count > budget.maxNotes {
       notes.removeFirst()

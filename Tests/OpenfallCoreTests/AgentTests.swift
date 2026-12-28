@@ -219,13 +219,13 @@ actor AgentScriptedBrain: AgentBrain {
       default:
         break
       }
-    case .scroll(let direction):
+    case .scroll(let direction, _):
       if direction == "down" {
         scrollOffset += 1
       } else {
         scrollOffset = max(0, scrollOffset - 1)
       }
-    case .press, .wait, .ask, .answer:
+    case .press, .wait, .ask, .answer, .find, .clickText, .openItem:
       break
     }
   }

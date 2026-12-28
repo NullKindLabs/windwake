@@ -213,6 +213,25 @@ public struct ResponsesStreamResult: Equatable, Sendable {
   }
 }
 
+/// How long a ChatGPT model thinks before it answers. Left out, the API takes "medium", which makes
+/// every small step of a task slow. A model that does not know the setting says so once.
+public enum ReasoningEffort {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var refusedBy: Set<String> = []
+
+  static func value(_ effort: String?, for modelID: String) -> String? {
+    guard let effort else { return nil }
+    return lock.withLock { refusedBy.contains(modelID) } ? nil : effort
+  }
+  /// True when this answer means that the request was turned down only for the setting.
+  static func isRefusal(status: Int, body: Data, of modelID: String) -> Bool {
+    guard status == 400, String(decoding: body.prefix(4096), as: UTF8.self).lowercased().contains("reasoning")
+    else { return false }
+    lock.withLock { _ = refusedBy.insert(modelID) }
+    return true
+  }
+}
+
 /// Builds OpenAI Responses API requests per SIWC open-source preview contract.
 /// Explicitly omits Chat Completions fields, SIWC-unsupported fields, and system-role items in `input`.
 public enum ResponsesRequestBuilder {
@@ -223,6 +242,7 @@ public enum ResponsesRequestBuilder {
     user: String,
     credential: ProviderCredential,
     selection: ModelSelection,
+    effort: String? = "low",
     timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
   ) throws -> URLRequest {
     guard selection.provider == .chatGPT, selection.model.transport == .responses else {
@@ -240,7 +260,7 @@ public enum ResponsesRequestBuilder {
     req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-    let body: [String: Any] = [
+    var body: [String: Any] = [
       "model": selection.modelID,
       "instructions": instructions,
       "input": [
@@ -252,6 +272,9 @@ public enum ResponsesRequestBuilder {
       "store": false,
       "stream": true,
     ]
+    if let effort = ReasoningEffort.value(effort, for: selection.modelID) {
+      body["reasoning"] = ["effort": effort]
+    }
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
@@ -1001,6 +1024,7 @@ public enum ResponsesClient {
     user: String,
     credential: ProviderCredential,
     selection: ModelSelection,
+    effort: String? = "low",
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> ResponsesCompletion {
     try await completeWithDiagnostics(
@@ -1008,6 +1032,7 @@ public enum ResponsesClient {
       user: user,
       credential: credential,
       selection: selection,
+      effort: effort,
       transport: transport,
       limits: .default,
       onDiagnostics: nil
@@ -1021,6 +1046,7 @@ public enum ResponsesClient {
     user: String,
     credential: ProviderCredential,
     selection: ModelSelection,
+    effort: String? = "low",
     transport: any HTTPTransport = Planner.defaultTransport,
     limits: ResponsesStreamLimits = .default,
     onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)? = nil
@@ -1084,6 +1110,7 @@ public enum ResponsesClient {
         user: user,
         credential: credential,
         selection: selection,
+        effort: effort,
         timeoutInterval: limits.requestTimeout
       )
       let (http, lines) = try await transport.streamLines(
@@ -1109,6 +1136,14 @@ public enum ResponsesClient {
           errorBody.append(contentsOf: line.utf8.prefix(remaining))
           errorBodyBytes = errorBody.count
           if errorBody.count >= maxErrorBytes { break }
+        }
+        // Turned down before anything ran, so asking again without the setting is safe.
+        if ReasoningEffort.value(effort, for: selection.modelID) != nil,
+          ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
+        {
+          return try await completeWithDiagnostics(
+            instructions: instructions, user: user, credential: credential, selection: selection,
+            effort: nil, transport: transport, limits: limits, onDiagnostics: onDiagnostics)
         }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,
