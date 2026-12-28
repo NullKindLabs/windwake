@@ -83,6 +83,12 @@ enum PlanAhead {
     }
   }
 
+  /// The next step could run now. When the step before it did nothing, that means it would run on what
+  /// was there already, such as the old conversation instead of a new one.
+  static func isThere(_ planned: PlannedStep, on screen: ScreenState) -> Bool {
+    resolve(planned, on: screen) != .missing
+  }
+
   /// `step` was made for `shown`. Typing into a form or opening a list adds and removes controls and
   /// so moves the numbers; the control that was meant is still the same one.
   private static func carry(_ step: AgentStep, from shown: ScreenState, to screen: ScreenState) -> Found {
@@ -171,6 +177,10 @@ enum PlanAhead {
     "error", "failed", "failure", "unable", "invalid", "required", "denied", "expired", "oops",
     "wrong", "unavailable", "couldn't", "cannot", "can't", "unsaved",
   ]
+  private static let denials: Set<String> = [
+    "not", "no", "never", "nothing", "none", "isn't", "wasn't", "weren't", "aren't", "hasn't", "haven't",
+    "didn't", "doesn't", "don't", "won't", "nor", "without", "un", "before", "until", "pending",
+  ]
   private static let questions: Set<String> = [
     "what", "what's", "which", "who", "whose", "when", "where", "why", "how", "is", "are", "does", "do",
     "did", "was", "were", "should",
@@ -201,6 +211,10 @@ enum PlanAhead {
     return false
   }
 
+  private static func plainWords(_ text: String) -> [String] {
+    text.lowercased().replacingOccurrences(of: "’", with: "'").split { !$0.isLetter && $0 != "'" }.map(String.init)
+  }
+
   /// True only when the screen itself shows that it worked: the words are there now and were not
   /// before the steps, and nothing went wrong or asks something.
   static func isReached(_ finish: PlannedFinish, from before: ScreenState, to now: ScreenState, goal: String) -> Bool {
@@ -209,19 +223,24 @@ enum PlanAhead {
     let fresh = now.lines.indices.filter { !now.hidden.contains($0) }
       .filter { !old.contains(ScreenState.folded(ScreenState.content(now.lines[$0]))) }
     let hasTrouble = fresh.contains { index in
-      let words = ScreenState.content(now.lines[index]).lowercased().replacingOccurrences(of: "’", with: "'")
-        .split { !$0.isLetter && $0 != "'" }.map(String.init)
+      let words = plainWords(ScreenState.content(now.lines[index]))
       return words.count < 40 && !troubles.isDisjoint(with: words)
     }
     guard !hasTrouble else { return false }
     let sends = AgentPolicy.wantsToSend(in: goal)
-    let title = ScreenState.folded(now.window) != ScreenState.folded(before.window) && ScreenState.says(now.window, finish.see)
+    // "Not sent" holds the word "sent" too.
+    let allowed = Set(plainWords(finish.see))
+    func says(_ text: String) -> Bool {
+      ScreenState.says(text, finish.see)
+        && Set(plainWords(text)).intersection(denials).isSubset(of: allowed)
+    }
+    let title = ScreenState.folded(now.window) != ScreenState.folded(before.window) && says(now.window)
     return title
       || fresh.contains { index in
         // What still stands in a field has not been sent.
         if sends, case .control(let control) = now.lines[index], control.acceptsText { return false }
         if case .control(let control) = now.lines[index], control.isBrowserUI, !control.isAddressBar { return false }
-        return ScreenState.says(ScreenState.content(now.lines[index]), finish.see)
+        return says(ScreenState.content(now.lines[index]))
       }
   }
 }
@@ -258,5 +277,16 @@ extension ScreenState {
     let words = AgentPolicy.words(folded(part))
     return !words.isEmpty
       && (" " + AgentPolicy.words(folded(text)).joined(separator: " ") + " ").contains(" " + words.joined(separator: " ") + " ")
+  }
+}
+
+extension AgentStep {
+  /// Clicking and Return are done for what comes of them. Putting the cursor into a field is not.
+  func shouldChangeScreen(_ screen: ScreenState) -> Bool {
+    switch self {
+    case .click(let id): screen.control(id)?.acceptsText != true
+    case .openItem, .clickText, .press(.enter): true
+    default: false
+    }
   }
 }

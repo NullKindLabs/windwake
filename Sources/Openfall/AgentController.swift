@@ -191,6 +191,7 @@ import SwiftUI
     let task = loop.activeTaskID
     waitingForQuiet?.cancel()
     waitingForQuiet = Task { [weak self] in
+      var wentElsewhere: TakeoverReturn?
       while true {
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled, let self, self.loop.isPaused, self.loop.isUserInControl,
@@ -200,6 +201,15 @@ import SwiftUI
         guard returning.mayGoOn(
           at: ProcessInfo.processInfo.systemUptime, isAtTask: now != nil && now == self.world.currentPID ?? front,
           isPressing: NSEvent.pressedMouseButtons != 0)
+        else { continue }
+        // Looked at once after each time the user did something.
+        guard returning != wentElsewhere else { continue }
+        guard await self.world.isWhereTaskWas() else {
+          wentElsewhere = returning
+          continue
+        }
+        guard !Task.isCancelled, self.loop.isPaused, self.loop.isUserInControl, self.loop.activeTaskID == task,
+          self.returning == returning
         else { continue }
         self.returning = nil
         _ = self.resume()

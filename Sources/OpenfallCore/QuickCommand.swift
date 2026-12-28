@@ -6,8 +6,8 @@ public enum QuickCommand: String, CaseIterable, Sendable {
   case copy, paste, cut, undo, redo, selectAll, save
   case newTab, closeTab, reopenTab, nextTab, previousTab, back, forward, reload
   case scrollUp, scrollDown, top, bottom, zoomIn, zoomOut, actualSize
-  case newWindow, minimize, hide, fullScreen
-  case volumeUp, volumeDown, mute, playPause, nextTrack, previousTrack
+  case newWindow, minimize, hide, fullScreen, leaveFullScreen
+  case volumeUp, volumeDown, mute, unmute, play, pause, playPause, nextTrack, previousTrack
 
   /// What is pressed: a key with ⌘ and others in the app in front, or a media key of the Mac.
   public enum Press: Equatable, Sendable {
@@ -42,13 +42,28 @@ public enum QuickCommand: String, CaseIterable, Sendable {
     case .newWindow: .key(45)
     case .minimize: .key(46)
     case .hide: .key(4)
-    case .fullScreen: .key(3, control: true)
+    case .fullScreen, .leaveFullScreen: .key(3, control: true)
     case .volumeUp: .media(0)
     case .volumeDown: .media(1)
-    case .mute: .media(7)
-    case .playPause: .media(16)
+    case .mute, .unmute: .media(7)
+    case .play, .pause, .playPause: .media(16)
     case .nextTrack: .media(17)
     case .previousTrack: .media(18)
+    }
+  }
+
+  /// One key turns these on and off alike, so what is on now has to be known first: "pause" must not
+  /// start the music. Nil when the key is right whatever is on.
+  public enum Switch: Equatable, Sendable { case sound(muted: Bool), music(playing: Bool), fullScreen(Bool) }
+  public var wants: Switch? {
+    switch self {
+    case .mute: .sound(muted: true)
+    case .unmute: .sound(muted: false)
+    case .play: .music(playing: true)
+    case .pause: .music(playing: false)
+    case .fullScreen: .fullScreen(true)
+    case .leaveFullScreen: .fullScreen(false)
+    default: nil
     }
   }
 
@@ -90,7 +105,11 @@ public enum QuickCommand: String, CaseIterable, Sendable {
     case .fullScreen: "Full screen"
     case .volumeUp: "Louder"
     case .volumeDown: "Quieter"
-    case .mute: "Sound on or off"
+    case .leaveFullScreen: "Full screen off"
+    case .mute: "Muted"
+    case .unmute: "Sound on"
+    case .play: "Playing"
+    case .pause: "Paused"
     case .playPause: "Play or pause"
     case .nextTrack: "Next track"
     case .previousTrack: "Previous track"
@@ -117,11 +136,14 @@ public enum QuickCommand: String, CaseIterable, Sendable {
       .newWindow: ["new window", "open new window"],
       .minimize: ["minimize", "minimise", "minimize window", "minimise window"],
       .hide: ["hide app", "hide window"],
-      .fullScreen: ["full screen", "go full screen", "enter full screen", "exit full screen", "leave full screen"],
+      .fullScreen: ["full screen", "go full screen", "enter full screen"],
+      .leaveFullScreen: ["exit full screen", "leave full screen", "close full screen"],
       .volumeUp: ["volume up", "louder", "turn up volume", "turn volume up", "increase volume"],
       .volumeDown: ["volume down", "quieter", "turn down volume", "turn volume down", "decrease volume", "lower volume"],
-      .mute: ["mute", "unmute", "mute sound", "unmute sound", "mute volume"],
-      .playPause: ["play", "pause", "resume music", "play music", "pause music", "pause video", "play video"],
+      .mute: ["mute", "mute sound", "mute volume"], .unmute: ["unmute", "unmute sound", "unmute volume"],
+      .play: ["play", "resume music", "play music", "play video", "resume video"],
+      .pause: ["pause", "pause music", "pause video", "stop music"],
+      .playPause: ["play pause", "play or pause"],
       .nextTrack: ["next track", "next song", "skip song", "skip track"],
       .previousTrack: ["previous track", "previous song"],
     ]

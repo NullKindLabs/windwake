@@ -273,6 +273,15 @@ struct SpeedTests {
     expect(!same(part + sound(0.2, 0.1) + sound(0.001, 0.4)), "more was said")
     expect(!same(part + sound(0.004, 0.4)), "something soft was said")
     expect(!same(sound(0.1, 1.6)) && !same(sound(0.2, 0.5)), "another recording")
+    // The segmenter hears it too, even when it is no louder than the room was before.
+    var segmenter = SpeechSegmenter(pause: 0.8)
+    _ = segmenter.process(sound(0.001, 0.5) + sound(0.2, 0.6) + sound(0.0005, 0.3))
+    let before = segmenter.pausesEnded
+    expect(segmenter.quietSeconds > 0.2)
+    _ = segmenter.process(sound(0.0005, 0.1))
+    expect(segmenter.pausesEnded == before, "still quiet")
+    _ = segmenter.process(sound(0.05, 0.1) + sound(0.0005, 0.1))
+    expect(segmenter.pausesEnded > before, "someone went on")
   }
 
   @MainActor func all() async throws {

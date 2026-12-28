@@ -223,6 +223,8 @@ public struct SpeechSegmenter: Sendable {
   private var noise: Float = -55
   private var loudRun = 0
   private var quietRun = 0
+  /// How often a pause ended because something was heard again. It only ever grows.
+  public private(set) var pausesEnded = 0
   private var loudTotal = 0
   private var utteranceID: UUID?
   private var lastStartedUtteranceID: UUID?
@@ -390,6 +392,7 @@ public struct SpeechSegmenter: Sendable {
     if isLoud { loudTotal += 1 }
     // Speech ends a little above where it began, or a loud room would never end it.
     let wasQuiet = loudness <= max(noise + 7, -53)
+    if !wasQuiet, quietRun > 0 { pausesEnded += 1 }
     quietRun = wasQuiet ? quietRun + 1 : 0
     if !wasQuiet {
       clausePauseTriggered = false

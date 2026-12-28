@@ -554,6 +554,24 @@ enum ScreenReader {
     // It may have been installed while Windwake was running.
     return found() ?? (InstalledApps.refresh() ? found() : nil)
   }
+  /// The window and, in a browser, the site the task last read are still what is in front. The user may
+  /// have gone to read something else in the same app.
+  func isWhereTaskWas() async -> Bool {
+    guard let app = current, let last, last.pid == app.processIdentifier else { return true }
+    let pid = app.processIdentifier
+    guard last.state.isBrowser else {
+      guard let seenWindow, let now = ScreenReader.window(of: pid) else { return true }
+      return CFEqual(seenWindow, now)
+    }
+    let name = last.state.app
+    let now = await Task.detached(priority: .userInitiated) {
+      ScreenReader.read(pid: pid, app: name, browser: true, tabs: false)
+    }.value
+    if let was = last.address?.host(), let host = now.address?.host() { return was == host }
+    return now.state.window == last.state.window
+  }
+  private var seenWindow: AXUIElement?
+
   /// The app the task works in now.
   var currentPID: pid_t? { current?.processIdentifier }
   func installedApps() -> [String] { Desktop.apps.keys.sorted() }
@@ -709,6 +727,7 @@ enum ScreenReader {
       fallbackSearchValues[pid] = nil
     }
     last = previous
+    seenWindow = ScreenReader.window(of: pid)
     onStatus?("")
     self.oldPage = previous.address
     heard = changes?.count ?? 0
@@ -1539,6 +1558,10 @@ enum ScreenReader {
 
   /// One key in the app in front, or a media key of the Mac, asked for in so many words.
   static func press(_ command: QuickCommand, in front: NSRunningApplication?) async throws {
+    if let wanted = command.wants, SwitchState.isAlready(wanted, in: front) {
+      if command == .play { throw Problem("Something is playing already. Say “play or pause” to press the key anyway.") }
+      return
+    }
     switch command.press {
     case .media(let key):
       for state in [0xA, 0xB] {

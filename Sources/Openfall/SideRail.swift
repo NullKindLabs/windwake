@@ -296,7 +296,8 @@ private struct RailQuestion: View {
     HStack(spacing: 8) {
       Button("Allow") { decide(loop) { loop.respond(true) } }
         .buttonStyle(WordButton(isMain: true))
-        .accessibilityHint("Performs only this step, once.")
+        .accessibilityHint(allows(loop))
+        .help(allows(loop))
         .testButton("Agent Allow")
       Button("Don’t") { decide(loop) { loop.respond(false) } }
         .buttonStyle(WordButton())
@@ -316,6 +317,11 @@ private struct RailQuestion: View {
       .help(offer.canLast ? "Undo it in Settings → Permissions." : "Asks again in the next task.")
       .testButton("Agent Always Allow")
     }
+  }
+
+  private func allows(_ loop: AgentLoop) -> String {
+    loop.approvalOffer?.approval.kind == .typing
+      ? "Covers the rest of this form too, but no other site." : "Performs only this step, once."
   }
 
   private func decide(_ loop: AgentLoop, _ act: () -> Void) {
@@ -449,7 +455,7 @@ private struct RailDetails: View {
   private func now(_ loop: AgentLoop) -> String {
     if loop.isPaused {
       return loop.isUserInControl
-        ? "You have the Mac. I go on when you are done." : loop.pausedReason ?? "Paused."
+        ? "You have the Mac. I go on when you are done and back here." : loop.pausedReason ?? "Paused."
     }
     if case .running = loop.log.last?.outcome { return "Doing it now…" }
     let status = FailureDiagnostics.sanitize(bar.observationStatus, maxLength: 120)

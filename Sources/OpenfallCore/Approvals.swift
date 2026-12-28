@@ -179,7 +179,7 @@ extension AgentPolicy {
   /// `judge`, with the questions the user switched off left out. What is off limits stays so.
   public static func decide(
     _ step: AgentStep, on screen: ScreenState, goal: String, granted: Set<String>,
-    known: [KnownSite] = [], approvals: Approvals, elsewhere: [String] = []
+    known: [KnownSite] = [], approvals: Approvals, elsewhere: [String] = [], carried: Int = 0
   ) -> Verdict {
     guard !approvals.everyday else {
       return judge(step, on: screen, goal: goal, granted: granted, known: known)
@@ -201,7 +201,7 @@ extension AgentPolicy {
       }
     default: return .allow
     }
-    if approvals.serious, let serious = serious(step, on: screen, goal: goal, elsewhere: elsewhere),
+    if approvals.serious, let serious = serious(step, on: screen, goal: goal, elsewhere: elsewhere, carried: carried),
       serious.kind == .paying
         || !approvals.standing.contains(StandingApproval(app: screen.app, kind: serious.kind))
     {
@@ -210,30 +210,43 @@ extension AgentPolicy {
     return .allow
   }
 
-  /// Something of the user's that a page should not get by itself: an address, a long number, a key,
-  /// a longer passage, or a code or sentence that stood in another app or site, unless the request
-  /// holds it. `elsewhere` is what the task has read in those.
-  static func holdsSomethingPrivate(_ text: String, goal: String, elsewhere: [String] = []) -> Bool {
+  /// How many words of `text` were read in another app or site and are neither in the request nor on
+  /// the page that would get them.
+  static func carriedWords(_ text: String, goal: String, elsewhere: [String], on screen: ScreenState) -> Int {
     let own = words(ScreenState.folded(text))
-    if own.count >= 4 || text.count(where: \.isNumber) >= 4 {
-      let carried = " " + own.joined(separator: " ") + " "
-      if elsewhere.contains(where: { $0.contains(carried) }) { return true }
-    }
+    guard !own.isEmpty, !elsewhere.isEmpty, !comesFromGoal(text, goal: goal) else { return 0 }
+    let whole = " " + own.joined(separator: " ") + " "
+    guard elsewhere.contains(where: { $0.contains(whole) }), !screen.allWords.contains(whole) else { return 0 }
+    return own.count
+  }
+
+  /// Something of the user's that a page should not get by itself: an address, a long number, a key,
+  /// or a code or a few words that stood in another app or site, unless the request or the page holds
+  /// it already. `elsewhere` is what the task has read in those, and `carried` how many words of it
+  /// this site has got so far, so that a text cannot be handed over in pieces.
+  static func holdsSomethingPrivate(
+    _ text: String, goal: String, elsewhere: [String] = [], carried: Int = 0, on screen: ScreenState
+  ) -> Bool {
+    let here = carriedWords(text, goal: goal, elsewhere: elsewhere, on: screen)
+    if here >= 3 || here > 0 && (text.count(where: \.isNumber) >= 4 || carried + here > 6) { return true }
     let known = goal.lowercased()
+    let page = screen.allWords
+    func isKnown(_ part: String) -> Bool {
+      let own = words(ScreenState.folded(part))
+      return known.contains(part.lowercased()) || !own.isEmpty && page.contains(" " + own.joined(separator: " ") + " ")
+    }
     let pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
-    for piece in pieces where !known.contains(piece.lowercased()) {
+    for piece in pieces where !isKnown(piece) {
       if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return true }
       let digits = piece.count(where: \.isNumber)
       if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return true }
     }
     // Numbers are often written with spaces: a phone, a card, an account.
-    let runs = text.matches(of: /[+\d][\d \-().]{6,}\d/)
     let digitsOfGoal = goal.filter(\.isNumber)
-    if runs.contains(where: { run in
-      let digits = String(run.output).filter(\.isNumber)
-      return digits.count >= 9 && !digitsOfGoal.contains(digits)
-    }) { return true }
-    return words(text).count > 12 && !comesFromGoal(text, goal: goal)
+    return text.matches(of: /[+\d][\d \-().]{6,}\d/).contains { run in
+      let number = String(run.output), digits = number.filter(\.isNumber)
+      return digits.count >= 9 && !digitsOfGoal.contains(digits) && !isKnown(number)
+    }
   }
 
   static func isMessage(_ control: ScreenControl) -> Bool {
@@ -245,7 +258,7 @@ extension AgentPolicy {
   }
 
   static func serious(
-    _ step: AgentStep, on screen: ScreenState, goal: String, elsewhere: [String] = []
+    _ step: AgentStep, on screen: ScreenState, goal: String, elsewhere: [String] = [], carried: Int = 0
   ) -> (kind: SeriousKind, reason: String)? {
     switch step {
     case .click(let id):
@@ -289,14 +302,16 @@ extension AgentPolicy {
       }
       // Pages can read a field as it is typed. Words the model came up with, such as an airport code
       // for a city, tell a page nothing. What belongs to the user is another matter.
-      guard screen.isBrowser, !isSearch, !wants(composing, in: goal) else { return nil }
+      guard screen.isBrowser else { return nil }
+      if holdsSomethingPrivate(text, goal: goal, elsewhere: elsewhere, carried: carried, on: screen) {
+        return (.typing, "This looks private, and your request did not give it. The page can read it.")
+      }
+      guard !isSearch, !wants(composing, in: goal) else { return nil }
       if control.kind == .area || isMessage(control) {
         return (.typing, "This text is not from your request, and the page can read it.")
       }
-      if holdsSomethingPrivate(text, goal: goal, elsewhere: elsewhere) {
-        return (.typing, "This looks private, and your request did not give it. The page can read it.")
-      }
-      return nil
+      return words(text).count > 12 && !isOwn
+        ? (.typing, "This text is not from your request, and the page can read it.") : nil
     case .press(.enter):
       // Only where something written is waiting to be sent, and only from there: Return in a search
       // field or a menu leaves a draft elsewhere on the screen alone.

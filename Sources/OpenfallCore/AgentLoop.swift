@@ -496,6 +496,9 @@ public enum AgentPrompt {
   /// The user chose "Always allow". The host keeps it and gives it back through `approvals`.
   @ObservationIgnored public var onStandingApproval: ((StandingApproval) -> Void)?
   @ObservationIgnored private var taskApprovals: Set<StandingApproval> = []
+  /// Sites where the user allowed typing in this task, and for which reason: one yes is a yes to the
+  /// rest of the form, but to no other site and to nothing more private.
+  @ObservationIgnored private var typingAllowed: Set<String> = []
   /// The user clicked, typed or scrolled in another app while a confirmation was waiting.
   @ObservationIgnored private var userActedWhileConfirming = false
   /// Optional screen capture hook. When nil or in Accessibility mode, zero pixel capture runs.
@@ -787,6 +790,7 @@ public enum AgentPrompt {
     needsImmediateReplan = false
     needsReobserve = false
     taskApprovals = []
+    typingAllowed = []
     approvalOffer = nil
     isPerformingAction = false
     activeActionRun = nil
@@ -1196,8 +1200,6 @@ public enum AgentPrompt {
 
   public func respond(_ approved: Bool) {
     guard case .confirming = state, let waiting = confirmation else { return }
-    // One yes to typing on a page is a yes to the rest of the form.
-    if approved, let offer = approvalOffer, offer.approval.kind == .typing { taskApprovals.insert(offer.approval) }
     confirmation = nil
     pendingConfirmationID = nil
     let epoch = correctionEpoch
@@ -1569,6 +1571,8 @@ public enum AgentPrompt {
     func elsewhere(_ screen: ScreenState) -> [String] {
       read.filter { $0.key != screen.place }.map(\.value)
     }
+    // How many words read elsewhere each site has been given.
+    var carried: [String: Int] = [:]
     var plannedGeneration: UInt64 = 0
     var plannedNextBatchIndex = 1
     var plannedGoalRevision = 0
@@ -2202,6 +2206,9 @@ public enum AgentPrompt {
             step = candidate
           } catch let problem as Problem {
             guard isCurrent(run) else { return }
+            // What was to follow was meant for after this step.
+            planned = []
+            finish = nil
             if isStalePlanning(generation) { continue }
             failures += 1
             guard failures < Self.maxFailures else { throw problem }
@@ -2224,7 +2231,8 @@ public enum AgentPrompt {
           approvals.standing.formUnion(taskApprovals)
           if case .confirm = AgentPolicy.decide(
             step, on: visible, goal: context.policyUserWords, granted: activeGranted,
-            known: activeSites, approvals: approvals, elsewhere: elsewhere(visible))
+            known: activeSites, approvals: approvals, elsewhere: elsewhere(visible),
+            carried: carried[visible.place] ?? 0)
           {
             needsApproval = true
           }
@@ -2324,7 +2332,8 @@ public enum AgentPrompt {
         approvals.standing.formUnion(taskApprovals)
         switch AgentPolicy.decide(
           judged.0, on: judged.1, goal: context.policyUserWords, granted: activeGranted,
-          known: activeSites, approvals: approvals, elsewhere: elsewhere(judged.1))
+          known: activeSites, approvals: approvals, elsewhere: elsewhere(judged.1),
+          carried: carried[judged.1.place] ?? 0)
         {
         case .allow: break
         case .refuse(let reason):
@@ -2334,6 +2343,7 @@ public enum AgentPrompt {
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
           continue
+        case .confirm(let reason) where typingAllowed.contains(judged.1.place + "|" + reason): break
         case .confirm(let reason):
           requiredConfirmation = true
           let confirmedFingerprint = AgentActionDeduplicator.confirmedEffectFingerprint(
@@ -2353,7 +2363,8 @@ public enum AgentPrompt {
             approvals.everyday
             ? nil
             : AgentPolicy.serious(
-              judged.0, on: judged.1, goal: context.policyUserWords, elsewhere: elsewhere(judged.1)
+              judged.0, on: judged.1, goal: context.policyUserWords, elsewhere: elsewhere(judged.1),
+              carried: carried[judged.1.place] ?? 0
             ).map {
               let approval = StandingApproval(app: judged.1.app, kind: $0.kind)
               return ApprovalOffer(
@@ -2395,6 +2406,9 @@ public enum AgentPrompt {
               continue
             }
             actual = held
+            if offer?.approval.kind == .typing, !judged.1.place.hasSuffix("|") {
+              typingAllowed.insert(judged.1.place + "|" + reason)
+            }
           }
         }
 
@@ -2555,6 +2569,10 @@ public enum AgentPrompt {
           if case .type(let id, let text, false) = step {
             typed = (.type(id: id, text: text, submit: true), visible)
           }
+          if case .type(_, let text, _) = step {
+            carried[visible.place, default: 0] += AgentPolicy.carriedWords(
+              text, goal: context.policyUserWords, elsewhere: elsewhere(visible), on: visible)
+          }
           log[position].outcome = .done
           let isBack = changed && seen.contains(nextText)
           context.appendHistory(
@@ -2569,7 +2587,10 @@ public enum AgentPrompt {
         // Pure added clauses preserve valid planned progress; a correction, pause or failure drops the
         // rest. A changed screen does not: each step is looked up on it when its turn comes.
         let stalePlan = isStalePlanning(plannedGeneration)
-        if problem != nil || stalePlan {
+        // Something that did nothing is no ground to build on: what is there now is still the old screen.
+        let isBaseless = isStuck && step.shouldChangeScreen(visible)
+          && planned.first.map { PlanAhead.isThere($0, on: next) } == true
+        if problem != nil || stalePlan || isBaseless {
           planned = []
           finish = nil
         }

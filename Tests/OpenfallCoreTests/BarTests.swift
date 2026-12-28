@@ -102,6 +102,11 @@ struct BarTests {
     ] as [(String, QuickCommand)] {
       expect(BarRoute.route(said, installedApps: apps) == .quick(command), said)
     }
+    // One key switches these both ways, so each says what it wants.
+    expect(QuickCommand("mute")?.wants == .sound(muted: true) && QuickCommand("unmute")?.wants == .sound(muted: false))
+    expect(QuickCommand("pause the music")?.wants == .music(playing: false) && QuickCommand("play")?.wants == .music(playing: true))
+    expect(QuickCommand("exit full screen")?.wants == .fullScreen(false) && QuickCommand("full screen")?.wants == .fullScreen(true))
+    expect(QuickCommand("play or pause")?.wants == nil)
     for said in [
       "copy the title into a note", "undo the last three commits", "go back to the first result", "close",
       "close all tabs", "play the first video", "save it as a draft", "paste the link in Notes", "is this the last tab?",

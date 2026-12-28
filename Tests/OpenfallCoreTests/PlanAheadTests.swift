@@ -15,6 +15,13 @@ import Foundation
   /// "Search" shows this instead of the results.
   var trouble: String?
   var extra: [ScreenLine] = []
+  var isDirect = false
+  /// Shown in the address bar, when there is one.
+  var site = ""
+  /// Clicking "Search" does nothing.
+  var isDead = false
+  /// Typing changes to this site.
+  var nextSite: String?
   private var looks = 0
 
   func resolveApp(_ name: String) -> String? { name }
@@ -41,9 +48,13 @@ import Foundation
     }
     add(.field, "From", "Bern")
     add(.field, "To", picked.isEmpty ? to : picked, focused: isListOpen)
-    add(.checkbox, "Direct only")
+    add(.checkbox, "Direct only", isDirect ? "on" : "")
     add(.button, "Search")
     lines += extra
+    if !site.isEmpty {
+      lines.append(
+        .control(ScreenControl(id: id + 1, kind: .field, label: "Address", value: site, isAddressBar: true, isBrowserUI: true)))
+    }
     return ScreenState(app: "Browser", window: "Trips", isBrowser: true, lines: lines)
   }
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
@@ -54,9 +65,11 @@ import Foundation
     case .click(let id):
       let label = screen.control(id)?.label ?? ""
       if label.contains("(") { (picked, isListOpen) = (String(label.prefix { $0 != "(" }).trimmingCharacters(in: .whitespaces), false) }
-      if label == "Search" {
+      if label == "Direct only" { isDirect.toggle() }
+      if label == "Search", !isDead {
         if let trouble { extra = [.text(trouble)] } else { page = "results" }
       }
+    case .type where nextSite != nil: site = nextSite!
     default: break
     }
   }
@@ -88,6 +101,8 @@ private actor Shaky {
     try await staysOnePageAhead()
     try await saysDoneOnlyWithProof()
     try await oneYesHoldsForTheForm()
+    try await dropsWhatHasNoGround()
+    keepsWhatIsPrivate()
     try await survivesAShakyLine()
   }
 
@@ -262,6 +277,10 @@ private actor Shaky {
     }
     expect(!reached([.text("Kappa")]), "it was there before")
     expect(reached([.text("14 Kappa jobs")]))
+    for (line, see) in [("Message not sent", "sent"), ("Kappa isn’t selected", "selected"), ("Your draft was never saved", "saved")] {
+      expect(!reached([.text(line)], see: see), line)
+    }
+    expect(reached([.text("No unread mail")], see: "No unread mail"))
     expect(!reached([.text("Kappa 7"), .text("Error: could not filter")]))
     expect(!reached([.text("14 Kappa jobs")], goal: "how many Kappa jobs are there"), "a question is answered from the screen")
     expect(!reached([.text("Kappa now"), .control(ScreenControl(id: 1, kind: .button, label: "Cancel"))]), "it asks something")
@@ -276,6 +295,7 @@ private actor Shaky {
 
   func oneYesHoldsForTheForm() async throws {
     let world = TripWorld()
+    world.site = "trips.example/form"
     let type = #"{"do":"type","id":1,"text":"sam@example.com"}"#
     let again = #"{"do":"type","id":1,"text":"kim@example.com"}"#
     let (loop, _) = try await run(world, [type, again, done])
@@ -286,6 +306,69 @@ private actor Shaky {
       try await Task.sleep(for: .milliseconds(5))
     }
     expect(world.performed.count == 2)
+    // Another site is another question.
+    let other = TripWorld()
+    other.site = "trips.example/form"
+    other.nextSite = "elsewhere.example/form"
+    let (end, _) = try await run(other, [type, again, done])
+    end.respond(true)
+    for _ in 0..<400 where other.performed.isEmpty || end.state == .thinking || end.state == .acting {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard case .confirming = end.state else { return expect(false, "\(end.state)") }
+    expect(other.performed.count == 1)
+    end.stop()
+  }
+
+  func dropsWhatHasNoGround() async throws {
+    // "Search" does nothing: what follows was meant for the page it opens, not for this one.
+    let world = TripWorld()
+    world.picked = "Lisbon"
+    world.isDead = true
+    let (loop, _) = try await run(
+      world, [#"{"steps":[{"do":"click","id":4},{"do":"type","name":"To","text":"Porto"}]}"#, done])
+    expect(world.performed == [.click(4)] && loop.state == .finished("looked"), "\(world.performed)")
+    // An app that is not there: the rest does not happen in the one in front.
+    final class NoApps: AgentWorld {
+      var performed: [AgentStep] = []
+      func resolveApp(_ name: String) -> String? { nil }
+      func observe() async throws -> ScreenState {
+        ScreenState(
+          app: "Browser", window: "Trips", isBrowser: true,
+          lines: [.control(ScreenControl(id: 1, kind: .field, label: "To"))])
+      }
+      func perform(_ step: AgentStep, on screen: ScreenState) async throws { performed.append(step) }
+    }
+    let empty = NoApps()
+    let brain = AgentScriptedBrain(replies: [
+      #"{"steps":[{"do":"open","app":"Ghost"},{"do":"type","name":"To","text":"Porto"}]}"#, done,
+    ])
+    let other = AgentLoop(world: empty)
+    other.approvals = { Approvals() }
+    other.start(goal: "write Porto in Ghost", granted: ["Browser"], brain: brain)
+    for _ in 0..<600 where other.state.isActive { try await Task.sleep(for: .milliseconds(5)) }
+    expect(empty.performed.isEmpty && other.state == .finished("looked"), "\(empty.performed) \(other.state)")
+  }
+
+  func keepsWhatIsPrivate() {
+    func asks(
+      _ text: String, in label: String = "Name", page: String = "", carried: Int = 0, goal: String = "find a trip"
+    ) -> Bool {
+      let screen = ScreenState(
+        app: "A", window: "w", isBrowser: true,
+        lines: [.text(page), .control(ScreenControl(id: 1, kind: .field, label: label, isSearch: label == "Search"))])
+      let mail = ScreenState(app: "Mail", window: "", lines: [.text("About Project Blue Heron, call Sam in Lisbon")])
+      let verdict = AgentPolicy.decide(
+        .type(id: 1, text: text, submit: false), on: screen, goal: goal, granted: ["A"], approvals: Approvals(),
+        elsewhere: [mail.allWords], carried: carried)
+      return if case .confirm = verdict { true } else { false }
+    }
+    expect(asks("Project Blue Heron") && asks("Project Blue Heron", in: "Search"), "three words read in the mail")
+    expect(asks("sam@example.com", in: "Search"), "a search field reads along too")
+    expect(!asks("Project Blue Heron", goal: "find a trip for project blue heron"))
+    expect(!asks("Project Blue Heron", page: "News of Project Blue Heron"), "the page has it already")
+    expect(!asks("Lisbon") && asks("Lisbon", carried: 6), "a word is a word; many of them are a text")
+    expect(!asks("LIS") && !asks("cheap flights with a window seat", in: "Search"))
   }
 
   func survivesAShakyLine() async throws {

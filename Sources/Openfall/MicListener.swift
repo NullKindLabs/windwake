@@ -163,6 +163,9 @@ import OpenfallCore
   private struct EarlyFinal {
     let audio: [Float]
     let quiet: Double
+    /// `SpeechSegmenter.pausesEnded` then: anything heard since makes this text old.
+    let pausesEnded: Int
+    var isOld = false
     let language: String?
     let modelID: String?
     let task: Task<PhraseOutcome, Never>
@@ -475,7 +478,7 @@ import OpenfallCore
     let audio = joinsPhrases ? joined.appendAudio(phrase) : phrase
     let task = Task { @MainActor [weak self] in await self?.runTranscription(of: audio) ?? .cancelled }
     earlyFinal = EarlyFinal(
-      audio: audio, quiet: quiet, language: language, modelID: selectedModelID, task: task)
+      audio: audio, quiet: quiet, pausesEnded: segmenter.pausesEnded, language: language, modelID: selectedModelID, task: task)
     isFinishingEarly = true
     Task { @MainActor [weak self] in
       _ = await task.value
@@ -489,7 +492,7 @@ import OpenfallCore
     earlyFinal = nil
     // One worker does all: whatever it has begun has to end first.
     let outcome = await early.task.value
-    guard early.language == language, early.modelID == selectedModelID,
+    guard !early.isOld, early.language == language, early.modelID == selectedModelID,
       SpeechSegmenter.onlyAddsQuiet(audio, to: early.audio, quiet: early.quiet),
       case .success = outcome
     else { return nil }
@@ -622,6 +625,7 @@ import OpenfallCore
       SpeechWorkerMetrics.shared.recordFinalPrioritized()
     }
     phraseEndedAt = .now
+    if let early = earlyFinal, early.pausesEnded != segmenter.pausesEnded { earlyFinal?.isOld = true }
     waiting.append(PendingPhrase(audio: phrase, utteranceID: utteranceID, tracker: trackerSnapshot))
     startFinalPipelineIfNeeded()
   }
