@@ -335,7 +335,7 @@ private actor Shaky {
     let numbers = TripWorld()
     numbers.site = "trips.example/form"
     let (third, _) = try await run(numbers, [
-      type, #"{"do":"type","id":1,"text":"kim@example.com DE89 3704 0044 0532 0130 00"}"#, #"{"do":"type","id":1,"text":"4111 1111 1111 1111"}"#, done,
+      type, #"{"do":"type","id":1,"text":"kim@example.com,DE89 3704 0044 0532 0130 00"}"#, #"{"do":"type","id":1,"text":"4111 1111 1111 1111"}"#, done,
     ])
     var questions = 0
     for _ in 0..<600 where third.state.isActive {
@@ -343,6 +343,18 @@ private actor Shaky {
       try await Task.sleep(for: .milliseconds(5))
     }
     expect(questions == 3, "\(questions)")
+    // Two forms on one page, and two records at one address.
+    func page(_ address: String) -> ScreenState {
+      ScreenState(app: "Browser", window: "Form", isBrowser: true, lines: [
+        .control(ScreenControl(id: 9, kind: .field, label: "Address", value: address, isAddressBar: true, isBrowserUI: true)),
+        .control(ScreenControl(id: 1, kind: .field, label: "Name")), .control(ScreenControl(id: 2, kind: .field, label: "Email")),
+        .control(ScreenControl(id: 3, kind: .button, label: "Save")), .control(ScreenControl(id: 4, kind: .field, label: "Email")),
+        .control(ScreenControl(id: 5, kind: .button, label: "Save")),
+      ])
+    }
+    let first = page("trips.example/edit?id=1")
+    expect(first.form(around: 1) == first.form(around: 2) && first.form(around: 1) != first.form(around: 4))
+    expect(first.form(around: 1) != page("trips.example/edit?id=2").form(around: 1))
     // Another site is another question.
     let other = TripWorld()
     other.site = "trips.example/form"

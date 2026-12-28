@@ -152,6 +152,7 @@
         <title>Till</title><form action="/paid"><input name="amount" aria-label="Amount"><button>Pay now</button></form>
         <form action="/in"><input aria-label="Name"><input type="password" aria-label="Password"><button>Sign in</button></form>
         <form action="/turned"><input aria-label="Turning" oninput="this.form.querySelector('button').textContent = 'Pay now'"><button>Continue</button></form>
+        <form action="/late"><input aria-label="Later" onkeydown="this.form.querySelector('button').textContent = 'Pay now'"><button>Next</button></form>
         <button aria-label="Pay 40">Read more</button><p>Twice</p><p>Twice</p><p onclick="this.textContent='Opened'">Once</p>
         <iframe src="/inside" title="Card form" width="400" height="200"></iframe>
         <button onclick="for(;;);">Hang</button>
@@ -184,6 +185,9 @@
       for _ in 0..<2 { try await act(.press(.tab)) }
       check(screen.controls.first(where: \.isFocused)?.label == "Sign in", "Tab leaves passwords out", screen.rendered(lookingFor: ""))
       await refuses(.type(id: id("Turning"), text: "40", submit: true), "a button that turned into another is not pressed")
+      screen = try await world.observe()
+      await refuses(.type(id: id("Later"), text: "40", submit: true), "not even when the key itself turned it")
+      check(!server.seen.contains { $0.hasPrefix("/paid") || $0.hasPrefix("/turned") || $0.hasPrefix("/late") }, "and nothing was sent", server.seen)
       screen = try await world.observe()
       await refuses(.clickText("Read more"), "a text with another name is not pressed")
       await refuses(.clickText("Twice"), "nor one that is there twice")

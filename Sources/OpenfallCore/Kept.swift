@@ -96,13 +96,14 @@ public struct KeptOrder: Codable, Equatable, Sendable {
       // It can reach nothing, so it may be described in any words. That one is to be made, and which,
       // is for the user to say.
       let small: Set<String> = ["app", "tool", "mini", "game", "small", "little", "with", "the", "and", "for"]
-      return said.contains(where: Self.making.contains)
+      // "Give me the weather in Paris" wants the weather; "make" and an app want an app.
+      return said.contains { Self.making.contains($0) || Self.tools.contains($0) }
         && AgentPolicy.words(ScreenState.folded(name)).contains { word in
           !small.contains(word) && word.count >= 3
             && said.contains { $0.commonPrefix(with: word).count >= min(4, word.count) }
         }
-    case .time(_, _?):
-      guard said.contains(where: Self.repeating.contains) else { return false }
+    case .time(_, let every?):
+      guard Self.repeats(every.days, in: said) else { return false }
     case .time:
       let isTimed = said.indices.contains { at in
         Self.times.contains(said[at]) || Self.repeating.contains(said[at])
@@ -137,25 +138,68 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     "minat", "ghante", "ghanta", "baje", "kal", "aaj", "subah", "shaam", "raat", "baad",
     "मिनट", "घंटे", "घंटा", "बजे", "कल", "आज", "सुबह", "शाम", "रात", "बाद",
   ]
-  private static let repeating: Set<String> = [
-    "every", "each", "daily", "weekly", "weekdays", "weekends", "mornings", "evenings", "nightly", "mondays", "tuesdays",
-    "wednesdays", "thursdays", "fridays", "saturdays", "sundays", "jede", "jeden", "jedes", "jeder", "taglich", "wochentlich",
-    "werktags", "morgens", "abends", "montags", "dienstags", "mittwochs", "donnerstags", "freitags", "samstags", "sonntags",
-    "chaque", "tous", "toutes", "quotidien", "cada", "todos", "todas", "diario", "diariamente", "roz", "har", "rozana",
-    "रोज", "रोज़", "हर", "रोज़ाना",
+  private static let repeating = each.union(daily).union(["weekly", "wochentlich", "weekdays", "weekends", "werktags"])
+    .union(dayNames.flatMap { $0.map { $0 + "s" } })
+  private static let each: Set<String> = [
+    "every", "each", "jede", "jeden", "jedes", "jeder", "chaque", "tous", "toutes", "cada", "todos", "todas", "har", "हर",
   ]
+  private static let daily: Set<String> = [
+    "daily", "everyday", "nightly", "mornings", "evenings", "nights", "taglich", "morgens", "abends", "nachts", "quotidien",
+    "diario", "diariamente", "roz", "rozana", "रोज", "रोज़", "रोज़ाना",
+  ]
+  /// After "every": a part of each day.
+  private static let dayParts: Set<String> = [
+    "day", "morning", "noon", "afternoon", "evening", "night", "tag", "morgen", "mittag", "abend", "nacht", "jour", "jours",
+    "matin", "matins", "soir", "soirs", "dia", "dias", "manana", "mananas", "tarde", "noche", "noches", "din", "subah",
+    "shaam", "raat", "दिन", "सुबह", "शाम", "रात",
+  ]
+  private static let weeks: Set<String> = ["week", "woche", "semaine", "semaines", "semana", "semanas", "hafte", "हफ्ते"]
+  /// From Sunday on.
+  private static let dayNames: [Set<String>] = [
+    ["sunday", "sonntag", "dimanche", "domingo", "ravivar"], ["monday", "montag", "lundi", "lunes", "somvar"],
+    ["tuesday", "dienstag", "mardi", "martes", "mangalvar"], ["wednesday", "mittwoch", "mercredi", "miercoles", "budhvar"],
+    ["thursday", "donnerstag", "jeudi", "jueves", "guruvar"], ["friday", "freitag", "vendredi", "viernes", "shukravar"],
+    ["saturday", "samstag", "samedi", "sabado", "shanivar"],
+  ]
+  private static func dayNumber(_ word: String) -> Int? {
+    dayNames.firstIndex { $0.contains(word) || word.hasSuffix("s") && $0.contains(String(word.dropLast())) }.map { $0 + 1 }
+  }
+
+  /// Whether `said` asks for something again on `days`. "Check every order" does not, and "weekly" is
+  /// one day and not seven.
+  static func repeats(_ days: Set<Int>, in said: [String]) -> Bool {
+    let named = Set(said.compactMap(dayNumber))
+    var allowed: Set<Int> = [], isWeekly = false
+    for (at, word) in said.enumerated() {
+      if daily.contains(word) { allowed.formUnion(1...7) }
+      if ["weekdays", "werktags"].contains(word) { allowed.formUnion(2...6) }
+      if word == "weekends" { allowed.formUnion([1, 7]) }
+      if ["weekly", "wochentlich"].contains(word) { isWeekly = true }
+      if word.hasSuffix("s"), let day = dayNumber(word), dayNumber(String(word.dropLast())) != nil { allowed.insert(day) }
+      guard each.contains(word), let next = said[(at + 1)...].first(where: { !["single", "les", "los", "las", "the"].contains($0) })
+      else { continue }
+      if dayParts.contains(next) { allowed.formUnion(1...7) }
+      if ["weekday", "workday", "werktag"].contains(next) { allowed.formUnion(2...6) }
+      if ["weekend", "wochenende"].contains(next) { allowed.formUnion([1, 7]) }
+      if weeks.contains(next) { isWeekly = true }
+      if dayNumber(next) != nil { allowed.formUnion(named) }
+    }
+    if isWeekly, days.count == 1, named.isEmpty || days.isSubset(of: named) { return true }
+    return !days.isEmpty && days.isSubset(of: allowed)
+  }
   private static let beforeTimes: Set<String> = ["at", "by", "in", "around", "um", "gegen", "nach", "a", "las", "vers", "dans", "en"]
   private static let numbers: Set<String> = [
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "half", "quarter",
     "ein", "eins", "zwei", "drei", "vier", "funf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwolf", "halb",
   ]
   private static let making: Set<String> = [
-    "make", "build", "create", "write", "design", "generate", "code", "program", "want", "need", "change", "update", "edit", "fix",
-    "add", "improve", "give", "app", "tool", "widget", "game",
-    "mach", "mache", "bau", "baue", "erstelle", "erstell", "schreib", "schreibe", "programmiere", "will", "brauche", "mochte",
-    "andere", "andre", "spiel", "fais", "fabrique", "cree", "ecris", "veux", "besoin", "modifie", "jeu", "appli", "haz", "hazme",
-    "crea", "creame", "escribe", "quiero", "necesito", "cambia", "juego", "banao", "bana", "banado", "banaiye", "chahiye",
-    "बनाओ", "बना", "बनाइए", "चाहिए", "ऐप",
+    "make", "build", "create", "design", "generate", "code", "program", "mach", "mache", "bau", "baue", "erstelle", "erstell",
+    "programmiere", "fabrique", "cree", "haz", "hazme", "crea", "creame", "banao", "bana", "banado", "banaiye",
+    "बनाओ", "बना", "बनाइए",
+  ]
+  private static let tools: Set<String> = [
+    "app", "tool", "widget", "game", "tracker", "calculator", "timer", "counter", "converter", "planner", "quiz",
+    "spiel", "rechner", "jeu", "appli", "juego", "ऐप",
   ]
 
   public func title(calendar: Calendar = .current) -> String {

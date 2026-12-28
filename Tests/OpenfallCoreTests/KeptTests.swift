@@ -133,6 +133,12 @@ import Foundation
     expect(!tool!.isFrom("what does this page say"), "but the user must want one")
     let weather = KeptOrder(start: .tool("Paris weather"), request: "x")
     expect(!weather.isFrom("show Paris weather") && weather.isFrom("make me an app for the weather in Paris"))
+    expect(!weather.isFrom("give me Paris weather") && weather.isFrom("I need a widget for Paris weather"))
+    func again(_ every: String, _ goal: String) -> Bool { timed("2099-01-01 09:00", every: every).isFrom(goal) }
+    expect(!again("day", "open Mail and check every order") && !again("day", "open Mail weekly") && !again("day", "every monday open Mail"))
+    expect(again("friday", "open Mail weekly") && again("weekday", "every weekday at 9 open Mail") && again("monday, thursday", "every monday and thursday open Mail"))
+    expect(again("weekday", "every morning open Mail") && again("day", "jeden Morgen open Mail") && again("monday", "open Mail on Mondays"))
+    expect(again("day", "todos los días open Mail") && !again("day", "every other day open Mail"))
     func soonFrom(_ goal: String) -> Bool { timed("2099-01-01 09:00").isFrom(goal) }
     expect(soonFrom("at five open Mail") && soonFrom("open Mail in 20 minutes") && soonFrom("open Mail at 17:30") && !soonFrom("open Mail"))
     expect(order(#"{"do":"background"}"#) == nil && order(#"{"do":"make","text":"x"}"#) == nil)

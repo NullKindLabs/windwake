@@ -255,10 +255,11 @@ extension AgentPolicy {
       return known.contains(part.lowercased()) || !own.isEmpty && page.contains(" " + own.joined(separator: " ") + " ")
     }
     let pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
-    let addresses = pieces.filter { $0.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) }
+    let pattern = /[\p{L}\d._%+\-]+@[\p{L}\d\-]+(?:\.[\p{L}\d\-]+)+/
+    let addresses = text.matches(of: pattern).map { String($0.output) }
     // What stands beside an address is looked at first: a yes to the address is none to that.
     if !addresses.isEmpty {
-      let rest = pieces.filter { !addresses.contains($0) }.joined(separator: " ")
+      let rest = text.replacing(pattern, with: " ")
       if let more = privateReason(rest, goal: goal, elsewhere: elsewhere, carried: carried, on: screen) { return more }
       if addresses.contains(where: { !isKnown($0) }) { return Self.address }
       return nil
@@ -299,6 +300,8 @@ extension AgentPolicy {
       // A longer text only gets more, so all of it goes.
       return (control.kind == .area && !control.value.isEmpty ? control.value + text : text, true)
     case .press(.enter):
+      // Return on "Send" is a click on it.
+      if let focused = screen.controls.first(where: \.isFocused), !focused.acceptsText { return draft(.click(focused.id), on: screen) }
       return (drafts.first(where: \.isFocused) ?? (drafts.count == 1 ? drafts[0] : nil)).map { ($0.value, true) }
     case .click(let id):
       func sends(_ control: ScreenControl) -> Bool {

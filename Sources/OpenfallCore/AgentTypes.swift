@@ -128,10 +128,15 @@ public struct ScreenState: Equatable, Sendable {
     let host = address.split(separator: "/").first { $0.contains(".") && !$0.hasSuffix(":") } ?? ""
     return isBrowser ? app + "|" + host.lowercased() : app
   }
-  /// One page of a site, such as a form: its address without what comes after "?", and its title.
-  var form: String {
-    let address = controls.first { $0.isAddressBar }?.value ?? ""
-    return [place, String(address.prefix { $0 != "?" && $0 != "#" }), topic].joined(separator: "|")
+  /// The form that a field stands in: the page with its address and title, and the next button below
+  /// the field, which is the one that sends it.
+  func form(around id: Int?) -> String {
+    let all = controls, address = all.first { $0.isAddressBar }?.value ?? ""
+    let place = id.flatMap { id in all.firstIndex { $0.id == id } }
+    let next = place.flatMap { all[$0...].firstIndex { $0.kind == .button && !$0.isBrowserUI } }
+    // Two forms can have buttons of the same name.
+    let button = next.map { next in "\(all[next].label)#\(all[..<next].count { $0.label == all[next].label })" }
+    return [self.place, String(address.prefix { $0 != "#" }), topic, button ?? ""].joined(separator: "|")
   }
   /// All that can be read here, as plain words, to find out where a text comes from.
   var allWords: String {
@@ -536,6 +541,11 @@ public enum AgentStep: Equatable, Sendable {
       )
     default: return (self, screen)
     }
+  }
+
+  var fieldID: Int? {
+    if case .type(let id, _, _) = self { return id }
+    return nil
   }
 
   /// True when the step acts on what is in front, so an approval holds only for that screen.

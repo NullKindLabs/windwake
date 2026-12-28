@@ -2459,7 +2459,7 @@ public enum AgentPrompt {
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
           continue
-        case .confirm(let reason) where typingAllowed.contains(judged.1.form + "|" + reason): break
+        case .confirm(let reason) where typingAllowed.contains(judged.1.form(around: judged.0.fieldID) + "|" + reason): break
         case .confirm(let reason):
           requiredConfirmation = true
           let confirmedFingerprint = AgentActionDeduplicator.confirmedEffectFingerprint(
@@ -2525,7 +2525,7 @@ public enum AgentPrompt {
             }
             actual = held
             if offer?.approval.kind == .typing, AgentPolicy.holdsForForm(reason), !judged.1.place.hasSuffix("|") {
-              typingAllowed.insert(judged.1.form + "|" + reason)
+              typingAllowed.insert(judged.1.form(around: judged.0.fieldID) + "|" + reason)
             }
           }
         }

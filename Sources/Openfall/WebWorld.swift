@@ -369,7 +369,7 @@ import WebKit
           if (node.localName === "iframe") {
             // Another page inside this one, such as a payment form. It cannot be read, so it is named.
             const rect = node.getBoundingClientRect();
-            if (rect.width < 60 || rect.height < 16 || !node.checkVisibility({ visibilityProperty: true })) return;
+            if (rect.width < 20 || rect.height < 12 || !node.checkVisibility({ visibilityProperty: true })) return;
             let host = ""; try { host = new URL(node.src).host; } catch {}
             put({ t: "(another page is embedded here and cannot be read or used: " + (clean(node.title) || host || "no name").slice(0, 100) + ")", h: isOut(rect) }, node);
             unread = true;
@@ -431,7 +431,11 @@ import WebKit
       const key = (el, name) => {
         const code = { Enter: 13, Escape: 27, Tab: 9, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39 }[name];
         const fire = type => el.dispatchEvent(new KeyboardEvent(type, { key: name, code: name, keyCode: code, which: code, bubbles: true, cancelable: true, composed: true }));
+        const was = pressedBy(el), called = nameOf(el, kindOf(el));
         const goesOn = fire("keydown") && (name !== "Enter" || fire("keypress"));
+        // The page heard the key first, and may have made another button of it.
+        const isSame = pressedBy(el) === was && (["input", "textarea"].includes(el.localName) || nameOf(el, kindOf(el)) === called);
+        if (goesOn && name === "Enter" && !isSame) return "The button changed just then, so it was not pressed.";
         if (goesOn && name === "Enter") {
           if (el.localName === "input" && el.form) {
             const button = sender(el);
@@ -439,6 +443,7 @@ import WebKit
           } else if (["a", "button", "summary"].includes(el.localName)) el.click();
         }
         fire("keyup");
+        return "";
       };
       w.type = async (id, name, text, submit) => {
         const el = find(id, name);
@@ -467,7 +472,7 @@ import WebKit
         if (submit) {
           await new Promise(r => setTimeout(r, 40));
           if (pressedBy(el) !== w.returns[id - 1]) return "The form changed while typing, so Return was not pressed.";
-          key(el, "Enter");
+          return key(el, "Enter");
         }
         return "";
       };
@@ -484,7 +489,7 @@ import WebKit
         if (name === "tab") {
           const open = w.els.filter(other => other.isConnected && !isSecret(other)), at = w.els.indexOf(el);
           (open.find(other => w.els.indexOf(other) > at) || open[0])?.focus();
-        } else if (keys[name]) key(el, keys[name]);
+        } else if (keys[name]) return key(el, keys[name]);
         else if (name === "home") page.scrollTo({ top: 0, behavior: "instant" });
         else if (name === "end") page.scrollTo({ top: page.scrollHeight, behavior: "instant" });
         else page.scrollBy({ top: (name === "pageUp" ? -0.85 : 0.85) * innerHeight, behavior: "instant" });
