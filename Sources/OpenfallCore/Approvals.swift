@@ -179,7 +179,7 @@ extension AgentPolicy {
   /// `judge`, with the questions the user switched off left out. What is off limits stays so.
   public static func decide(
     _ step: AgentStep, on screen: ScreenState, goal: String, granted: Set<String>,
-    known: [KnownSite] = [], approvals: Approvals
+    known: [KnownSite] = [], approvals: Approvals, elsewhere: [String] = []
   ) -> Verdict {
     guard !approvals.everyday else {
       return judge(step, on: screen, goal: goal, granted: granted, known: known)
@@ -201,7 +201,7 @@ extension AgentPolicy {
       }
     default: return .allow
     }
-    if approvals.serious, let serious = serious(step, on: screen, goal: goal),
+    if approvals.serious, let serious = serious(step, on: screen, goal: goal, elsewhere: elsewhere),
       serious.kind == .paying
         || !approvals.standing.contains(StandingApproval(app: screen.app, kind: serious.kind))
     {
@@ -210,7 +210,33 @@ extension AgentPolicy {
     return .allow
   }
 
-  private static func isMessage(_ control: ScreenControl) -> Bool {
+  /// Something of the user's that a page should not get by itself: an address, a long number, a key,
+  /// a longer passage, or a code or sentence that stood in another app or site, unless the request
+  /// holds it. `elsewhere` is what the task has read in those.
+  static func holdsSomethingPrivate(_ text: String, goal: String, elsewhere: [String] = []) -> Bool {
+    let own = words(ScreenState.folded(text))
+    if own.count >= 4 || text.count(where: \.isNumber) >= 4 {
+      let carried = " " + own.joined(separator: " ") + " "
+      if elsewhere.contains(where: { $0.contains(carried) }) { return true }
+    }
+    let known = goal.lowercased()
+    let pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
+    for piece in pieces where !known.contains(piece.lowercased()) {
+      if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return true }
+      let digits = piece.count(where: \.isNumber)
+      if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return true }
+    }
+    // Numbers are often written with spaces: a phone, a card, an account.
+    let runs = text.matches(of: /[+\d][\d \-().]{6,}\d/)
+    let digitsOfGoal = goal.filter(\.isNumber)
+    if runs.contains(where: { run in
+      let digits = String(run.output).filter(\.isNumber)
+      return digits.count >= 9 && !digitsOfGoal.contains(digits)
+    }) { return true }
+    return words(text).count > 12 && !comesFromGoal(text, goal: goal)
+  }
+
+  static func isMessage(_ control: ScreenControl) -> Bool {
     !Set(words(control.label)).isDisjoint(with: ["message", "comment", "reply", "chat", "post", "email"])
   }
 
@@ -219,7 +245,7 @@ extension AgentPolicy {
   }
 
   static func serious(
-    _ step: AgentStep, on screen: ScreenState, goal: String
+    _ step: AgentStep, on screen: ScreenState, goal: String, elsewhere: [String] = []
   ) -> (kind: SeriousKind, reason: String)? {
     switch step {
     case .click(let id):
@@ -256,21 +282,30 @@ extension AgentPolicy {
         control.isSearch || !Set(words(control.label)).isDisjoint(with: ["search", "filter", "find"])
       let isOwn = comesFromGoal(text, goal: goal)
       if wantsToSend(in: goal) || (isOwn && !(submit && isMessage(control))) { return nil }
-      if submit {
+      // A message is sent with Return; one line of a form is only filled in.
+      if submit, control.kind == .area || isMessage(control) {
         return isSearch
           ? nil : (.sending, "Return may send this text, and your request did not ask for that.")
       }
-      // Pages can read a field as it is typed.
-      if screen.isBrowser, !isSearch, !wants(composing, in: goal) {
+      // Pages can read a field as it is typed. Words the model came up with, such as an airport code
+      // for a city, tell a page nothing. What belongs to the user is another matter.
+      guard screen.isBrowser, !isSearch, !wants(composing, in: goal) else { return nil }
+      if control.kind == .area || isMessage(control) {
         return (.typing, "This text is not from your request, and the page can read it.")
+      }
+      if holdsSomethingPrivate(text, goal: goal, elsewhere: elsewhere) {
+        return (.typing, "This looks private, and your request did not give it. The page can read it.")
       }
       return nil
     case .press(.enter):
-      // Only where something written is waiting to be sent.
-      let hasDraft = screen.controls.contains {
+      // Only where something written is waiting to be sent, and only from there: Return in a search
+      // field or a menu leaves a draft elsewhere on the screen alone.
+      let drafts = screen.controls.filter {
         $0.acceptsText && !$0.isBrowserUI && !$0.value.isEmpty && ($0.kind == .area || isMessage($0))
       }
-      return hasDraft && !wantsToSend(in: goal)
+      let focused = screen.controls.first { $0.isFocused }
+      let isAtDraft = focused.map { focused in drafts.contains { $0.id == focused.id } } ?? drafts.contains(where: isMessage)
+      return isAtDraft && !wantsToSend(in: goal)
         ? (.sending, "Return may send what is written here, and your request did not ask for that.")
         : nil
     default: return nil

@@ -232,6 +232,29 @@ public enum ReasoningEffort {
   }
 }
 
+/// Settings that only make a ChatGPT request faster. They are not promised for every plan and model,
+/// so a request that is turned down for one is asked again without it, and it is left out from then on.
+public enum SpeedField: String, CaseIterable, Sendable {
+  /// Lets OpenAI find what it has cached of the task's last request.
+  case cacheKey = "prompt_cache_key"
+  /// "Fast": answers sooner and uses the plan faster. Only when the user switched it on.
+  case tier = "service_tier"
+
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var refused: Set<String> = []
+  func isUsable(for modelID: String) -> Bool {
+    Self.lock.withLock { !Self.refused.contains(rawValue + "|" + modelID) }
+  }
+  /// Remembers what this answer turned down. False when it was about something else.
+  static func noteRefusal(status: Int, body: Data, of modelID: String, used: [SpeedField]) -> Bool {
+    guard status == 400 else { return false }
+    let text = String(decoding: body.prefix(4096), as: UTF8.self).lowercased()
+    let named = used.filter { text.contains($0.rawValue) }
+    lock.withLock { for field in named { refused.insert(field.rawValue + "|" + modelID) } }
+    return !named.isEmpty
+  }
+}
+
 /// Builds OpenAI Responses API requests per SIWC open-source preview contract.
 /// Explicitly omits Chat Completions fields, SIWC-unsupported fields, and system-role items in `input`.
 public enum ResponsesRequestBuilder {
@@ -243,6 +266,8 @@ public enum ResponsesRequestBuilder {
     credential: ProviderCredential,
     selection: ModelSelection,
     effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
     timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
   ) throws -> URLRequest {
     guard selection.provider == .chatGPT, selection.model.transport == .responses else {
@@ -275,6 +300,8 @@ public enum ResponsesRequestBuilder {
     if let effort = ReasoningEffort.value(effort, for: selection.modelID) {
       body["reasoning"] = ["effort": effort]
     }
+    if let cacheKey, SpeedField.cacheKey.isUsable(for: selection.modelID) { body["prompt_cache_key"] = cacheKey }
+    if isFast, SpeedField.tier.isUsable(for: selection.modelID) { body["service_tier"] = "priority" }
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
@@ -1025,6 +1052,8 @@ public enum ResponsesClient {
     credential: ProviderCredential,
     selection: ModelSelection,
     effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> ResponsesCompletion {
     try await completeWithDiagnostics(
@@ -1033,6 +1062,8 @@ public enum ResponsesClient {
       credential: credential,
       selection: selection,
       effort: effort,
+      cacheKey: cacheKey,
+      isFast: isFast,
       transport: transport,
       limits: .default,
       onDiagnostics: nil
@@ -1047,6 +1078,8 @@ public enum ResponsesClient {
     credential: ProviderCredential,
     selection: ModelSelection,
     effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport,
     limits: ResponsesStreamLimits = .default,
     onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)? = nil
@@ -1111,6 +1144,8 @@ public enum ResponsesClient {
         credential: credential,
         selection: selection,
         effort: effort,
+        cacheKey: cacheKey,
+        isFast: isFast,
         timeoutInterval: limits.requestTimeout
       )
       let (http, lines) = try await transport.streamLines(
@@ -1143,7 +1178,17 @@ public enum ResponsesClient {
         {
           return try await completeWithDiagnostics(
             instructions: instructions, user: user, credential: credential, selection: selection,
-            effort: nil, transport: transport, limits: limits, onDiagnostics: onDiagnostics)
+            effort: nil, cacheKey: cacheKey, isFast: isFast, transport: transport, limits: limits,
+            onDiagnostics: onDiagnostics)
+        }
+        let used = SpeedField.allCases.filter {
+          $0.isUsable(for: selection.modelID) && ($0 == .tier ? isFast : cacheKey != nil)
+        }
+        if SpeedField.noteRefusal(status: http.statusCode, body: errorBody, of: selection.modelID, used: used) {
+          return try await completeWithDiagnostics(
+            instructions: instructions, user: user, credential: credential, selection: selection,
+            effort: effort, cacheKey: cacheKey, isFast: isFast, transport: transport, limits: limits,
+            onDiagnostics: onDiagnostics)
         }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,

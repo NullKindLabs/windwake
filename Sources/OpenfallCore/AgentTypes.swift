@@ -114,8 +114,21 @@ public struct ScreenState: Equatable, Sendable {
     }
   }
 
+  /// The app, and in a browser the site too: what is read in one does not belong into another.
+  var place: String {
+    let address = controls.first { $0.isAddressBar }?.value ?? ""
+    let host = address.split(separator: "/").first { $0.contains(".") && !$0.hasSuffix(":") } ?? ""
+    return isBrowser ? app + "|" + host.lowercased() : app
+  }
+  /// All that can be read here, as plain words, to find out where a text comes from.
+  var allWords: String {
+    " " + lines.map { AgentPolicy.words(Self.folded(Self.content($0))).joined(separator: " ") }
+      .joined(separator: " | ") + " "
+  }
+
   /// A window title without its count of unread messages.
-  private static func topic(_ window: String) -> String {
+  var topic: String { Self.topic(window) }
+  static func topic(_ window: String) -> String {
     window.replacing(/^\s*[\(\[]\d+\+?[\)\]]\s*/, with: "")
   }
 
@@ -126,7 +139,7 @@ public struct ScreenState: Equatable, Sendable {
 
   /// The control here that `id` was on `shown`. New rows above shift the numbers, so it goes by name,
   /// and only when the name means one control on both.
-  private func counterpart(of id: Int, on shown: ScreenState) -> Int? {
+  func counterpart(of id: Int, on shown: ScreenState) -> Int? {
     guard let then = shown.control(id) else { return nil }
     func isSame(_ control: ScreenControl) -> Bool {
       control.kind == then.kind && control.label == then.label && control.isSecure == then.isSecure
@@ -226,7 +239,7 @@ public struct ScreenState: Equatable, Sendable {
     return !part.isEmpty && plain(text).contains(part)
   }
 
-  private static func folded(_ text: String) -> String {
+  static func folded(_ text: String) -> String {
     clean(text, 600).folding(
       options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
       locale: Locale(identifier: "en_US_POSIX"))
@@ -440,11 +453,25 @@ public enum AgentStep: Equatable, Sendable {
   case answer(String)
   case ask(String)
 
-  /// Acts on a control or the keyboard, so another such step may follow without a new decision.
-  /// The rest end what one look at the screen is good for.
+  /// May come after another step of the same reply, without a new decision.
   var canFollow: Bool {
     switch self {
-    case .click, .type, .press: true
+    case .click, .clickText, .openItem, .type, .press, .scroll, .find: true
+    default: false
+    }
+  }
+  /// The control it is for, by its number.
+  var target: Int? {
+    switch self {
+    case .click(let id), .openItem(let id), .type(let id, _, _): id
+    case .scroll(_, let id): id
+    default: nil
+    }
+  }
+  /// Leads to another app or page. Only the first step of a reply may do that.
+  var goesAway: Bool {
+    switch self {
+    case .open, .search, .url: true
     default: false
     }
   }

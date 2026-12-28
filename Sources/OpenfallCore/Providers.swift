@@ -1056,6 +1056,7 @@ public enum ProviderInference {
     selection: ModelSelection,
     sessionID: UUID,
     effort: String = "low",
+    isFast: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     switch selection.model.transport {
@@ -1076,6 +1077,8 @@ public enum ProviderInference {
         credential: credential,
         selection: selection,
         effort: effort,
+        cacheKey: sessionID.uuidString.lowercased(),
+        isFast: isFast,
         transport: transport
       )
       return (result.text, result.tokens ?? 0)

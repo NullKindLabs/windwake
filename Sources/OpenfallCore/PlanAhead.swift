@@ -1,0 +1,262 @@
+import Foundation
+
+/// A step for something that is not on screen yet, such as an entry of a menu that the step before
+/// it opens. It goes by name, and is looked up when its turn comes.
+public struct LaterStep: Equatable, Sendable {
+  public enum Act: Equatable, Sendable {
+    case click, open
+    case type(text: String, submit: Bool)
+  }
+  public let act: Act
+  public let name: String
+  /// Only settles which one is meant when several have the name.
+  public let kind: ScreenControl.Kind?
+  public init(_ act: Act, name: String, kind: ScreenControl.Kind? = nil) {
+    self.act = act
+    self.name = name
+    self.kind = kind
+  }
+  var summary: String {
+    let name = "“\(ScreenState.clean(name, 60))”"
+    return switch act {
+    case .click: "Click \(name)"
+    case .open: "Open \(name)"
+    case .type(let text, _): "Type “\(ScreenState.clean(text, 60))” in \(name)"
+    }
+  }
+}
+
+/// How the task ends once the steps it comes with have worked: what is said, and the words on the
+/// screen that show it. Without those words on screen, nothing is said and the model looks again.
+public struct PlannedFinish: Equatable, Sendable {
+  public let say: String
+  public let see: String
+  public init(say: String, see: String) {
+    self.say = say
+    self.see = see
+  }
+}
+
+/// All that one reply of the model asks for.
+public struct AgentPlan: Equatable, Sendable {
+  public enum Item: Equatable, Sendable {
+    case now(AgentStep)
+    case later(LaterStep)
+  }
+  public let items: [Item]
+  public let finish: PlannedFinish?
+  public let note: String?
+}
+
+/// A step that waits for its turn, with the screen its numbers are from.
+struct PlannedStep {
+  let item: AgentPlan.Item
+  let shown: ScreenState
+  var summary: String {
+    switch item {
+    case .now(let step): step.summary(on: shown)
+    case .later(let step): step.summary
+    }
+  }
+}
+
+/// Finds what a planned step means on the screen there is now, and decides whether it may run there.
+///
+/// The model has not seen this screen. So only what cannot do harm runs without a new look: one thing
+/// that bears the name, in the same app, at most one page further. Anything that sends, pays,
+/// deletes, saves or agrees goes back to the model, which then sees the screen first.
+enum PlanAhead {
+  enum Found: Equatable {
+    case step(AgentStep)
+    /// Not there yet; it may still come.
+    case missing
+    case drop(String)
+  }
+
+  static func resolve(_ planned: PlannedStep, on screen: ScreenState) -> Found {
+    let isSeen = screen.hasSameControls(as: planned.shown)
+    switch planned.item {
+    case .later(let step): return find(step, on: screen, isSeen: isSeen)
+    case .now(let step):
+      if isSeen { return .step(step) }
+      return carry(step, from: planned.shown, to: screen)
+    }
+  }
+
+  /// `step` was made for `shown`. Typing into a form or opening a list adds and removes controls and
+  /// so moves the numbers; the control that was meant is still the same one.
+  private static func carry(_ step: AgentStep, from shown: ScreenState, to screen: ScreenState) -> Found {
+    guard screen.app == shown.app else { return .drop("another app is in front") }
+    func same(_ id: Int, _ make: (Int) -> AgentStep) -> Found {
+      guard let old = shown.control(id) else { return .drop("it is not on screen") }
+      guard let now = screen.counterpart(of: id, on: shown) else { return .drop("it is not there any more") }
+      // The same button may mean something else once a question is in front of it.
+      if AgentPolicy.isRisky(old.label), screen.topic != shown.topic || asks(screen, since: shown) {
+        return .drop("the screen has to be looked at first")
+      }
+      return .step(make(now))
+    }
+    switch step {
+    case .click(let id): return same(id) { .click($0) }
+    case .openItem(let id): return same(id) { .openItem($0) }
+    case .type(let id, let text, let submit): return same(id) { .type(id: $0, text: text, submit: submit) }
+    case .clickText(let text):
+      guard !AgentPolicy.isRisky(text) else { return .drop("the screen has to be looked at first") }
+      return screen.line(named: text) == nil ? .missing : .step(step)
+    case .press(let key):
+      switch key {
+      case .enter: return entersHarmlessly(on: screen) ? .step(step) : .drop("the screen has to be looked at first")
+      case .closeTab: return .drop("the screen has to be looked at first")
+      default: return .step(step)
+      }
+    case .find: return .step(step)
+    case .scroll(let direction, let id):
+      guard let id else { return .step(step) }
+      return same(id) { .scroll(direction, in: $0) }
+    default: return .drop("the screen has to be looked at first")
+    }
+  }
+
+  private static func find(_ step: LaterStep, on screen: ScreenState, isSeen: Bool) -> Found {
+    let types = if case .type = step.act { true } else { false }
+    switch screen.named(step.name, kind: step.kind, forTyping: types) {
+    case .none:
+      // Some pages make plain text work like a button.
+      if !types, !AgentPolicy.isRisky(step.name), screen.line(named: step.name) != nil {
+        return .step(.clickText(step.name))
+      }
+      return .missing
+    case .several: return .drop("several things are called “\(ScreenState.clean(step.name, 60))”")
+    case .one(let id):
+      guard let control = screen.control(id) else { return .missing }
+      if control.isSecure { return .drop("password fields are off limits") }
+      if !types, !control.acceptsText, AgentPolicy.isRisky(control.label), !isSeen {
+        return .drop("the screen has to be looked at first")
+      }
+      switch step.act {
+      case .click: return .step(.click(id))
+      case .open: return .step(.openItem(id))
+      case .type(let text, let submit):
+        // Return in a field nobody has seen could send something.
+        let isSearch = control.isSearch || control.isAddressBar
+          || !Set(AgentPolicy.words(control.label)).isDisjoint(with: ["search", "filter", "find"])
+        return .step(.type(id: id, text: text, submit: submit && (isSearch || isSeen)))
+      }
+    }
+  }
+
+  /// Return picks the first entry of a list or starts a search; in a message it would send.
+  private static func entersHarmlessly(on screen: ScreenState) -> Bool {
+    screen.controls.contains { $0.isFocused && $0.kind == .field && !$0.isSecure && !AgentPolicy.isMessage($0) }
+  }
+
+  private static let answers: Set<String> = [
+    "ok", "cancel", "yes", "no", "close", "dismiss", "got it", "accept", "allow", "agree", "continue",
+    "not now", "don't allow", "confirm",
+  ]
+  /// A question came up that was not there before.
+  static func asks(_ screen: ScreenState, since before: ScreenState) -> Bool {
+    func buttons(_ screen: ScreenState) -> Set<String> {
+      Set(
+        screen.controls.filter { !$0.isBrowserUI && ($0.kind == .button || $0.kind == .link) }
+          .map { $0.label.lowercased().trimmingCharacters(in: .whitespaces) }
+      ).intersection(answers)
+    }
+    return !buttons(screen).subtracting(buttons(before)).isEmpty
+  }
+
+  // MARK: The end
+
+  private static let troubles: Set<String> = [
+    "error", "failed", "failure", "unable", "invalid", "required", "denied", "expired", "oops",
+    "wrong", "unavailable", "couldn't", "cannot", "can't", "unsaved",
+  ]
+  private static let questions: Set<String> = [
+    "what", "what's", "which", "who", "whose", "when", "where", "why", "how", "is", "are", "does", "do",
+    "did", "was", "were", "should",
+  ]
+  private static let telling: Set<String> = [
+    "summarize", "summarise", "explain", "compare", "read", "count", "cheapest", "best",
+    "price", "check", "describe", "report", "list", "recommend",
+  ]
+
+  /// The user wants to know something. That is answered from the screen, never foretold.
+  static func wantsAnswer(_ goal: String) -> Bool {
+    let clauses = goal.lowercased().replacingOccurrences(of: "’", with: "'").split { ".;,!?\n".contains($0) }
+    if goal.contains("?") { return true }
+    for clause in clauses {
+      let words = clause.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+      let lead = words.drop { ["and", "then", "also", "please", "so", "okay", "ok", "hey"].contains($0) }
+      if let first = lead.first, questions.contains(first) { return true }
+      for (index, word) in words.enumerated() {
+        if telling.contains(word) { return true }
+        if ["find", "get", "give", "show", "let", "tell"].contains(word), index + 1 < words.count, words[index + 1] == "me",
+          word != "show"
+        { return true }
+        if questions.contains(word), index > 0, ["me", "out", "and", "see", "then", "tell"].contains(words[index - 1]) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /// True only when the screen itself shows that it worked: the words are there now and were not
+  /// before the steps, and nothing went wrong or asks something.
+  static func isReached(_ finish: PlannedFinish, from before: ScreenState, to now: ScreenState, goal: String) -> Bool {
+    guard !wantsAnswer(goal), !asks(now, since: before) else { return false }
+    let old = Set(before.lines.map { ScreenState.folded(ScreenState.content($0)) })
+    let fresh = now.lines.indices.filter { !now.hidden.contains($0) }
+      .filter { !old.contains(ScreenState.folded(ScreenState.content(now.lines[$0]))) }
+    let hasTrouble = fresh.contains { index in
+      let words = ScreenState.content(now.lines[index]).lowercased().replacingOccurrences(of: "’", with: "'")
+        .split { !$0.isLetter && $0 != "'" }.map(String.init)
+      return words.count < 40 && !troubles.isDisjoint(with: words)
+    }
+    guard !hasTrouble else { return false }
+    let sends = AgentPolicy.wantsToSend(in: goal)
+    let title = ScreenState.folded(now.window) != ScreenState.folded(before.window) && ScreenState.says(now.window, finish.see)
+    return title
+      || fresh.contains { index in
+        // What still stands in a field has not been sent.
+        if sends, case .control(let control) = now.lines[index], control.acceptsText { return false }
+        if case .control(let control) = now.lines[index], control.isBrowserUI, !control.isAddressBar { return false }
+        return ScreenState.says(ScreenState.content(now.lines[index]), finish.see)
+      }
+  }
+}
+
+extension ScreenState {
+  enum Named: Equatable { case none, several, one(Int) }
+
+  /// The control called `name`: the same words first, then the one that begins with them, such as
+  /// "Varanasi (VNS), India" for "Varanasi". What is in view comes before what is not.
+  func named(_ name: String, kind: ScreenControl.Kind?, forTyping types: Bool) -> Named {
+    let wanted = AgentPolicy.words(Self.folded(name))
+    guard !wanted.isEmpty else { return .none }
+    var all: [(control: ScreenControl, words: [String], isHidden: Bool)] = []
+    for (index, line) in lines.enumerated() {
+      guard case .control(let control) = line, !control.isBrowserUI, !types || control.acceptsText else { continue }
+      all.append((control, AgentPolicy.words(Self.folded(control.label)), hidden.contains(index)))
+    }
+    for fits in [{ $0 == wanted }, { $0.starts(with: wanted) }] as [([String]) -> Bool] {
+      var found = all.filter { fits($0.words) }
+      guard !found.isEmpty else { continue }
+      for narrow in [{ $0.control.kind == kind }, { !$0.isHidden }]
+        as [((control: ScreenControl, words: [String], isHidden: Bool)) -> Bool] where found.count > 1
+      {
+        let less = found.filter(narrow)
+        if !less.isEmpty { found = less }
+      }
+      return found.count == 1 ? .one(found[0].control.id) : .several
+    }
+    return .none
+  }
+
+  /// All the words of `part`, in their order.
+  static func says(_ text: String, _ part: String) -> Bool {
+    let words = AgentPolicy.words(folded(part))
+    return !words.isEmpty
+      && (" " + AgentPolicy.words(folded(text)).joined(separator: " ") + " ").contains(" " + words.joined(separator: " ") + " ")
+  }
+}

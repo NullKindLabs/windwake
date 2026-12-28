@@ -1,5 +1,5 @@
 import Foundation
-import OpenfallCore
+@testable import OpenfallCore
 
 struct BarTests {
   private func noise(_ seconds: Double, _ amplitude: Float) -> [Float] {
@@ -253,12 +253,13 @@ struct BarTests {
       return AgentPolicy.decide(
         .click(1), on: screen, goal: goal, granted: granted, approvals: Approvals())
     }
-    func write(_ text: String, in label: String, _ goal: String, submit: Bool) -> AgentPolicy.Verdict {
+    func write(_ text: String, in label: String, _ goal: String, submit: Bool, elsewhere: [String] = []) -> AgentPolicy.Verdict {
       let screen = ScreenState(
         app: "Web", window: "", isBrowser: true,
         lines: [.control(ScreenControl(id: 1, kind: .field, label: label))])
       return AgentPolicy.decide(
-        .type(id: 1, text: text, submit: submit), on: screen, goal: goal, granted: ["Web"], approvals: Approvals())
+        .type(id: 1, text: text, submit: submit), on: screen, goal: goal, granted: ["Web"], approvals: Approvals(),
+        elsewhere: elsewhere.map { ScreenState(app: "Mail", window: "", lines: [.text($0)]).allWords })
     }
     func asks(_ verdict: AgentPolicy.Verdict) -> Bool { if case .confirm = verdict { true } else { false } }
     func refuses(_ verdict: AgentPolicy.Verdict) -> Bool { if case .refuse = verdict { true } else { false } }
@@ -286,7 +287,11 @@ struct BarTests {
     expect(asks(decide("Buy now", "read reviews", .link)))
     // An app the model was not shown is not acted in.
     expect(refuses(decide("Next", "read the news", granted: [])))
-    expect(asks(write("secret from the page", in: "Name", "read the article", submit: false)))
+    // Words found for the request are typed without a question; what stood somewhere else is not.
+    expect(write("Zurich", in: "Name", "find trips to the biggest Swiss city", submit: false) == .allow)
+    expect(asks(write("secret from the mail", in: "Name", "read the article", submit: false, elsewhere: ["Note: Secret from the mail."])))
+    expect(asks(write("4821", in: "Name", "read the article", submit: false, elsewhere: ["Your code is 4821"])))
+    expect(write("4821", in: "Name", "enter 4821", submit: false, elsewhere: ["Your code is 4821"]) == .allow)
     expect(asks(write("order", in: "Message", "find my order", submit: true)))
     expect(asks(write("secret words", in: "Message", "tell me what is on this page", submit: true)))
     expect(write("login errors", in: "Search logs", "why can nobody sign in", submit: true) == .allow)

@@ -116,7 +116,9 @@ import SwiftUI
       browser: browser.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) })
     loop.start(
       goal: goal, granted: named,
-      brain: ProviderBrain(selection: selection, credentialProvider: credentialProvider),
+      brain: ProviderBrain(
+        selection: selection, isFast: UserDefaults.standard.bool(forKey: "chatGPTFast"),
+        credentialProvider: credentialProvider),
       // Other sites only distract once the right one is open.
       // What the bar already opened is not opened again.
       sites: match.best.map { [$0] } ?? match.close, opening: already.isEmpty ? match.best : nil,
