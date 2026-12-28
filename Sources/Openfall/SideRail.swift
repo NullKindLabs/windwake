@@ -430,7 +430,7 @@ private struct RailQuestion: View {
       }
       .accessibilityLabel("What to change in the message")
     }
-    if let offer = loop.approvalOffer, offer.approval.kind != .paying {
+    if !loop.isForeign, let offer = loop.approvalOffer, offer.approval.kind != .paying {
       let what = offer.approval.kind.title
       Button(offer.canLast ? "Always allow \(what) in \(offer.approval.app)" : "Allow \(what) until this is done") {
         decide(loop) { loop.allow(offer.canLast ? .always : .task) }
@@ -744,9 +744,11 @@ private struct RailStopped: View {
         .foregroundStyle(Look.quiet)
         .fixedSize(horizontal: false, vertical: true)
       HStack(spacing: 12) {
-        Button("Try again") { bar.retryLast() }
-          .buttonStyle(WordButton(isMain: true))
-          .accessibilityLabel("Retry task")
+        if bar.canRetry {
+          Button("Try again") { bar.retryLast() }
+            .buttonStyle(WordButton(isMain: true))
+            .accessibilityLabel("Retry task")
+        }
         if failure?.primaryActions.contains(.openAISettings) == true, let open = bar.openAISettings {
           Button("AI settings", action: open).buttonStyle(PlainWord())
         } else if failure?.primaryActions.contains(.openAccessibilitySettings) == true,

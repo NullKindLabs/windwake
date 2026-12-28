@@ -9,6 +9,7 @@ enum MenuBar {
   struct Path: Sendable {
     let items: [AXRef]
     let names: [String]
+    let pid: pid_t
   }
 
   private static func items(in menu: AXUIElement) -> [(element: AXUIElement, name: String)] {
@@ -46,7 +47,7 @@ enum MenuBar {
       }
       here = items(in: menu)
     }
-    return Path(items: found.map { AXRef(element: $0.element) }, names: found.map(\.name))
+    return Path(items: found.map { AXRef(element: $0.element) }, names: found.map(\.name), pid: pid)
   }
   private static func isOutside(_ name: String) -> Bool {
     ["services", "dienste", "servicios", "servizi", "serviços", "सेवाएँ"].contains(name.lowercased())
@@ -87,7 +88,7 @@ enum MenuBar {
   static func shown(_ path: Path) -> (rect: CGRect, isLast: Bool)? {
     for (index, item) in path.items.enumerated().reversed() {
       if index > 0, let menu = ScreenReader.element(ScreenReader.attribute(item.element, kAXParentAttribute)),
-        !isOpen(menu)
+        !isOpen(menu, pid: path.pid)
       {
         continue
       }
@@ -98,12 +99,13 @@ enum MenuBar {
     return nil
   }
   /// A closed menu keeps the size it had. Only the one that is open is a window on the screen.
-  private static func isOpen(_ menu: AXUIElement) -> Bool {
+  private static func isOpen(_ menu: AXUIElement, pid: pid_t) -> Bool {
     let place = ScreenReader.attributes(menu, [kAXPositionAttribute, kAXSizeAttribute])
     guard let rect = ScreenReader.frame(place[0], place[1]), rect.width > 1, rect.height > 1 else { return false }
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     return windows.contains { window in
-      guard window[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.popUpMenuWindow)),
+      guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+        window[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.popUpMenuWindow)),
         let bounds = window[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds)
       else { return false }
       let both = frame.intersection(rect)

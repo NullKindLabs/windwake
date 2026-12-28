@@ -55,6 +55,16 @@ extension ResponsesTokenUsage {
   }
 }
 
+/// What a request had used when it failed.
+final class LastUse: @unchecked Sendable {
+  private let lock = NSLock()
+  private var last: TokenUse?
+  var value: TokenUse? {
+    get { lock.withLock { last } }
+    set { lock.withLock { last = newValue } }
+  }
+}
+
 /// How a stream ended, for one that threw.
 private final class LastDiagnostics: @unchecked Sendable {
   private let lock = NSLock()
@@ -66,6 +76,7 @@ private final class LastDiagnostics: @unchecked Sendable {
   /// An answer that began was paid for, however it ended.
   func wasted(sent: Int) -> TokenUse? {
     guard let value, value.eventCount > 0 else { return nil }
+    // Each token comes wrapped in an event many times its size.
     return value.usage?.use ?? .estimate(sent: sent, received: value.bytesReceived / 4)
   }
 }

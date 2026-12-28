@@ -707,6 +707,7 @@ import SwiftUI
   /// Hides the overlay and stops foreground listening WITHOUT stopping an active task
   /// or discarding queued instructions.
   func dismiss() {
+    if isWatching { return releaseKeyboard() }
     if early != nil { stopActiveTask(reason: "Stopped before the end of your request.") }
     pauseStart()
     cancelPendingLocalActions()
@@ -802,6 +803,8 @@ import SwiftUI
 
   /// Ends listening too. When a task is running, dismisses the overlay while letting it continue.
   func close() {
+    // Nobody is watched out of sight.
+    if isWatching { return releaseKeyboard() }
     if isTaskActive {
       dismiss()
       return
@@ -896,7 +899,11 @@ import SwiftUI
     show(takesKeyboard: false)
   }
 
+  /// What a program asked for is its own to repeat, with what the user has allowed it.
+  var canRetry: Bool { task?.isForeign != true }
+
   func retryLast() {
+    guard canRetry else { return }
     let req = task?.goal.isEmpty == false ? task!.goal : lastRequest
     guard !req.isEmpty else { return }
     if let onRetry {

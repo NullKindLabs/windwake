@@ -21,6 +21,8 @@ enum KeyStore {
     var outcome: Outcome
     var result: String
     var origin: TaskOrigin = .unknown
+    /// Asked for by a coding agent. Only that can ask for it again, never the user's own name for it.
+    var isForeign = false
     var performanceSummary: String? = nil
     var performanceDetail: String? = nil
   }
@@ -424,11 +426,11 @@ enum KeyStore {
     door.start = { [weak self] goal, guest, isKnown, brain in
       guard let self else { return "Windwake is closing." }
       guard !Desktop.isLocked else { return "The screen is locked, so no app can be used. Try again once the user is back." }
-      guard !bar.isTakingWords, !bar.isStarting, !recorder.isOn else { return "The user is talking to Windwake. Try again in a minute." }
+      guard !bar.isTakingWords, !bar.isStarting, bar.text.isEmpty, !recorder.isOn else { return "The user is talking to Windwake. Try again in a minute." }
       agent.loop.onForeignAllowed = { [weak self] in self?.door.allowed(guest) }
       if let problem = agent.start(goal: goal, from: guest, isKnown: isKnown, brain: brain) { return problem }
       lastRunOrigin = .localCommand
-      record("\(guest.name): \(goal)", .running, "", origin: .localCommand)
+      record("\(guest.name): \(goal)", .running, "", origin: .localCommand, isForeign: true)
       bar.showForeign()
       return nil
     }
@@ -441,7 +443,7 @@ enum KeyStore {
       guard let self else { return true }
       return agent.loop.state.isActive || bar.isTakingWords || bar.isStarting || !bar.text.isEmpty
     }
-    kept.lastRequest = { [weak self] in self?.activity.first { $0.outcome == .done }?.request }
+    kept.lastRequest = { [weak self] in self?.activity.first { $0.outcome == .done && !$0.isForeign }?.request }
     kept.tell = { [weak self] in self?.bar.tell($0) }
     kept.run = { [weak self] request, app in
       guard let self else { return }
@@ -545,6 +547,7 @@ enum KeyStore {
     _ outcome: Activity.Outcome,
     _ result: String,
     origin: TaskOrigin = .unknown,
+    isForeign: Bool = false,
     performanceSummary: String? = nil,
     performanceDetail: String? = nil
   ) {
@@ -554,6 +557,7 @@ enum KeyStore {
         outcome: outcome,
         result: result,
         origin: origin,
+        isForeign: isForeign,
         performanceSummary: performanceSummary,
         performanceDetail: performanceDetail
       ),

@@ -151,7 +151,7 @@ struct AgentCard: View {
                   .accessibilityLabel("Open Accessibility settings")
               }
             }
-            if let onRetry {
+            if !loop.isForeign, let onRetry {
               Button("Retry", action: onRetry)
                 .buttonStyle(WordButton(isMain: true))
                 .accessibilityLabel("Retry task")
@@ -428,7 +428,7 @@ struct AgentCard: View {
       .accessibilityLabel(approvalSpokenLabel(details))
 
       HStack(spacing: 8) {
-        if let offer = loop.approvalOffer, offer.approval.kind != .paying {
+        if !loop.isForeign, let offer = loop.approvalOffer, offer.approval.kind != .paying {
           let what = offer.approval.kind.title
           let label = offer.canLast ? "Always allow \(what)" : "Allow \(what) for this task"
           Button(label) {

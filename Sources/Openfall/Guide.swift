@@ -21,6 +21,8 @@ import OpenfallCore
     let rect: CGRect
     /// The user is where the step ends: false while a menu on the way to it is still closed.
     var isLast = true
+    /// The cursor is in this field.
+    var isFocused = false
   }
   static let longest = Duration.seconds(300)
 
@@ -31,6 +33,10 @@ import OpenfallCore
   private let look: @Sendable () -> Place?
   private var place: Place?
   private var hasPressed = false
+  /// A ring that is hidden asks for nothing, so nothing done there counts.
+  private var isShown = false
+  /// What they type goes into the field that is shown.
+  private var isInField = false
   private var typed = 0
   private var misses = 0
   private var monitor: Any?
@@ -50,9 +56,9 @@ import OpenfallCore
   }
 
   func wait(from first: Place) async -> End {
-    place = first
-    Marks.shared.show(at: first.rect, saying: text)
+    (place, isInField) = (first, first.isFocused)
     listen()
+    if isInFront { show(first.rect) }
     defer { stop() }
     let clock = Task { [weak self] in
       while let self, !Task.isCancelled {
@@ -77,6 +83,15 @@ import OpenfallCore
     ending?.resume(returning: end)
     ending = nil
     Marks.shared.remove()
+  }
+
+  private func show(_ rect: CGRect, isNew: Bool = false) {
+    isShown = true
+    Marks.shared.show(at: rect, saying: text, isNew: isNew)
+  }
+  private func hide() {
+    isShown = false
+    Marks.shared.hide()
   }
 
   private func stop() {
@@ -107,7 +122,7 @@ import OpenfallCore
   /// A ring over another app would point at the wrong thing.
   private func frontChanged() {
     let front = NSWorkspace.shared.frontmostApplication
-    if front == app || front == .current { lookAgain(after: .milliseconds(150)) } else { Marks.shared.hide() }
+    if front == app || front == .current { lookAgain(after: .milliseconds(150)) } else { hide() }
   }
   private var isInFront: Bool {
     let front = NSWorkspace.shared.frontmostApplication
@@ -119,12 +134,15 @@ import OpenfallCore
 
   private func heard(_ event: NSEvent, at spot: CGPoint) {
     if event.type != .mouseMoved { lastInput = .now }
-    let isOnIt = place?.rect.insetBy(dx: -4, dy: -4).contains(spot) == true
+    // Keys and clicks for another app say nothing about this one.
+    guard isInFront else { return hasPressed = false }
+    let isOnIt = isShown && place?.rect.insetBy(dx: -4, dy: -4).contains(spot) == true
     switch event.type {
     case .leftMouseDown:
       hasPressed = isOnIt
       // They went on to the next thing after typing.
-      if takesText, typed > 0, !isOnIt { finish(.done) }
+      if takesText, typed > 0, isShown, !isOnIt { return finish(.done) }
+      if isOnIt { isInField = true }
     case .leftMouseUp:
       // A menu can also be opened, and its command chosen, in one long press.
       let isChosen = isOnIt && place?.isLast == true && (hasPressed || isMenu)
@@ -137,16 +155,20 @@ import OpenfallCore
       // Submenus open under the pointer.
       if place?.isLast == false { lookAgain(after: .milliseconds(80)) }
     case .scrollWheel:
-      Marks.shared.hide()
+      hide()
       lookAgain(after: .milliseconds(140), isMoved: true)
     case .keyDown:
-      if takesText, event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 48 { return finish(.done) }
-      guard takesText else { return lookAgain(after: .milliseconds(200)) }
+      guard takesText, isInField else { return lookAgain(after: .milliseconds(120)) }
+      if [36, 76, 48].contains(event.keyCode) { return finish(.done) }
+      // Copying from it or closing its window fills in nothing. Pasting does.
+      if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() != "v" {
+        return lookAgain(after: .milliseconds(120))
+      }
       typed += 1
       pausing?.cancel()
       pausing = Task { [weak self] in
         try? await Task.sleep(for: .milliseconds(2500))
-        if !Task.isCancelled { self?.finish(.done) }
+        if !Task.isCancelled, let self, self.isInField, self.isInFront { self.finish(.done) }
       }
     default: lookAgain(after: .milliseconds(150))
     }
@@ -173,7 +195,7 @@ import OpenfallCore
 
   private func found(_ now: Place?) {
     guard let now else {
-      Marks.shared.hide()
+      hide()
       misses += 1
       // What was pressed is gone, as a menu is once something was chosen in it.
       if hasPressed { return finish(.done) }
@@ -184,7 +206,12 @@ import OpenfallCore
     let isNew = place?.isLast != now.isLast
     if place?.isLast == false { startedInMenu = true }
     place = now
-    guard isInFront else { return Marks.shared.hide() }
-    Marks.shared.show(at: now.rect, saying: text, isNew: isNew)
+    if takesText {
+      // They filled it in and went on.
+      if isInField, !now.isFocused, typed > 0, isInFront { return finish(.done) }
+      isInField = now.isFocused
+    }
+    guard isInFront else { return hide() }
+    show(now.rect, isNew: isNew)
   }
 }

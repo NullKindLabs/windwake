@@ -2411,17 +2411,21 @@ public enum VisualRequestBuilder {
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     // A picture is a good thousand tokens of its own.
-    try await Spending.shared.metered(selection, sent: system.utf8.count + user.utf8.count + 6_000) {
+    let sent = system.utf8.count + user.utf8.count + 6_000
+    let last = LastUse()
+    return try await Spending.shared.metered(selection, sent: sent, wasted: { last.value }) {
       let (text, tokens, use) = try await send(
         system: system, user: user, visualFrame: visualFrame, credential: credential, selection: selection,
-        sessionID: sessionID, effort: effort, transport: transport)
+        sessionID: sessionID, effort: effort, transport: transport,
+        onUse: { last.value = $0 ?? last.value ?? .estimate(sent: sent) })
       return ((text, tokens), use)
     }
   }
 
   private static func send(
     system: String, user: String, visualFrame: AuthorizedVisualFrame, credential: ProviderCredential,
-    selection: ModelSelection, sessionID: UUID, effort: String?, transport: any HTTPTransport
+    selection: ModelSelection, sessionID: UUID, effort: String?, transport: any HTTPTransport,
+    onUse: (TokenUse?) -> Void
   ) async throws -> (String, tokens: Int, TokenUse?) {
     let token = try credential.bearerToken()
     switch selection.model.transport {
@@ -2446,6 +2450,7 @@ public enum VisualRequestBuilder {
           secrets: [token]
         )
       }
+      onUse(Planner.use(in: data))
       let reply = try JSONDecoder().decode(Planner.Reply.self, from: data)
       guard let content = reply.choices.first?.message.content else {
         throw Problem("Empty response.")
@@ -2474,7 +2479,7 @@ public enum VisualRequestBuilder {
         {
           return try await send(
             system: system, user: user, visualFrame: visualFrame, credential: credential,
-            selection: selection, sessionID: sessionID, effort: nil, transport: transport)
+            selection: selection, sessionID: sessionID, effort: nil, transport: transport, onUse: onUse)
         }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,
@@ -2485,8 +2490,14 @@ public enum VisualRequestBuilder {
         )
       }
       var parser = ResponsesSSEParser(secrets: [token])
+      var hasBegun = false
       for try await line in lines {
         try Task.checkCancellation()
+        // An answer that began is paid for, however it ends.
+        if !hasBegun || parser.lastUsage != nil {
+          hasBegun = true
+          onUse(parser.lastUsage?.use)
+        }
         if let completed = try parser.feed(line: line) {
           return (completed.text, completed.tokens ?? 0, parser.lastUsage?.use)
         }

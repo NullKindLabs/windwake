@@ -47,6 +47,14 @@ public struct AgentPlan: Equatable, Sendable {
   public enum Item: Equatable, Sendable {
     case now(AgentStep)
     case later(LaterStep)
+    var isShow: Bool {
+      switch self {
+      case .now(let step): return step.isShow
+      case .later(let step):
+        if case .show = step.act { return true }
+        return false
+      }
+    }
     /// Changes nothing and waits for nobody.
     var pointsOut: Bool {
       switch self {
@@ -66,14 +74,7 @@ public struct AgentPlan: Equatable, Sendable {
 struct PlannedStep {
   let item: AgentPlan.Item
   let shown: ScreenState
-  var isShow: Bool {
-    switch item {
-    case .now(let step): return step.isShow
-    case .later(let step):
-      if case .show = step.act { return true }
-      return false
-    }
-  }
+  var isShow: Bool { item.isShow }
   var summary: String {
     switch item {
     case .now(let step): step.summary(on: shown)
@@ -355,7 +356,8 @@ extension ScreenState {
   /// The control called `name`: the same words first, then the one that begins with them, such as
   /// "Varanasi (VNS), India" for "Varanasi". What is in view comes before what is not.
   ///
-  /// With `isLoose` numbers in it may differ: "Inbox 12" is still the "Inbox 9" of yesterday.
+  /// With `isLoose` a count at the end may differ: "Inbox (12)" is still the "Inbox (9)" of yesterday.
+  /// Any other number is part of a name, as in "Account 123".
   func named(_ name: String, kind: ScreenControl.Kind?, forTyping types: Bool, isLoose: Bool = false) -> Named {
     let wanted = AgentPolicy.words(Self.folded(name))
     guard !wanted.isEmpty else { return .none }
@@ -364,11 +366,17 @@ extension ScreenState {
       guard case .control(let control) = line, !control.isBrowserUI, !types || control.acceptsText else { continue }
       all.append((control, AgentPolicy.words(Self.folded(control.label)), hidden.contains(index)))
     }
-    let plain = wanted.filter { !$0.contains(where: \.isNumber) }
-    var ways = [{ $0 == wanted }, { $0.starts(with: wanted) }] as [([String]) -> Bool]
-    if isLoose, !plain.isEmpty { ways.append { $0.filter { !$0.contains(where: \.isNumber) } == plain } }
+    func uncounted(_ text: String) -> String? {
+      guard let count = text.firstMatch(of: /\s*[(\[]\s*[\d.,]{1,7}\+?\s*[)\]]\s*$/) else { return nil }
+      return Self.folded(String(text[..<count.range.lowerBound]))
+    }
+    var ways = [{ $0.words == wanted }, { $0.words.starts(with: wanted) }]
+      as [((control: ScreenControl, words: [String], isHidden: Bool)) -> Bool]
+    if isLoose, let plain = uncounted(name), !plain.isEmpty {
+      ways.append { (uncounted($0.control.label) ?? Self.folded($0.control.label)) == plain }
+    }
     for fits in ways {
-      var found = all.filter { fits($0.words) }
+      var found = all.filter(fits)
       guard !found.isEmpty else { continue }
       for narrow in [{ $0.control.kind == kind }, { !$0.isHidden }]
         as [((control: ScreenControl, words: [String], isHidden: Bool)) -> Bool] where found.count > 1

@@ -149,12 +149,35 @@ public struct Lesson: Equatable, Sendable {
 
   public mutating func remove(at index: Int) { if steps.indices.contains(index) { steps.remove(at: index) } }
 
+  /// The name of a field for something secret that is not hidden while it is typed.
+  public static func isSensitive(field name: String) -> Bool {
+    let words = AgentPolicy.words(ScreenState.folded(name))
+    let secret: Set<String> = [
+      "password", "passcode", "passphrase", "pin", "otp", "totp", "2fa", "mfa", "cvv", "cvc", "ssn", "iban", "secret", "token",
+      "kennwort", "passwort", "geheimzahl", "contrasena", "captcha",
+    ]
+    if !secret.isDisjoint(with: words) || words == ["code"] { return true }
+    let whole = " " + words.joined(separator: " ") + " "
+    return [
+      " security code ", " verification code ", " login code ", " access code ", " authentication code ", " auth code ", " one time ",
+      " digit code ", " backup code ", " recovery code ", " card number ", " account number ", " credit card ", " api key ",
+      " private key ", " mot de passe ", " code de verification ", " codigo de verificacion ", " kartennummer ",
+    ].contains { whole.contains($0) }
+  }
+
   /// A code, a card or an account number does not belong into a file.
   static func isPrivate(_ text: String) -> Bool {
-    text.split(whereSeparator: \.isWhitespace).contains { piece in
+    // One word of letters and digits such as AB1234 is a code. "Q3" and "v2" are not.
+    let bare = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if bare.count >= 6, !bare.contains(where: \.isWhitespace), !bare.contains("@"), !bare.contains("://"), !bare.contains("."),
+      bare.contains(where: \.isLetter), bare.count(where: \.isNumber) >= 3
+    {
+      return true
+    }
+    return text.split(whereSeparator: \.isWhitespace).contains { piece in
       piece.count >= 16 && piece.contains(where: \.isNumber) && piece.contains(where: \.isLetter)
     } || text.matches(of: /[+\d][\d \-().]{6,}\d/).contains { $0.output.count(where: \.isNumber) >= 9 }
-      || text.wholeMatch(of: /\s*\d{4,8}\s*/) != nil
+      || text.wholeMatch(of: /\s*\d(?:[ \-]?\d){3,8}\s*/) != nil
   }
 
   /// A typed address without what may hold a secret, or nil when it is words to search for.
@@ -174,6 +197,19 @@ public struct Lesson: Equatable, Sendable {
       return isPlain(item.value ?? "") && !secret.contains { name.contains($0) } && !name.hasPrefix("utm_")
     }
     parts.queryItems = kept.isEmpty ? nil : Array(kept.prefix(6))
+    // "/reset/3fa9…" lets in whoever has it.
+    let keys: Set<String> = [
+      "reset", "verify", "verification", "confirm", "invite", "invitation", "token", "magic", "auth", "login", "signin", "activate", "unsubscribe",
+      "password", "secret", "key",
+    ]
+    var way: [Substring] = [], isKeyNext = false
+    for piece in parts.path.split(separator: "/", omittingEmptySubsequences: false) {
+      let words = AgentPolicy.words(String(piece))
+      if isKeyNext, piece.contains(where: \.isNumber) || piece.count >= 16 { break }
+      isKeyNext = isKeyNext || !keys.isDisjoint(with: words)
+      way.append(piece)
+    }
+    parts.path = way.joined(separator: "/")
     if let fragment = parts.fragment, !isPlain(fragment) || fragment.contains("=") { parts.fragment = nil }
     parts.user = nil
     parts.password = nil

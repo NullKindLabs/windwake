@@ -1164,9 +1164,19 @@ enum ScreenReader {
     return try await Task.detached(priority: .userInitiated) { try MenuBar.find(path, pid: pid, app: name) }.value
   }
 
+  func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String] {
+    guard let app = current, name(of: app) == screen.app else { return path }
+    return try await menu(path, of: app).names
+  }
+
   private func choose(_ path: [String], on screen: ScreenState) async throws {
     let app = try await front(screen)
     let found = try await menu(path, of: app)
+    try Task.checkCancellation()
+    // The names were judged, so only a command with just these names is chosen.
+    guard found.names == path else {
+      throw Problem("That menu changed. It has “\(ScreenState.clean(found.names.joined(separator: " > "), 100))” now.")
+    }
     guard let item = found.items.last?.element else { return }
     guard !MenuBar.opensMenu(item) else {
       throw Problem("“\(ScreenState.clean(found.names.last ?? "", 60))” is a menu. Name the command in it too.")
@@ -1177,7 +1187,11 @@ enum ScreenReader {
     try requireControl()
     guard app.isActive else { throw Problem("\(screen.app) is not in front any more.") }
     pointer?.point(at: found.items.first.flatMap { Self.frame(of: $0.element) }, doing: "Choose \(found.names.last ?? "")", presses: true)
-    let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+    let press = AXRef(element: item)
+    let result = await Task.detached(priority: .userInitiated) {
+      AXUIElementSetMessagingTimeout(press.element, 1)
+      return AXUIElementPerformAction(press.element, kAXPressAction as CFString)
+    }.value
     // An app that opens a question at once answers only when that is closed.
     guard result == .success || result == .cannotComplete else { throw Problem("That command could not be chosen.") }
   }
@@ -1188,13 +1202,20 @@ enum ScreenReader {
   /// The user did nothing for so long that the task has no use any more.
   var onIdleGuide: (() -> Void)?
 
-  func endShow(isDone: Bool) { guide?.finish(isDone ? .next : .left) }
+  /// What the user said while the place was still being looked up.
+  private var earlyEnd: Guide.End?
+
+  func endShow(isDone: Bool) {
+    let end: Guide.End = isDone ? .next : .left
+    if let guide { guide.finish(end) } else { earlyEnd = end }
+  }
 
   private func show(_ step: AgentStep, on screen: ScreenState) async throws {
     outcome = nil
     before = nil
     isUntouched = false
     lastClick = nil
+    earlyEnd = nil
     let app = try await front(screen)
     let (text, waits): (String, Bool)
     let takesText: Bool
@@ -1207,17 +1228,25 @@ enum ScreenReader {
       (text, waits, takesText) = (words, isWaiting, control.acceptsText)
       AXUIElementSetMessagingTimeout(element, axTimeout)
       let ref = AXRef(element: element)
-      let window = ScreenReader.window(of: app.processIdentifier).map { AXRef(element: $0) }
+      let pid = app.processIdentifier, isField = takesText
+      let window = await Task.detached(priority: .userInitiated) {
+        ScreenReader.window(of: pid).map { AXRef(element: $0) }
+      }.value
       look = {
-        guard let rect = Self.frame(of: ref.element), rect.width > 1, rect.height > 1 else { return nil }
+        guard var rect = Self.frame(of: ref.element), rect.width > 1, rect.height > 1 else { return nil }
         // Scrolled out of its window it is still there, but not to be seen.
-        guard let frame = window.flatMap({ Self.frame(of: $0.element) }) else { return Guide.Place(rect: rect) }
-        let seen = rect.intersection(frame)
-        return seen.isNull || seen.width < 2 || seen.height < 2 ? nil : Guide.Place(rect: seen)
+        if let frame = window.flatMap({ Self.frame(of: $0.element) }) {
+          rect = rect.intersection(frame)
+          guard !rect.isNull, rect.width >= 2, rect.height >= 2 else { return nil }
+        }
+        return Guide.Place(rect: rect, isFocused: isField && Self.hasCursor(ref.element, rect, pid))
       }
       if await Task.detached(operation: look).value == nil {
-        AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
-        _ = try await Self.wait(.milliseconds(500)) { look() != nil }
+        await Task.detached { _ = AXUIElementPerformAction(ref.element, "AXScrollToVisible" as CFString) }.value
+        for _ in 0..<10 {
+          try await Task.sleep(for: .milliseconds(50))
+          if await Task.detached(operation: look).value != nil { break }
+        }
       }
     case .showMenu(let path, let words):
       let found = try await menu(path, of: app)
@@ -1236,6 +1265,7 @@ enum ScreenReader {
     }
     let guide = Guide(app: app, text: text, takesText: takesText, look: look)
     self.guide = guide
+    if let earlyEnd { guide.finish(earlyEnd) }
     before = last?.state
     listen(to: app)
     changes?.onChange = { [weak guide] in guide?.screenChanged() }
@@ -1272,6 +1302,17 @@ enum ScreenReader {
       Self.frame(of: element).map { $0.width > 1 && $0.height > 1 } ?? false
     }
     pointer?.point(at: Self.frame(of: element), doing: "Found in \(name(of: app))")
+  }
+
+  /// Whether typing goes into this field. On some pages the cursor is in a part of it.
+  nonisolated private static func hasCursor(_ element: AXUIElement, _ rect: CGRect, _ pid: pid_t) -> Bool {
+    if ScreenReader.attribute(element, kAXFocusedAttribute) as? Bool == true { return true }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.3)
+    guard let focused = ScreenReader.element(ScreenReader.attribute(app, kAXFocusedUIElementAttribute)) else { return false }
+    if CFEqual(focused, element) { return true }
+    guard let inside = frame(of: focused), inside.width > 1, inside.height > 1 else { return false }
+    return rect.insetBy(dx: -4, dy: -4).contains(inside)
   }
 
   nonisolated private static func frame(of element: AXUIElement) -> CGRect? {

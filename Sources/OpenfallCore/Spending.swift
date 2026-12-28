@@ -40,7 +40,9 @@ public struct ModelPrice: Equatable, Sendable {
     for (key, price) in table where name == key || name.hasPrefix(key + "-") {
       // "gpt-6-sol-pro" is not "gpt-6-sol": only a date or a size of the same thing may follow.
       let rest = name.dropFirst(key.count)
-      guard rest.isEmpty || rest.dropFirst().allSatisfy({ $0.isNumber || $0 == "-" }) || rest == "-latest" || rest == "-preview"
+      // One or two digits are a later model: "claude-opus-5-7" is not "claude-opus-5".
+      let isDate = rest.dropFirst().allSatisfy { $0.isNumber || $0 == "-" } && rest.count(where: \.isNumber) >= 4
+      guard rest.isEmpty || isDate || rest == "-latest" || rest == "-preview"
       else { continue }
       if best.map({ key.count > $0.key.count }) ?? true { best = (key, price) }
     }
@@ -228,6 +230,7 @@ public final class Spending: @unchecked Sendable {
   private var plansCount = false
   /// What requests that are under way may cost, so that several at once cannot all pass the limit.
   private var underWay = 0.0
+  private var requests = 0
   private var save: (@Sendable (SpendingDay) -> Void)?
   private var now: @Sendable () -> Date
 
@@ -264,12 +267,11 @@ public final class Spending: @unchecked Sendable {
   /// The user wants to go on today, for `nextPart` more.
   public func goOnToday() {
     let part = nextPart
-    let (day, tell) = lock.withLock {
+    lock.withLock {
       turn()
       if let most { today.extra = max(today.extra, counted - most) + part }
-      return (today, save)
+      save?(today)
     }
-    tell?(day)
   }
 
   private var counted: Double { today.paid + (plansCount ? today.planned : 0) }
@@ -289,22 +291,44 @@ public final class Spending: @unchecked Sendable {
   private func look(_ provider: Provider) throws {
     guard isOn, let most, plansCount || !Self.isPlan(provider) else { return }
     turn()
-    if counted + underWay >= most + today.extra { throw SpendingLimitReached(spent: counted, limit: most + today.extra) }
+    if counted >= most + today.extra { throw SpendingLimitReached(spent: counted, limit: most + today.extra) }
   }
 
   func note(_ use: TokenUse, of model: String, from provider: Provider) {
-    let told = lock.withLock { () -> (SpendingDay, @Sendable (SpendingDay) -> Void)? in
-      guard isOn else { return nil }
-      turn()
-      let (price, isKnown) = ModelPrice.of(model)
-      let cost = price.cost(of: use)
-      if Self.isPlan(provider) { today.planned += cost } else { today.paid += cost }
-      if !isKnown { today.isGuess = true }
-      today.tokens += use.total
-      today.replies += 1
-      return save.map { (today, $0) }
+    lock.withLock { count(use, of: model, from: provider) }
+  }
+  /// Saved before the lock is let go, so that two replies at once cannot be saved the wrong way round.
+  private func count(_ use: TokenUse, of model: String, from provider: Provider) {
+    guard isOn else { return }
+    turn()
+    let (price, isKnown) = ModelPrice.of(model)
+    let cost = price.cost(of: use)
+    if Self.isPlan(provider) { today.planned += cost } else { today.paid += cost }
+    if !isKnown { today.isGuess = true }
+    today.tokens += use.total
+    today.replies += 1
+    save?(today)
+  }
+
+  /// Sets aside what a request may cost. While others are under way that may use up the rest of the
+  /// day's limit, it waits for them: only then is it known whether there is enough. False when nothing
+  /// has to be set aside.
+  private func reserve(_ expected: Double, for provider: Provider) async throws -> Bool {
+    while true {
+      let answer = try lock.withLock { () throws -> Bool? in
+        try look(provider)
+        guard isOn, plansCount || !Self.isPlan(provider) else { return false }
+        if let most, counted + underWay + expected > most + today.extra {
+          guard requests > 0 else { throw SpendingLimitReached(spent: counted, limit: most + today.extra) }
+          return nil
+        }
+        underWay += expected
+        requests += 1
+        return true
+      }
+      if let answer { return answer }
+      try await Task.sleep(for: .milliseconds(20))
     }
-    if let (day, tell) = told { tell(day) }
   }
 
   /// Runs one request to a model under the limit and counts it. `sent` is its size in characters, for a
@@ -315,22 +339,24 @@ public final class Spending: @unchecked Sendable {
     _ ask: () async throws -> (Reply, TokenUse?)
   ) async throws -> Reply {
     let expected = ModelPrice.of(selection.modelID).price.cost(of: TokenUse(input: sent / 4 + 1, output: 600))
-    let counts = try lock.withLock {
-      try look(selection.provider)
-      let counts = isOn && (plansCount || !Self.isPlan(selection.provider))
-      if counts { underWay += expected }
-      return counts
+    let isSetAside = try await reserve(expected, for: selection.provider)
+    /// Counts what it did cost and gives back what was set aside, both at once.
+    func settle(_ use: TokenUse?) {
+      lock.withLock {
+        if isSetAside {
+          requests -= 1
+          underWay = requests == 0 ? 0 : max(0, underWay - expected)
+        }
+        if let use { count(use, of: selection.modelID, from: selection.provider) }
+      }
     }
-    defer { if counts { lock.withLock { underWay = max(0, underWay - expected) } } }
     do {
       let (reply, use) = try await ask()
-      note(use ?? .estimate(sent: sent), of: selection.modelID, from: selection.provider)
+      settle(use ?? .estimate(sent: sent))
       return reply
     } catch {
       let isGivenUp = error is CancellationError || (error as? URLError)?.code == .cancelled
-      if let use = wasted() ?? (isGivenUp ? .estimate(sent: sent) : nil) {
-        note(use, of: selection.modelID, from: selection.provider)
-      }
+      settle(wasted() ?? (isGivenUp ? .estimate(sent: sent) : nil))
       throw error
     }
   }

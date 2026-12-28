@@ -62,6 +62,7 @@ private final class LimitedBrain: AgentBrain, @unchecked Sendable {
   private func knowsPrices() {
     expect(ModelPrice.of("gpt-6-sol").isKnown && ModelPrice.of("openai/gpt-6-sol").price == ModelPrice.of("gpt-6-sol").price)
     expect(ModelPrice.of("gpt-6-sol-2026-09-01").price == ModelPrice.of("gpt-6-sol").price)
+    expect(!ModelPrice.of("claude-opus-5-9").isKnown && ModelPrice.of("deepseek-v4.1-flash-1214").isKnown, "a later model is another one")
     expect(!ModelPrice.of("gpt-6-sol-ultra").isKnown && ModelPrice.of("gpt-6-sol-ultra").price == .unknown, "another model is not taken for a cheaper one")
     expect(ModelPrice.of("something-free").price.cost(of: TokenUse(input: 1_000_000, output: 1_000_000)) == 0)
     let price = ModelPrice(input: 2, cached: 0.5, output: 8)
@@ -101,16 +102,24 @@ private final class LimitedBrain: AgentBrain, @unchecked Sendable {
 
   private func letsNoTwoThrough() async throws {
     let spending = Spending()
-    spending.setLimit(0.000_05, plansCount: false)
+    // Each may cost 0.6 of a cent, and there is a whole one.
+    spending.setLimit(0.01, plansCount: false)
     spending.begin(with: nil) { _ in }
-    // Each may cost more than what is left, so the second has to wait for the first.
     let one = selection("gpt-6-sol")
     let first = Task { try await spending.metered(one, sent: 400) { @Sendable () async throws -> (Int, TokenUse?) in
       try await Task.sleep(for: .milliseconds(80)); return (1, TokenUse(input: 1, output: 0)) } }
     try await Task.sleep(for: .milliseconds(20))
-    expect(throws: SpendingLimitReached.self) { try spending.check(.console) }
+    // Whether there is enough for the second is known once the first is done.
+    let began = ContinuousClock.now
+    _ = try await spending.metered(one, sent: 400) { @Sendable in (2, TokenUse(input: 1, output: 0)) }
+    expect(ContinuousClock.now - began >= .milliseconds(40), "the second waits for the first")
     _ = try await first.value
-    try spending.check(.console)
+    // One that alone is more than what is left is not sent.
+    spending.setLimit(0.001, plansCount: false)
+    do {
+      _ = try await spending.metered(one, sent: 400) { @Sendable in (3, nil) }
+      expect(false, "more than what is left")
+    } catch is SpendingLimitReached {}
   }
 
   private func countsWhatWasLost() async throws {

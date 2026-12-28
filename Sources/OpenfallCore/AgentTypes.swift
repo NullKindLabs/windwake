@@ -676,12 +676,15 @@ public struct FieldMoved: Error, LocalizedError {
   /// While the user has control nothing may be clicked, typed or brought to the front, and a step
   /// that is under way must end.
   func setUserHasControl(_ hasControl: Bool)
+  /// The names a command of the menu bar has in full, so that the rules see what will be chosen.
+  func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String]
   /// Ends the wait of a step that shows something: the user says that it is done, or wants something else.
   func endShow(isDone: Bool)
 }
 
 extension AgentWorld {
   public func endShow(isDone: Bool) {}
+  public func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String] { path }
   public func setUserHasControl(_ hasControl: Bool) {}
   public func installedApps() -> [String] { [] }
   public func takeOutcome() -> StepOutcome? { nil }

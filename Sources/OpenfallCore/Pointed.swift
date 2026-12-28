@@ -14,13 +14,15 @@ public struct Pointed: Equatable, Sendable {
   /// The text of the part it stands in.
   public let around: String
   public let selected: String
+  /// The app that text is in, when it is another one.
+  public let selectedIn: String
   public let isSecure: Bool
   /// How far it is from the left and the top of its window, 0 to 1. It finds the thing in a picture.
   public let place: (x: Double, y: Double)?
 
   public init(
     app: String, kind: String, name: String = "", help: String = "", value: String = "", link: String = "",
-    around: String = "", selected: String = "", isSecure: Bool = false, place: (x: Double, y: Double)? = nil
+    around: String = "", selected: String = "", selectedIn: String = "", isSecure: Bool = false, place: (x: Double, y: Double)? = nil
   ) {
     self.app = app
     self.kind = kind
@@ -30,13 +32,14 @@ public struct Pointed: Equatable, Sendable {
     self.link = link
     self.around = around
     self.selected = selected
+    self.selectedIn = selectedIn
     self.isSecure = isSecure
     self.place = place
   }
 
   public static func == (a: Pointed, b: Pointed) -> Bool {
     a.app == b.app && a.kind == b.kind && a.name == b.name && a.help == b.help && a.value == b.value
-      && a.link == b.link && a.around == b.around && a.selected == b.selected && a.isSecure == b.isSecure
+      && a.link == b.link && a.around == b.around && a.selected == b.selected && a.selectedIn == b.selectedIn && a.isSecure == b.isSecure
       && a.place?.x == b.place?.x && a.place?.y == b.place?.y
   }
 
@@ -61,7 +64,9 @@ public struct Pointed: Equatable, Sendable {
     if !help.isEmpty, help != name { lines.append("- its help text: \"\(clean(help, 300))\"") }
     if !link.isEmpty { lines.append("- it leads to: \(clean(link, 200))") }
     if !around.isEmpty, around != name { lines.append("- the part around it: \"\(clean(around, 700))\"") }
-    if !selected.isEmpty { lines.append("- text the user has selected: \"\(clean(selected, 3_000))\"") }
+    if !selected.isEmpty {
+      lines.append("- text the user has selected\(selectedIn.isEmpty ? "" : " in \(clean(selectedIn, 80))"): \"\(clean(selected, 3_000))\"")
+    }
     if let place {
       lines.append(
         "- in the window: \(Int((place.x * 100).rounded()))% from the left, \(Int((place.y * 100).rounded()))% from the top")

@@ -107,6 +107,9 @@ public struct KeptOrder: Codable, Equatable, Sendable {
           !small.contains(word) && word.count >= 3
             && said.contains { $0.commonPrefix(with: word).count >= min(4, word.count) }
         }
+    case .lesson:
+      // "Summarize this report" wants no eyes on the user, whatever the lesson is called.
+      guard !Set(said).isDisjoint(with: Self.watching) else { return false }
     case .time(_, let every?):
       guard Self.repeats(every.days, in: said) else { return false }
     case .time:
@@ -194,13 +197,19 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     if !Set(said).isDisjoint(with: ["weekday", "weekdays", "workday", "workdays", "werktag", "werktags"]) { bounds.formUnion(2...6) }
     if !Set(said).isDisjoint(with: ["weekend", "weekends", "wochenende"]) { bounds.formUnion([1, 7]) }
     if !bounds.isEmpty { allowed.formIntersection(bounds) }
-    if isWeekly, days.count == 1, named.isEmpty || days.isSubset(of: named) { return true }
+    if isWeekly, days.count == 1, bounds.isEmpty || days.isSubset(of: bounds) { return true }
     return !days.isEmpty && days.isSubset(of: allowed)
   }
   private static let beforeTimes: Set<String> = ["at", "by", "in", "around", "um", "gegen", "nach", "a", "las", "vers", "dans", "en"]
   private static let numbers: Set<String> = [
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "half", "quarter",
     "ein", "eins", "zwei", "drei", "vier", "funf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwolf", "halb",
+  ]
+  private static let watching: Set<String> = [
+    "watch", "learn", "teach", "teaching", "record", "observe", "show", "showing", "demonstrate",
+    "schau", "lerne", "lern", "zeig", "zeige", "beobachte", "merk", "merke", "regarde", "apprends", "montre", "montrer", "observe",
+    "mira", "aprende", "enseno", "ensenar", "muestro", "observa", "dekho", "dekh", "sikho", "seekho", "sikhata", "sikhati",
+    "देखो", "सीखो", "सिखाता", "सिखाती",
   ]
   private static let making: Set<String> = [
     "make", "build", "create", "design", "generate", "code", "program", "mach", "mache", "bau", "baue", "erstelle", "erstell",

@@ -22,7 +22,8 @@ import OpenfallCore
   private var opening: Spot?
   private var seen = 0
   private var reading: Task<Found?, Never>?
-  private var spot: Spot?
+  /// Where to look, the pointer first. Empty when it was only left lying.
+  private var places: [CGPoint] = []
   private(set) var found: Found?
   /// The task that runs has asked, so an older "this" in its request is known already.
   private var wasAsked = false
@@ -35,7 +36,7 @@ import OpenfallCore
 
   func forget() {
     reading?.cancel()
-    (opening, reading, spot, found, seen, wasAsked) = (nil, nil, nil, nil, 0, false)
+    (opening, reading, places, found, seen, wasAsked) = (nil, nil, [], nil, 0, false)
   }
 
   /// The words so far. Each new "this" counts from where the pointer is then.
@@ -60,12 +61,12 @@ import OpenfallCore
     }
     wasAsked = true
     guard let reading else { return nil }
-    defer { (self.reading, spot, seen) = (nil, nil, 0) }
+    let places = places
+    defer { (self.reading, seen) = (nil, 0) }
     var it = await Self.within(.milliseconds(450)) { await reading.value }
     // An app such as a browser may have had nothing to tell until the task woke it.
-    if let place = spot, it?.pointed.name.isEmpty ?? true, it?.pointed.selected.isEmpty ?? true {
-      let places = [place, opening].compactMap { $0 }
-      let again = Task.detached(priority: .userInitiated) { PointedReader.read(places.map(\.point), own: getpid()) }
+    if it?.pointed.name.isEmpty ?? true, it?.pointed.selected.isEmpty ?? true {
+      let again = Task.detached(priority: .userInitiated) { PointedReader.read(places, own: getpid()) }
       it = await Self.within(.milliseconds(450)) { await again.value } ?? it
       again.cancel()
     }
@@ -75,11 +76,11 @@ import OpenfallCore
   }
 
   private func look(at spot: Spot) {
-    self.spot = spot
     reading?.cancel()
     let isPointing = spot.rested < Self.longestRest || opening.map { $0.rested < Self.longestRest } == true
     // The bar and the window of Windwake lie over what was meant.
-    let places = isPointing ? [spot, opening].compactMap { $0?.point } : []
+    places = isPointing ? [spot, opening].compactMap { $0?.point } : []
+    let places = places
     let work = Task.detached(priority: .userInitiated) { PointedReader.read(places, own: getpid()) }
     reading = work
     Task { [weak self] in
@@ -94,17 +95,17 @@ import OpenfallCore
     return Spot(point: CGEvent(source: nil)?.location ?? .zero, rested: min(moved, dragged))
   }
 
+  /// Goes on after `time` even while an app that hangs still owes its answer.
   private static func within<T: Sendable>(_ time: Duration, _ work: @escaping @Sendable () async -> T?) async -> T? {
-    await withTaskGroup(of: T?.self) { group in
-      group.addTask { await work() }
-      group.addTask {
-        try? await Task.sleep(for: time)
-        return nil
-      }
-      let first = await group.next() ?? nil
-      group.cancelAll()
-      return first
+    let (answers, answer) = AsyncStream.makeStream(of: T?.self, bufferingPolicy: .bufferingOldest(1))
+    Task { answer.yield(await work()) }
+    let clock = Task {
+      try? await Task.sleep(for: time)
+      answer.yield(nil)
     }
+    defer { clock.cancel() }
+    for await first in answers { return first }
+    return nil
   }
 }
 
@@ -124,20 +125,19 @@ enum PointedReader {
     else { return nil }
     let name = name(of: app)
     guard !AgentPolicy.isBlocked(app: name), !AgentPolicy.isBlocked(bundleID: app.bundleIdentifier) else { return nil }
-    let selected = selection(in: app.processIdentifier)
-    func onlyText(_ text: String, _ app: NSRunningApplication, _ name: String) -> Finger.Found {
-      .init(pointed: Pointed(app: name, kind: "selected text", selected: text), pid: app.processIdentifier, rect: nil)
+    var (selected, selectedIn) = (selection(in: app.processIdentifier), "")
+    guard let hit else {
+      guard !selected.isEmpty else { return nil }
+      return .init(pointed: Pointed(app: name, kind: "selected text", selected: selected), pid: app.processIdentifier, rect: nil)
     }
-    guard let hit else { return selected.isEmpty ? nil : onlyText(selected, app, name) }
-    // Text selected in the app in front says more than a pointer that lies beside it.
-    if let front, front != app, front.processIdentifier != own {
+    // Text selected in the app in front may be meant as well as what the pointer is on beside it.
+    if selected.isEmpty, let front, front != app, front.processIdentifier != own {
       let title = self.name(of: front)
       if !AgentPolicy.isBlocked(app: title), !AgentPolicy.isBlocked(bundleID: front.bundleIdentifier) {
-        let text = selection(in: front.processIdentifier)
-        if !text.isEmpty { return onlyText(text, front, title) }
+        (selected, selectedIn) = (selection(in: front.processIdentifier), title)
       }
     }
-    return describe(hit.element, at: hit.point, app: name, pid: hit.pid, selected: selected)
+    return describe(hit.element, at: hit.point, app: name, pid: hit.pid, selected: selected, selectedIn: selectedIn)
   }
 
   /// Which element lies there. Windwake's own windows are looked through.
@@ -185,7 +185,9 @@ enum PointedReader {
       ?? near.prefix(5).firstIndex { ScreenReader.isRow(role($0)) || ScreenReader.isPressable($0) } ?? 0
   }
 
-  static func describe(_ hit: AXUIElement, at point: CGPoint, app: String, pid: pid_t, selected: String) -> Finger.Found? {
+  static func describe(
+    _ hit: AXUIElement, at point: CGPoint, app: String, pid: pid_t, selected: String, selectedIn: String = ""
+  ) -> Finger.Found? {
     var chain = [hit]
     while chain.count < 9, let parent = ScreenReader.element(ScreenReader.attribute(chain[chain.count - 1], kAXParentAttribute)) {
       let role = ScreenReader.string(ScreenReader.attribute(parent, kAXRoleAttribute))
@@ -233,7 +235,7 @@ enum PointedReader {
         app: app, kind: kind?.rawValue ?? ScreenReader.string(about[6]), name: String(name.prefix(400)),
         help: String(ScreenReader.string(about[5]).prefix(300)), value: String(value.prefix(400)),
         link: kind == .link ? (about[9] as? URL).map { ($0.host() ?? "") + $0.path() } ?? "" : "",
-        around: String(around.prefix(300)), selected: selected, isSecure: isSecure, place: place),
+        around: String(around.prefix(300)), selected: selected, selectedIn: selectedIn, isSecure: isSecure, place: place),
       pid: pid, rect: rect.flatMap { $0.width > 1 && $0.height > 1 && $0.width < 1_400 ? $0 : nil })
   }
 

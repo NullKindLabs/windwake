@@ -98,6 +98,8 @@
       loop.onChange = { door.changed($0) }
       door.loop = { loop }
       door.stop = { loop.stop($0) }
+      var isLocked = false
+      door.isLocked = { isLocked }
       door.start = { goal, guest, isKnown, brain in
         loop.onForeignAllowed = { door.allowed(guest) }
         world.app = ScreenState.noApp
@@ -115,6 +117,7 @@
         for _ in 0..<2_000 where loop.state.isActive { try? await Task.sleep(for: .milliseconds(1)) }
         return !loop.state.isActive
       }
+      func number(_ text: String) -> Int { Int(text.split(separator: "\n").first { $0.hasPrefix("screen: ") }?.dropFirst(8) ?? "") ?? 0 }
       do {
         door.isOpen = true
         defer { UserDefaults.standard.removeObject(forKey: AgentWay.settingKey) }
@@ -153,7 +156,7 @@
         text = await one.text(act)
         check(text.hasPrefix("ERROR Those numbers are from an older screen") && world.turn == 2, "an old screen is refused", text)
         print("INFO  one call there and back", ms(began))
-        let now = Int(text.split(separator: "\n").first { $0.hasPrefix("screen: ") }?.dropFirst(8) ?? "") ?? 0
+        let now = number(text)
         began = .now
         act = one.call("act", ["screen": now, "steps": [["do": "click", "id": 1]]])
         text = await one.text(act)
@@ -182,8 +185,9 @@
 
         look = one.call("look", ["goal": "again"])
         text = await one.text(look)
-        check(text.hasPrefix("screen: 1\n"), "a program that is known is asked nothing", text)
-        act = one.call("act", ["screen": 1, "steps": [["do": "open", "app": "Notes"], ["do": "click", "name": "Next"]]])
+        let again = number(text)
+        check(again == now + 2, "a program that is known is asked nothing, and old numbers never come back", text)
+        act = one.call("act", ["screen": again, "steps": [["do": "open", "app": "Notes"], ["do": "click", "name": "Next"]]])
         _ = await question()
         loop.stop("Stopped with Esc.")
         text = await one.text(act)
@@ -193,9 +197,21 @@
         _ = await one.text(look)
         check(await one.text(one.call("done", ["summary": "All tidy."])) == "Finished." && loop.state == .finished("All tidy."), "done", "\(loop.state)")
 
-        look = one.call("look", ["goal": "fourth"])
+        look = one.call("look", ["goal": "locked"])
         _ = await one.text(look)
-        _ = one.call("act", ["screen": 1, "steps": [["do": "open", "app": "Notes"]]])
+        isLocked = true
+        text = await one.text(one.call("look"))
+        check(text.contains("screen is locked") && !loop.state.isActive, "a locked screen ends it", text)
+        check(await one.text(one.call("look", ["goal": "locked"])).contains("screen is locked"), "and lets nobody begin")
+        isLocked = false
+
+        // One that asks much at once.
+        for _ in 0..<40 { _ = one.call("act") }
+        check(await one.text(one.call("done")) == "Nothing was under way.", "many calls at once are answered in turn")
+
+        look = one.call("look", ["goal": "fourth"])
+        text = await one.text(look)
+        _ = one.call("act", ["screen": number(text), "steps": [["do": "open", "app": "Notes"]]])
         _ = await question()
         one.leave()
         check(await ended(), "a program that is gone leaves nothing behind", "\(loop.state)")

@@ -271,6 +271,11 @@ import UserNotifications
         return say("I stopped watching \(watch.app) after eight hours. I did not see that \(watch.sight).")
       }
       guard !app.isTerminated else { return say("\(watch.app) was closed, so I stopped watching it.") }
+      // Behind the lock screen a window tells nothing, and nobody is there to hear it.
+      if Desktop.isLocked {
+        try? await Task.sleep(for: .seconds(5), tolerance: .seconds(2))
+        continue
+      }
       let read = await Task.detached(priority: .utility) {
         ScreenReader.read(
           pid: watch.pid, app: watch.app, browser: watch.isBrowser, tabs: false, window: watch.window.element)

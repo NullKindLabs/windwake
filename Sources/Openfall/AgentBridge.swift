@@ -40,12 +40,17 @@ enum AgentWay {
   }
 
   /// Sends all of it, or says that nobody is there any more.
-  static func send(_ data: Data, to socket: Int32) -> Bool {
-    data.withUnsafeBytes { bytes in
+  static func send(_ data: Data, to socket: Int32, within seconds: Double? = nil) -> Bool {
+    let end = seconds.map { ContinuousClock.now + .seconds($0) }
+    return data.withUnsafeBytes { bytes in
       var sent = 0
       while sent < bytes.count {
         let count = Darwin.write(socket, bytes.baseAddress! + sent, bytes.count - sent)
-        if count > 0 { sent += count } else if count < 0, errno == EINTR { continue } else { return false }
+        if count > 0 { sent += count; continue }
+        if count < 0, errno == EINTR { continue }
+        guard count < 0, errno == EAGAIN, let end, ContinuousClock.now < end else { return false }
+        var room = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
+        _ = poll(&room, 1, 250)
       }
       return true
     }
@@ -80,6 +85,8 @@ enum AgentBridge {
     var waiting: Set<String> = []
     /// One line at a time goes out.
     let out = NSLock()
+    /// A call goes to the app before the word that takes it back, or not at all.
+    let wire = NSLock()
   }
 
   static func run() -> Never {
@@ -115,7 +122,7 @@ enum AgentBridge {
 
   private static func cancel(_ id: String, _ state: State) {
     let socket = state.lock.withLock { state.waiting.remove(id) == nil ? -1 : state.socket }
-    if socket >= 0 { _ = AgentWay.send(line(["cancel": id]), to: socket) }
+    if socket >= 0 { state.wire.withLock { _ = AgentWay.send(line(["cancel": id]), to: socket) } }
   }
   private static func line(_ value: [String: Any]) -> Data {
     ((try? JSONSerialization.data(withJSONObject: value)) ?? Data("{}".utf8)) + Data("\n".utf8)
@@ -139,7 +146,12 @@ enum AgentBridge {
         }
       }
       guard socket >= 0 else { break }
-      if AgentWay.send(request, to: socket), let answer = answer(on: socket) {
+      // Taken back while the app was starting.
+      let isSent = state.wire.withLock {
+        state.lock.withLock({ state.waiting.contains(id) }) ? AgentWay.send(request, to: socket) : nil
+      }
+      guard let isSent else { return }
+      if isSent, let answer = answer(on: socket) {
         text = answer["text"] as? String ?? ""
         isError = answer["isError"] as? Bool ?? false
         break

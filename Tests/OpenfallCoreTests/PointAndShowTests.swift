@@ -19,13 +19,14 @@ import Foundation
     case "list":
       [
         .control(ScreenControl(id: 1, kind: .button, label: isNew ? "Fresh report" : "New report")),
-        .control(ScreenControl(id: 2, kind: .tab, label: "Inbox 12")),
+        .control(ScreenControl(id: 2, kind: .tab, label: "Inbox (12)")),
         .control(ScreenControl(id: 3, kind: .button, label: "Delete all")),
       ]
     case "form":
       [
         .control(ScreenControl(id: 1, kind: .field, label: "Title", value: text)),
         .control(ScreenControl(id: 2, kind: .button, label: "Send")),
+        .control(ScreenControl(id: 3, kind: .button, label: "Dead")),
       ]
     default: [.text("The report is there: \(text)")]
     }
@@ -72,6 +73,8 @@ import Foundation
     try await asksBeforeSendingAgain()
     try await looksWhenItChanged()
     findsMenuCommands()
+    asksToWatch()
+    try await judgesTheWholeName()
   }
 
   private func run(
@@ -167,7 +170,7 @@ import Foundation
     let calls = await brain.callCount
     expect(calls == 3, "no reply between two steps that are known")
     let told = await brain.prompts[1]
-expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
+    expect(told.contains("You: Type a title") && !told.contains("Click “Send”"), "\(told)")
     // Nor when it is the first thing that is said.
     let still = PlainWorld()
     let (_, second) = try await run(
@@ -187,6 +190,15 @@ expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
     loop.showNext()
     for _ in 0..<400 where loop.state.isActive { try await Task.sleep(for: .milliseconds(5)) }
     expect(loop.state == .finished("All right.") && !loop.isShowing)
+    // Whoever says something else is not shown the rest, and nothing is done for them either.
+    let third = PlainWorld()
+    third.hold = true
+    let (changed, _) = try await run(
+      third, [#"{"steps":[{"do":"show","id":1,"text":"Click New report"},{"do":"show","name":"Title","text":"Type"}]}"#, #"{"do":"answer","text":"Fine."}"#],
+      goal: "show me how to make a report", while: { $0.isShowing })
+    _ = changed.steer("and tell me the time", kind: .appendClause)
+    for _ in 0..<400 where changed.state.isActive { try await Task.sleep(for: .milliseconds(5)) }
+    expect(changed.state == .finished("Fine.") && third.performed.count == 1, "\(changed.state) \(third.performed)")
     // Stopping ends the wait as well.
     let other = PlainWorld()
     other.hold = true
@@ -261,6 +273,12 @@ expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
     lesson.went(to: "1Password")
     let kept = String(decoding: try JSONEncoder().encode(lesson.steps), as: UTF8.self)
     for secret in ["hunter2", "483920", "4111", "sk4f", "1Password"] { expect(!kept.contains(secret), secret) }
+    for code in ["AB1234", "123 456", "12-34-56", "x7k2p9"] { expect(Lesson.isPrivate(code), code) }
+    for text in ["Q3", "Weekly numbers", "v2.1", "Room 12", "sam@example.com", "iPhone 17"] { expect(!Lesson.isPrivate(text), text) }
+    for field in ["Verification code", "One-time code", "PIN", "Card number", "Code", "CVC"] { expect(Lesson.isSensitive(field: field), field) }
+    for field in ["Postal code", "Title", "Search", "Opinion"] { expect(!Lesson.isSensitive(field: field), field) }
+    expect(Lesson.address("https://example.com/reset/3fa9c2") == "https://example.com/reset")
+    expect(Lesson.address("https://example.com/orders/1234/edit") == "https://example.com/orders/1234/edit")
     expect(lesson.steps.count == 4 && lesson.steps.allSatisfy { if case .yourself = $0 { true } else { false } })
   }
 
@@ -278,7 +296,7 @@ expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
     expect(calls == 0, "what was shown needs no model")
     // The number of new mails is another one today.
     let inbox = PlainWorld()
-    let (second, _) = try await run(inbox, [], goal: "Inbox", taught: [.click(name: "Inbox 9", kind: "tab", isDouble: false)])
+    let (second, _) = try await run(inbox, [], goal: "Inbox", taught: [.click(name: "Inbox (9)", kind: "tab", isDouble: false)])
     expect(second.state == .finished("Done: Inbox.") && inbox.performed == [.click(2)], "\(second.state) \(inbox.performed)")
   }
 
@@ -290,6 +308,28 @@ expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
     loop.respond(true)
     for _ in 0..<400 where loop.state.isActive { try await Task.sleep(for: .milliseconds(5)) }
     expect(loop.state == .finished("Done: Weekly report.") && world.page == "sent")
+    // Its name allows nothing: it was given once, and what is on screen today is something else.
+    let named = PlainWorld()
+    let (other, _) = try await run(named, [], goal: "delete all", taught: [.click(name: "Delete all", kind: "button", isDouble: false)])
+    guard case .confirming = other.state else { return expect(false, "deleting is asked about: \(other.state)") }
+    other.stop()
+    // Another number is another thing.
+    let account = ScreenState(app: "Shop", window: "w", lines: [.control(ScreenControl(id: 1, kind: .button, label: "Account 456"))])
+    expect(account.named("Account 123", kind: .button, forTyping: false, isLoose: true) == .none)
+    // A long way is gone to its end.
+    let long = PlainWorld()
+    let (third, brain) = try await run(
+      long, [], goal: "Long", taught: (0..<34).map { $0 % 2 == 0 ? .press("down") : .press("up") })
+    let asked = await brain.callCount
+    expect(third.state == .finished("Done: Long.") && long.performed.count == 34 && asked == 0, "\(third.state) \(long.performed.count)")
+    // A click that changed nothing may have been one on the wrong conversation: nothing is typed then.
+    let dead = PlainWorld()
+    dead.page = "form"
+    let (_, looked) = try await run(
+      dead, [#"{"do":"answer","text":"I looked."}"#], goal: "Note",
+      taught: [.click(name: "Dead", kind: "button", isDouble: false), .type(field: "Title", kind: "field", text: "x", submit: false)])
+    let why = await looked.prompts.first ?? ""
+    expect(dead.text.isEmpty && why.contains("Steps 1 to 1 of those SHOWN BEFORE are done"), why)
     // On a page the user typed the same text before, so typing it again asks nothing.
     let page = PlainWorld()
     let web: [TaughtStep] = [
@@ -313,6 +353,12 @@ expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
     expect(prompt.contains("SHOWN BEFORE") && !prompt.components(separatedBy: "SCREEN of")[0].contains("New report"), "no name becomes the goal")
   }
 
+  private func asksToWatch() {
+    func order(_ name: String) -> KeptOrder { KeptOrder(start: .lesson(name), request: nil) }
+    expect(order("weekly check").isFrom("watch me and learn this as weekly check") && order("report").isFrom("learn how I do the report"))
+    expect(!order("report").isFrom("summarize this report"), "nobody is watched because of a word in a request")
+  }
+
   private func findsMenuCommands() {
     let names = ["New", "Open…", "Open Recent", "Export as PDF…", "Close"]
     expect(ScreenState.match("Export as PDF", in: names) == 3 && ScreenState.match("open", in: names) == 1)
@@ -327,5 +373,23 @@ expect(told.contains("Not done: Click “Send”"), "it is told so: \(told)")
     expect(verdict(["File", "Export"], "make a pdf") == .allow)
     expect(asks(verdict(["File", "Delete"], "make a pdf")) && asks(verdict(["Edit", "Paste"], "fill this in", browser: true)))
     expect(verdict(["Edit", "Paste"], "paste it", browser: true) == .allow)
+  }
+
+  /// "Move" is found as "Move to Trash", and that is what the user is asked about.
+  private func judgesTheWholeName() async throws {
+    final class MenuWorld: AgentWorld {
+      var performed: [AgentStep] = []
+      func resolveApp(_ name: String) -> String? { name }
+      func observe() async throws -> ScreenState { ScreenState(app: "Shop", window: "w", lines: [.text("\(performed.count)")]) }
+      func perform(_ step: AgentStep, on screen: ScreenState) async throws { performed.append(step) }
+      func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String] { ["File", "Move to Trash"] }
+    }
+    let world = MenuWorld(), loop = AgentLoop(world: world)
+    loop.approvals = { Approvals() }
+    loop.start(goal: "tidy up", granted: ["Shop"], brain: AgentScriptedBrain(replies: [#"{"do":"click","menu":"File > Move"}"#]))
+    for _ in 0..<400 { if case .confirming = loop.state { break }; try await Task.sleep(for: .milliseconds(5)) }
+    guard case .confirming(let step, _) = loop.state else { return expect(false, "\(loop.state)") }
+    expect(step.contains("Move to Trash") && world.performed.isEmpty, step)
+    loop.stop()
   }
 }

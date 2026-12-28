@@ -583,7 +583,7 @@ struct HomeWindow: View {
         let visible = model.activity.filter { !($0.outcome == .running && showsActiveCard) }
         ForEach(visible) { item in
           if item.id != visible.first?.id { Rectangle().fill(Look.line).frame(height: 1) }
-          HistoryRow(item: item, canRun: !task.state.isActive) { model.runAgain(item.request) }
+          HistoryRow(item: item, canRun: !task.state.isActive && !item.isForeign) { model.runAgain(item.request) }
         }
         if visible.isEmpty && showsActiveCard {
           Text("Current task is shown above.")
@@ -755,11 +755,13 @@ private struct HistoryRow: View {
 
       Spacer(minLength: 6)
 
-      Button(status.isRetryProminent ? "Retry" : "Run again", action: runAgain)
-        .buttonStyle(WordButton(isMain: status == .failed))
-        .focused($isActionFocused)
-        .disabled(!canRun)
-        .opacity(status.isRetryProminent || isUnderPointer || isActionFocused ? 1 : 0)
+      if !item.isForeign {
+        Button(status.isRetryProminent ? "Retry" : "Run again", action: runAgain)
+          .buttonStyle(WordButton(isMain: status == .failed))
+          .focused($isActionFocused)
+          .disabled(!canRun)
+          .opacity(status.isRetryProminent || isUnderPointer || isActionFocused ? 1 : 0)
+      }
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 12)

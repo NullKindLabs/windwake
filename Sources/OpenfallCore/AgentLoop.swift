@@ -343,6 +343,8 @@ public enum AgentPrompt {
           break
         }
         if case .now(let step) = next, !step.canFollow || (hasLeft && step.target != nil) { break }
+        // Whoever is shown something does the rest as well.
+        if together.contains(where: \.isShow), !next.isShow { break }
         together.append(next)
       }
     }
@@ -564,6 +566,8 @@ public enum AgentPrompt {
   /// The task shows the user how something is done. It does not do it for them then, whatever is asked
   /// for by a page or a model.
   @ObservationIgnored private var isGuiding = false
+  /// The user said something else while they were shown a step, so the rest of them is of no use.
+  @ObservationIgnored private var hasLeftGuide = false
   /// What the user pointed at. Asked for only when the request points at something.
   @ObservationIgnored public var pointed: (() async -> Pointed?)?
   /// Called when the user wants to go on although the limit of the day is reached.
@@ -1118,6 +1122,7 @@ public enum AgentPrompt {
 
       // Whoever says something else now does not want to be shown the rest first.
       if isShowing { world.endShow(isDone: false) }
+      if isGuiding { hasLeftGuide = true }
       isGuiding = false
       var interruptedPlanning = false
       var supersededConfirmation: CheckedContinuation<ConfirmationOutcome, Never>?
@@ -1340,7 +1345,8 @@ public enum AgentPrompt {
   /// Allows the step that waits, and with `task` or `always` others of its kind in the same app.
   public func allow(_ scope: ApprovalScope) {
     guard case .confirming = state, confirmation != nil else { return }
-    if scope != .once, let offer = approvalOffer, offer.approval.kind != .paying {
+    // What the user allows for good is for Windwake, not for a program that uses it.
+    if scope != .once, !isForeign, let offer = approvalOffer, offer.approval.kind != .paying {
       taskApprovals.insert(offer.approval)
       if scope == .always, offer.canLast { onStandingApproval?(offer.approval) }
     }
@@ -1742,6 +1748,8 @@ public enum AgentPrompt {
     // The steps that wait are the user's own from when they showed how it is done.
     var isRepeating = false
     var repeated = 0
+    // The last step is one that is seen when it works. A key may well do nothing.
+    var lastShouldShow = false
     let shownSites = Lesson.sites(in: taught)
     func show(_ screen: ScreenState) -> String {
       screen.rendered(lookingFor: context.effectiveGoal + " " + lookedFor)
@@ -1866,8 +1874,12 @@ public enum AgentPrompt {
       }
       actTime += seconds(since: began)
       if !taught.isEmpty {
-        planned = taught.compactMap { $0.item }.map { PlannedStep(item: $0, shown: screen) }
+        let items = taught.compactMap { $0.item }
+        // One that cannot be done any more must not be left out in silence.
+        if items.count == taught.count { planned = items.map { PlannedStep(item: $0, shown: screen) } }
         isRepeating = !planned.isEmpty
+        // A name that the user gave it once, such as "delete old files", allows nothing today.
+        context.trustNoWords()
         plannedGeneration = planGeneration
         plannedGoalRevision = goalRevision
         context.appendNote(Lesson.evidence(taught), limit: 4_000)
@@ -1909,7 +1921,6 @@ public enum AgentPrompt {
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
           finish = nil
-          isRepeating = false
           return nil
         }
         let patience = next.isShow || isRepeating ? Self.userPatience : Self.laterPatience
@@ -2046,8 +2057,9 @@ public enum AgentPrompt {
 
       var stepsSinceDirective = 0
       var totalSteps = 0
-      // A program looks after itself, and the user sees each step.
-      while stepsSinceDirective < (isForeign ? Self.maxSessionSteps : Self.maxSteps) && totalSteps < Self.maxSessionSteps {
+      // A program looks after itself, and the user sees each step. What was shown may be longer, too.
+      let mostSteps = isForeign ? Self.maxSessionSteps : max(Self.maxSteps, taught.count + 10)
+      while stepsSinceDirective < mostSteps && totalSteps < Self.maxSessionSteps {
         guard isCurrent(run) else { return }
         if isPaused {
           guard await waitIfPaused(run: run) else { return }
@@ -2069,13 +2081,26 @@ public enum AgentPrompt {
         _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
 
         var ready: AgentStep?
+        if hasLeftGuide {
+          hasLeftGuide = false
+          planned = []
+          finish = nil
+        }
         if isRepeating, planned.isEmpty {
           // Every one was found and has worked. Else the model looks at what is missing.
-          if repeated == taught.count, !isStuck { return state = .finished("Done: \(ScreenState.clean(goal, 80)).") }
+          if repeated == taught.count, !(isStuck && lastShouldShow) { return state = .finished("Done: \(ScreenState.clean(goal, 80)).") }
           isRepeating = false
+          // Nothing that was sent is sent again.
+          context.appendHistory(
+            repeated == 0
+              ? "None of the steps SHOWN BEFORE is done yet"
+              : repeated == taught.count
+                ? "All steps SHOWN BEFORE are done, but the last one changed nothing. Check SCREEN; never do the others again"
+                : "Steps 1 to \(repeated) of those SHOWN BEFORE are done. Never do them again; go on with step \(repeated + 1)")
+          contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
         }
         if !planned.isEmpty {
-          guard let next = try await takePlanned() else { continue }
+          guard let next = try await takePlanned(), !hasLeftGuide else { continue }
           ready = next
         }
 
@@ -2090,7 +2115,7 @@ public enum AgentPrompt {
             lines: [.text("(hidden: this app is not part of the task; open the app you need)")])
         let text = isShown ? screenText : visible.rendered
 
-        let step: AgentStep
+        var step: AgentStep
         let currentPlanGeneration: UInt64
         let currentBatchIndex: Int
         if let ready {
@@ -2451,6 +2476,12 @@ public enum AgentPrompt {
           }
         }
 
+        // A command is judged by the name it has in the menu, not by the part of it that was given.
+        if case .menu(let path) = step, isShown {
+          if let names = try? await world.menuNames(path, on: screen) { step = .menu(names) }
+          guard isCurrent(run) else { return }
+        }
+
         // Never finish or act on a plan invalidated by a late steering directive or pause.
         if isStalePlanning(plannedGeneration) {
           discardStalePlanning()
@@ -2581,7 +2612,7 @@ public enum AgentPrompt {
         // The same step on the same screen, over and over, is a loop.
         let signature = summary + "|" + text
         attempts[signature, default: 0] += 1
-        if attempts[signature]! > 2, step != .wait {
+        if attempts[signature]! > 2, step != .wait, !isRepeating {
           failures += 1
           guard failures < Self.maxFailures else {
             throw Problem("The same step kept having no effect: \(summary)")
@@ -2618,7 +2649,7 @@ public enum AgentPrompt {
         var approvals = rules
         approvals.standing.formUnion(taskApprovals)
         // They typed this very text there themselves. Sending, paying and deleting ask as ever.
-        if isRepeating { approvals.standing.insert(StandingApproval(app: visible.app, kind: .typing)) }
+        if isRepeating, case .type = step { approvals.standing.insert(StandingApproval(app: visible.app, kind: .typing)) }
         switch AgentPolicy.decide(
           judged.0, on: judged.1, goal: context.policyUserWords, granted: activeGranted,
           known: activeSites + shownSites, approvals: approvals, elsewhere: elsewhere(judged.1),
@@ -2839,6 +2870,7 @@ public enum AgentPrompt {
         let nextText = show(next)
         let changed = nextText != screenText || next.app != screen.app || outcome?.moved == true
         isStuck = problem != nil || !(outcome?.didWork ?? changed)
+        lastShouldShow = step.shouldChangeScreen(visible)
         if problem != nil, wasTakenOver {
           // Not a failure of the step, but nobody knows how far it got.
           typed = nil
@@ -2898,7 +2930,7 @@ public enum AgentPrompt {
         // rest. A changed screen does not: each step is looked up on it when its turn comes.
         let stalePlan = isStalePlanning(plannedGeneration)
         // Something that did nothing is no ground to build on: what is there now is still the old screen.
-        let isBaseless = isStuck && !isRepeating && step.shouldChangeScreen(visible)
+        let isBaseless = isStuck && step.shouldChangeScreen(visible) && !(isRepeating && step.target.flatMap(visible.control)?.value == "selected")
           && planned.first.map { PlanAhead.isThere($0, on: next) } == true
         if problem != nil || stalePlan || isBaseless {
           planned = []

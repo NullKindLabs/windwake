@@ -8,7 +8,13 @@ import OpenfallCore
 @MainActor @Observable final class Recorder {
   private(set) var isOn = false
   private(set) var name = ""
-  private(set) var lesson = Lesson()
+  /// One time of watching. What is still being read when it ends belongs to it and to no later one.
+  @MainActor @Observable final class Session {
+    fileprivate(set) var lesson = Lesson()
+    @ObservationIgnored fileprivate var isCancelled = false
+  }
+  private(set) var session = Session()
+  var lesson: Lesson { session.lesson }
 
   /// Keeps what was shown. Returns what the user is told.
   @ObservationIgnored var save: (String, [TaughtStep]) throws -> String = { _, _ in "" }
@@ -24,7 +30,11 @@ import OpenfallCore
   @ObservationIgnored private var keys = 0
   @ObservationIgnored private var hasPasted = false
   @ObservationIgnored private var looking: Task<LessonReader.Field?, Never>?
+  /// Whether there is a field is not known yet.
+  @ObservationIgnored private var isLooking = false
   @ObservationIgnored private var reading: Task<LessonReader.Text?, Never>?
+  /// A reading that has not begun yet takes later keys along.
+  @ObservationIgnored private var willRead = false
   /// The menu bar is open, so letting go of the button may choose something.
   @ObservationIgnored private var isInMenu = false
   @ObservationIgnored private var woken: [pid_t: String] = [:]
@@ -34,7 +44,7 @@ import OpenfallCore
     guard !isOn else { throw Problem("I am watching you already. Say “done” first.") }
     guard AXIsProcessTrusted() else { throw Problem("Windwake needs Accessibility access to see what you do.") }
     self.name = name
-    lesson = Lesson()
+    session = Session()
     isOn = true
     let front = NSWorkspace.shared.frontmostApplication
     enter(front == .current ? app ?? front : front)
@@ -60,13 +70,18 @@ import OpenfallCore
 
   #if DEBUG
     /// For pictures: looks like watching, and hears nothing.
-    func pretend(_ name: String, _ lesson: Lesson) { (self.name, self.lesson, isOn) = (name, lesson, true) }
+    func pretend(_ name: String, _ lesson: Lesson) {
+      (self.name, isOn) = (name, true)
+      session.lesson = lesson
+    }
     func endPretending() { isOn = false }
   #endif
 
   func cancel() {
     guard isOn else { return }
+    session.isCancelled = true
     stop()
+    session = Session()
     tell("I kept nothing.")
   }
 
@@ -74,16 +89,18 @@ import OpenfallCore
   func finish() {
     guard isOn else { return }
     leaveField(isSubmit: false)
-    let last = line
+    let (last, session, name) = (line, session, name)
     stop()
     Task { [weak self] in
       await last?.value
       guard let self else { return }
+      let steps = session.lesson.steps
+      if self.session === session { self.session = Session() }
       do {
-        guard !lesson.steps.allSatisfy({ if case .open = $0 { true } else { false } }) || lesson.steps.count > 1 else {
+        guard !steps.allSatisfy({ if case .open = $0 { true } else { false } }) || steps.count > 1 else {
           throw Problem("I saw nothing that I could do again, so I kept nothing.")
         }
-        tell(try save(name, lesson.steps))
+        tell(try save(name, steps))
       } catch { tell(error.localizedDescription) }
     }
   }
@@ -96,10 +113,10 @@ import OpenfallCore
     ending?.cancel()
     looking?.cancel()
     (field, looking, reading, line, keys, hasPasted, isInMenu) = (nil, nil, nil, nil, 0, false, false)
-    for (pid, flag) in woken where NSRunningApplication(processIdentifier: pid) != nil {
-      AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), flag as CFString, kCFBooleanFalse)
-    }
+    (isLooking, willRead) = (false, false)
+    let asleep = woken.filter { NSRunningApplication(processIdentifier: $0.key) != nil }
     woken = [:]
+    if !asleep.isEmpty { Task.detached(priority: .utility) { for (pid, flag) in asleep { LessonReader.wake(pid, flag, false) } } }
     onChange()
   }
 
@@ -107,12 +124,12 @@ import OpenfallCore
   private func add(_ read: @escaping @Sendable () async -> (@Sendable (inout Lesson) -> Void)?) {
     // The reading begins now, while the thing is still there; only its result waits.
     let now = Task.detached(priority: .userInitiated) { await read() }
-    let before = line
+    let before = line, session = session
     line = Task { [weak self] in
       await before?.value
-      guard let change = await now.value, let self else { return }
-      change(&self.lesson)
-      if self.isOn, self.lesson.isFull { self.finish() }
+      guard let change = await now.value, !session.isCancelled else { return }
+      change(&session.lesson)
+      if let self, self.isOn, self.session === session, session.lesson.isFull { self.finish() }
     }
   }
 
@@ -128,10 +145,11 @@ import OpenfallCore
     add { { $0.went(to: name) } }
     // Browsers tell what is on a page only once they are asked to.
     if let flag = ScreenReader.pageFlag(app), woken[app.processIdentifier] == nil {
-      let element = AXUIElementCreateApplication(app.processIdentifier)
-      if ScreenReader.attribute(element, flag) as? Bool != true {
-        AXUIElementSetAttributeValue(element, flag as CFString, kCFBooleanTrue)
-        woken[app.processIdentifier] = flag
+      let pid = app.processIdentifier, session = session
+      Task { [weak self] in
+        guard await Task.detached(priority: .userInitiated, operation: { LessonReader.wake(pid, flag, true) }).value else { return }
+        if let self, self.isOn, self.session === session { return self.woken[pid] = flag }
+        Task.detached(priority: .utility) { LessonReader.wake(pid, flag, false) }
       }
     }
     lookForField()
@@ -235,12 +253,15 @@ import OpenfallCore
     let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
     let isShift = event.modifierFlags.contains(.shift), isOption = event.modifierFlags.contains(.option)
     let isPlain = !isShift && !isOption && !event.modifierFlags.contains(.control)
-    if isPlain, field != nil || keys > 0, ["c", "x", "a", "z", "v"].contains(key) {
+    let isEditing = isPlain && ["c", "x", "a", "z", "v"].contains(key)
+    if isEditing, field != nil || keys > 0 || isLooking && key == "v" {
       if key == "v" { hasPasted = true }
       return
     }
+    // Whether this was in a field is known in a moment.
+    let place = isLooking ? looking : nil
+    if !isEditing { leaveField(isSubmit: false) }
     if front.isBrowser, isPlain, key == "l" { return lookForField() }
-    leaveField(isSubmit: false)
     let pid = front.pid, isControl = event.modifierFlags.contains(.control)
     if front.isBrowser, isPlain, let known: AgentKey = ["t": .newTab, "w": .closeTab, "r": .reload, "[": .back][key] {
       add { { $0.pressed(known) } }
@@ -248,12 +269,13 @@ import OpenfallCore
     }
     // Its keys are only another way to a command of the menu bar.
     add {
+      if isEditing, await place?.value != nil { return nil }
       guard let path = MenuBar.command(key, isShift: isShift, isOption: isOption, isControl: isControl, pid: pid) else {
         return nil
       }
       return { $0.chose(path) }
     }
-    lookForField()
+    if !isEditing { lookForField() }
   }
 
   // MARK: The field
@@ -261,7 +283,8 @@ import OpenfallCore
   /// Notes which field has the cursor and what stands in it, before anything is typed.
   private func lookForField(after pause: Duration = .milliseconds(120)) {
     looking?.cancel()
-    guard let front else { return looking = nil }
+    guard let front else { return (looking, isLooking) = (nil, false) }
+    isLooking = true
     let work = Task.detached(priority: .userInitiated) { () -> LessonReader.Field? in
       if pause > .zero { try? await Task.sleep(for: pause) }
       return Task.isCancelled ? nil : LessonReader.field(of: front.pid, isBrowser: front.isBrowser)
@@ -270,6 +293,7 @@ import OpenfallCore
     Task { [weak self] in
       let found = await work.value
       guard let self, self.looking == work else { return }
+      self.isLooking = false
       self.field = found
       // A password is typed unseen: not even that keys were pressed is told then.
       if self.keys > 0 { self.readField() }
@@ -278,12 +302,16 @@ import OpenfallCore
 
   /// What stands in it now, a moment after the last key. Return may empty it at once, as in a chat.
   private func readField() {
-    guard let field, !field.isSecure else { return }
-    let (before, key) = (reading, keys)
-    reading = Task.detached(priority: .userInitiated) {
+    guard let field, !field.isSecure, !willRead else { return }
+    let before = reading
+    willRead = true
+    reading = Task { [weak self] in
       // The key is on its way to the app as well.
       try? await Task.sleep(for: .milliseconds(30))
-      let value = LessonReader.value(of: field)
+      guard let self, self.field == field else { return await before?.value }
+      self.willRead = false
+      let key = self.keys
+      let value = await Task.detached(priority: .userInitiated) { LessonReader.value(of: field) }.value
       return value.isEmpty ? await before?.value : LessonReader.Text(value: value, key: key)
     }
   }
@@ -291,8 +319,10 @@ import OpenfallCore
   private func leaveField(isSubmit: Bool) {
     // One that is still being looked for is waited for, not given up.
     let visit = LessonReader.Visit(
-      field: field, looking: looking, last: reading, keys: keys, hasPasted: hasPasted, isSubmit: isSubmit)
+      field: field, looking: looking, last: reading, keys: keys, hasPasted: hasPasted, isSubmit: isSubmit,
+      pid: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     (field, looking, reading, keys, hasPasted) = (nil, nil, nil, 0, false)
+    (isLooking, willRead) = (false, false)
     guard visit.field != nil || visit.looking != nil else { return }
     add { await LessonReader.left(visit) }
   }
@@ -387,9 +417,10 @@ enum LessonReader {
       focused, [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute])
     let role = ScreenReader.string(about[0]), subrole = ScreenReader.string(about[1])
     guard let kind = ScreenReader.kind(role), kind == .field || kind == .area else { return nil }
-    let isSecure = ScreenReader.isSecure(role: role, subrole: subrole)
     let name = ScreenReader.label(
       title: ScreenReader.string(about[2]), detail: ScreenReader.string(about[3]), placeholder: ScreenReader.string(about[4]))
+    // A code for signing in stands in an ordinary field. Nothing in such a one is even read.
+    let isSecure = ScreenReader.isSecure(role: role, subrole: subrole) || Lesson.isSensitive(field: name)
     let isBeside = isBrowser && !chain(focused).isInPage
     let ref = AXRef(element: focused)
     return Field(
@@ -414,6 +445,16 @@ enum LessonReader {
     var hasTyped: Bool { keys > 0 }
     let hasPasted: Bool
     let isSubmit: Bool
+    let pid: pid_t
+  }
+
+  /// Asks an app to tell what is on its pages, or to stop that. False when it did so already.
+  @discardableResult static func wake(_ pid: pid_t, _ flag: String, _ isOn: Bool) -> Bool {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.5)
+    if isOn, ScreenReader.attribute(app, flag) as? Bool == true { return false }
+    AXUIElementSetAttributeValue(app, flag as CFString, isOn ? kCFBooleanTrue : kCFBooleanFalse)
+    return true
   }
 
   static func left(_ visit: Visit) async -> (@Sendable (inout Lesson) -> Void)? {
@@ -421,7 +462,13 @@ enum LessonReader {
     if found == nil { found = await visit.looking?.value }
     let isSubmit = visit.isSubmit
     guard let field = found else {
-      return isSubmit ? { @Sendable lesson in lesson.pressed(.enter) } : nil
+      // Something was pasted where nothing is typed, such as a file into a folder.
+      let paste = visit.hasPasted ? MenuBar.command("v", isShift: false, isOption: false, isControl: false, pid: visit.pid) : nil
+      guard isSubmit || paste != nil else { return nil }
+      return { @Sendable lesson in
+        if let paste { lesson.chose(paste) }
+        if isSubmit { lesson.pressed(.enter) }
+      }
     }
     if field.isSecure {
       return { @Sendable lesson in
@@ -456,7 +503,11 @@ enum LessonReader {
   }
 
   static func value(of field: Field) -> String {
-    field.isSecure ? "" : ScreenReader.string(ScreenReader.attribute(field.ref.element, kAXValueAttribute))
+    guard !field.isSecure else { return "" }
+    // A page can turn a field into one for passwords while it has the cursor.
+    let now = ScreenReader.attributes(field.ref.element, [kAXRoleAttribute, kAXSubroleAttribute])
+    guard !ScreenReader.isSecure(role: ScreenReader.string(now[0]), subrole: ScreenReader.string(now[1])) else { return "" }
+    return ScreenReader.string(ScreenReader.attribute(field.ref.element, kAXValueAttribute))
   }
 
   /// The address of the page in the front window.
@@ -468,6 +519,7 @@ enum LessonReader {
     while !level.isEmpty, asked < 400 {
       var next: [AXUIElement] = []
       for element in level {
+        guard asked < 400 else { return nil }
         asked += 1
         let about = ScreenReader.attributes(element, [kAXRoleAttribute, kAXChildrenAttribute])
         let role = ScreenReader.string(about[0])
