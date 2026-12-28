@@ -72,6 +72,12 @@ swiftc "${swift_flags[@]}" -o "$fallback_bin" \
   "$root/Sources/Openfall/LocalSpeech.swift" \
   "$root/Tests/SpeechTests/VoiceFallbackTests.swift"
 
+worker_bin="$tmp/check-voice-worker-runtime"
+swiftc "${swift_flags[@]}" -o "$worker_bin" \
+  "$root/Sources/Openfall/SpeechModelDiscovery.swift" \
+  "$root/Sources/Openfall/LocalSpeech.swift" \
+  "$root/Tests/SpeechTests/VoiceWorkerRuntimeTests.swift"
+
 status=0
 "$bin" "$silent" "$fixture" || status=$?
 if (( status == 0 )); then
@@ -79,6 +85,9 @@ if (( status == 0 )); then
 fi
 if (( status == 0 )); then
   "$fallback_bin" || status=$?
+fi
+if (( status == 0 )); then
+  "$worker_bin" || status=$?
 fi
 if [[ ! -f "$silent" || ! -f "$fixture" ]]; then
   echo "FAIL supplied fixture was removed" >&2

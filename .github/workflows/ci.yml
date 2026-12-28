@@ -55,6 +55,9 @@ jobs:
       - name: Run offline privacy audit
         run: ./scripts/check-privacy.sh
 
+      - name: Run offline accessibility helper checks
+        run: ./Tests/AXTests/run.sh
+
       - name: Run offline speech invariants and clean-machine smoke self-test
         run: |
           set -euo pipefail
@@ -109,6 +112,9 @@ jobs:
 
       - name: Run offline capture and consent regression checks
         run: ./scripts/check-capture-offline.sh
+
+      - name: Run offline accessibility helper checks
+        run: ./Tests/AXTests/run.sh
 
       - name: Run offline Swift checks (including v0.0.5 consent, agent, transport and capture suites)
         run: |
