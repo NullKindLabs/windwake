@@ -145,6 +145,81 @@ struct DiscoveredSpeechModel: Identifiable, Equatable, Sendable {
   let isVerified: Bool
   let statusNote: String?
   let folderAuthorizationID: String?
+
+  /// True only when engine, format, and runtime all describe the same model family.
+  var hasCompatibleRuntime: Bool {
+    SpeechModelRuntimeValidator.validate(self) == nil
+  }
+}
+
+enum SpeechModelRuntimeValidator {
+  /// Rejects mixed engine/format/runtime descriptions before a model is exposed as runnable.
+  static func validate(
+    engine: SpeechEngineKind,
+    format: SpeechModelFormat,
+    runtime: SpeechRuntimeKind
+  ) -> SpeechFormatIssue? {
+    if engine != format.engine {
+      return SpeechFormatIssue(
+        formatLabel: "Engine mismatch",
+        reason: "The model is labelled \(engine.label), but its format \(format.label) belongs to \(format.engine.label)."
+      )
+    }
+    guard format.runtime == runtime else {
+      return SpeechFormatIssue(
+        formatLabel: "Runtime mismatch",
+        reason: "\(format.label) requires \(format.runtime.binaryName), not \(runtime.binaryName)."
+      )
+    }
+    if runtime.engine != engine {
+      return SpeechFormatIssue(
+        formatLabel: "Runtime mismatch",
+        reason: "\(runtime.binaryName) is a \(runtime.engine.label) runtime, not a \(engine.label) runtime."
+      )
+    }
+    return nil
+  }
+
+  static func validate(
+    format: SpeechModelFormat,
+    runtime: SpeechRuntimeKind
+  ) -> SpeechFormatIssue? {
+    validate(engine: format.engine, format: format, runtime: runtime)
+  }
+
+  static func validate(_ model: DiscoveredSpeechModel) -> SpeechFormatIssue? {
+    validate(engine: model.engine, format: model.format, runtime: model.runtime)
+  }
+
+  /// Legacy ggml `.bin` files need explicit architecture-to-runtime validation because
+  /// Whisper and Parakeet share the `lmgg` container magic.
+  static func validate(
+    architecture: GGMLBinArchitecture,
+    runtime: SpeechRuntimeKind
+  ) -> SpeechFormatIssue? {
+    switch architecture {
+    case .whisper:
+      guard runtime == .whisperCLI else {
+        return SpeechFormatIssue(
+          formatLabel: "Runtime mismatch",
+          reason: "A Whisper ggml (.bin) model requires whisper-cli, not \(runtime.binaryName)."
+        )
+      }
+      return nil
+    case .parakeetTDT:
+      return SpeechFormatIssue(
+        formatLabel: "Parakeet TDT ggml (.bin)",
+        reason: "This ggml (.bin) contains Parakeet TDT weights, not Whisper weights. No bundled runtime loads Parakeet legacy ggml (.bin) files: whisper-cli only loads Whisper, and bundled parakeet-cli requires Parakeet GGUF (.gguf). Use a Parakeet .gguf model or a genuine Whisper ggml (.bin)."
+      )
+    }
+  }
+
+  static func validate(
+    ggmlBin info: GGMLBinInfo,
+    runtime: SpeechRuntimeKind
+  ) -> SpeechFormatIssue? {
+    validate(architecture: info.architecture, runtime: runtime)
+  }
 }
 
 struct UnsupportedSpeechCandidate: Identifiable, Equatable, Sendable {
@@ -154,6 +229,27 @@ struct UnsupportedSpeechCandidate: Identifiable, Equatable, Sendable {
   let formatLabel: String
   let reason: String
   let origin: SpeechDiscoveryOrigin
+  /// Legacy model IDs that earlier builds may have stored for this candidate when it was misclassified.
+  /// Kept separate from display data so stale selections can be migrated without guessing by filename.
+  let legacyModelIDs: [String]
+
+  init(
+    id: String,
+    url: URL,
+    displayName: String,
+    formatLabel: String,
+    reason: String,
+    origin: SpeechDiscoveryOrigin,
+    legacyModelIDs: [String] = []
+  ) {
+    self.id = id
+    self.url = url
+    self.displayName = displayName
+    self.formatLabel = formatLabel
+    self.reason = reason
+    self.origin = origin
+    self.legacyModelIDs = legacyModelIDs
+  }
 }
 
 struct AuthorizedModelFolder: Identifiable, Codable, Equatable, Sendable {
@@ -337,6 +433,25 @@ struct SpeechFormatIssue: Error, Equatable, Sendable {
   let reason: String
 }
 
+enum GGMLBinArchitecture: String, Codable, Equatable, Sendable {
+  case whisper
+  case parakeetTDT
+
+  var label: String {
+    switch self {
+    case .whisper: "Whisper"
+    case .parakeetTDT: "Parakeet TDT"
+    }
+  }
+}
+
+struct GGMLBinInfo: Equatable, Sendable {
+  let resolvedURL: URL
+  let sizeBytes: UInt64
+  let architecture: GGMLBinArchitecture
+  let variantLabel: String
+}
+
 struct WhisperBinInfo: Equatable, Sendable {
   let resolvedURL: URL
   let sizeBytes: UInt64
@@ -509,11 +624,18 @@ enum SpeechModelFormatValidator {
     url.standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
   }
 
-  static func validateWhisperGGMLBin(
+  private static let whisperVocabSizes: ClosedRange<Int> = 51_864...51_866
+  private static let whisperAudioStates: Set<Int> = [384, 512, 768, 1024, 1280]
+  private static let whisperMelBins: Set<Int> = [80, 128]
+
+  /// Inspects the legacy ggml (`lmgg`) container header and distinguishes Whisper from
+  /// Parakeet TDT models. Both families share the same four-byte magic, so magic alone is
+  /// never enough to treat a `.bin` file as Whisper.
+  static func inspectGGMLBin(
     at url: URL,
     minSizeBytes: UInt64 = defaultMinModelBytes,
     allowWithinRoot root: URL? = nil
-  ) -> Result<WhisperBinInfo, SpeechFormatIssue> {
+  ) -> Result<GGMLBinInfo, SpeechFormatIssue> {
     if isPartialName(url.lastPathComponent) {
       return .failure(SpeechFormatIssue(
         formatLabel: "Incomplete download",
@@ -523,42 +645,206 @@ enum SpeechModelFormatValidator {
     let resolvedResult = resolveSafeRegularFile(url, withinRoot: root)
     guard case .success(let fileInfo) = resolvedResult else {
       if case .failure(let issue) = resolvedResult { return .failure(issue) }
-      return .failure(SpeechFormatIssue(formatLabel: "Whisper .bin", reason: "The file couldn’t be accessed."))
+      return .failure(SpeechFormatIssue(formatLabel: "ggml (.bin)", reason: "The file couldn’t be accessed."))
     }
-    guard fileInfo.sizeBytes >= minSizeBytes else {
+    guard fileInfo.sizeBytes >= max(64, minSizeBytes) else {
       return .failure(SpeechFormatIssue(
-        formatLabel: "whisper.cpp .bin (invalid)",
+        formatLabel: "ggml (.bin) (invalid)",
         reason: "File is too small (\(formatBytes(fileInfo.sizeBytes))) to be a valid whisper.cpp ggml model."
       ))
     }
     guard let handle = try? FileHandle(forReadingFrom: fileInfo.resolved) else {
-      return .failure(SpeechFormatIssue(formatLabel: "Whisper .bin", reason: "Couldn’t open file for reading."))
+      return .failure(SpeechFormatIssue(formatLabel: "ggml (.bin)", reason: "Couldn’t open file for reading."))
     }
     defer { try? handle.close() }
-    guard let magicData = try? handle.read(upToCount: 4), magicData.count == 4 else {
-      return .failure(SpeechFormatIssue(formatLabel: "Whisper .bin", reason: "Couldn’t read model header."))
+    guard let headerData = try? handle.read(upToCount: 64), headerData.count == 64 else {
+      return .failure(SpeechFormatIssue(formatLabel: "GGML (truncated/invalid)", reason: "Couldn’t read the complete ggml model header."))
     }
-    let magic = [UInt8](magicData)
-    // Verified whisper.cpp ggml header is 0x67676d6c stored little-endian ("lmgg").
-    if magic == Array("lmgg".utf8) {
-      return .success(WhisperBinInfo(resolvedURL: fileInfo.resolved, sizeBytes: fileInfo.sizeBytes))
-    }
+    let header = [UInt8](headerData)
+    let magic = Array(header[0..<4])
+    // Verified whisper.cpp/parakeet ggml header is 0x67676d6c stored little-endian ("lmgg").
     if magic == Array("ggml".utf8) {
       return .failure(SpeechFormatIssue(
         formatLabel: "Legacy/wrong-endian ggml (.bin)",
-        reason: "Header reads big-endian 'ggml' instead of whisper.cpp’s little-endian 'lmgg' format. Re-download a whisper.cpp ggml .bin model."
+        reason: "Header reads big-endian 'ggml' instead of little-endian 'lmgg' format. Re-download a whisper.cpp ggml .bin model or use Parakeet GGUF (.gguf)."
       ))
     }
     if magic == Array("GGUF".utf8) {
       return .failure(SpeechFormatIssue(
         formatLabel: "GGUF file with .bin extension",
-        reason: "This file uses the GGUF container format rather than whisper.cpp ggml (.bin, 'lmgg' magic). Bundled whisper-cli requires ggml .bin."
+        reason: "This file uses the GGUF container format rather than ggml (.bin, 'lmgg' magic). Whisper requires ggml .bin and Parakeet requires .gguf."
       ))
     }
+    guard magic == Array("lmgg".utf8) else {
+      return .failure(SpeechFormatIssue(
+        formatLabel: "Unsupported .bin file",
+        reason: "Header doesn’t match whisper.cpp ggml ('lmgg'). Choose a valid whisper.cpp .bin model file."
+      ))
+    }
+
+    let fields = (0..<15).map { index in
+      readInt32LE(header, offset: 4 + index * 4)
+    }
+    if isParakeetTDTHeader(fields) {
+      return .success(
+        GGMLBinInfo(
+          resolvedURL: fileInfo.resolved,
+          sizeBytes: fileInfo.sizeBytes,
+          architecture: .parakeetTDT,
+          variantLabel: "Parakeet TDT"
+        )
+      )
+    }
+    if isWhisperHeader(fields) {
+      return .success(
+        GGMLBinInfo(
+          resolvedURL: fileInfo.resolved,
+          sizeBytes: fileInfo.sizeBytes,
+          architecture: .whisper,
+          variantLabel: whisperVariantLabel(fields: fields)
+        )
+      )
+    }
     return .failure(SpeechFormatIssue(
-      formatLabel: "Unsupported .bin file",
-      reason: "Header doesn’t match whisper.cpp ggml ('lmgg'). Choose a valid whisper.cpp .bin model file."
+      formatLabel: "Unrecognized ggml (.bin)",
+      reason: "The ggml header (“lmgg”) doesn’t match a supported Whisper or Parakeet TDT architecture. Choose a valid whisper.cpp ggml .bin model or Parakeet GGUF (.gguf)."
     ))
+  }
+
+  static func validateWhisperGGMLBin(
+    at url: URL,
+    minSizeBytes: UInt64 = defaultMinModelBytes,
+    allowWithinRoot root: URL? = nil
+  ) -> Result<WhisperBinInfo, SpeechFormatIssue> {
+    switch inspectGGMLBin(at: url, minSizeBytes: minSizeBytes, allowWithinRoot: root) {
+    case .success(let info):
+      if let issue = SpeechModelRuntimeValidator.validate(
+        architecture: info.architecture, runtime: .whisperCLI
+      ) {
+        return .failure(issue)
+      }
+      return .success(WhisperBinInfo(resolvedURL: info.resolvedURL, sizeBytes: info.sizeBytes))
+    case .failure(let issue):
+      return .failure(issue)
+    }
+  }
+
+  /// True when a `.bin` file would have passed the old magic-only Whisper check but is now
+  /// rejected because its architecture/runtime metadata doesn’t match Whisper. Those are the
+  /// only files that can legitimately have stale `local-whisper-…` selection IDs.
+  static func isLegacyWhisperArchitectureRejection(_ issue: SpeechFormatIssue) -> Bool {
+    switch issue.formatLabel {
+    case "Parakeet TDT ggml (.bin)", "Unrecognized ggml (.bin)", "GGML (truncated/invalid)":
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func readInt32LE(_ bytes: [UInt8], offset: Int) -> Int32 {
+    let value = UInt32(bytes[offset])
+      | (UInt32(bytes[offset + 1]) << 8)
+      | (UInt32(bytes[offset + 2]) << 16)
+      | (UInt32(bytes[offset + 3]) << 24)
+    return Int32(bitPattern: value)
+  }
+
+  private static func isValidGGMLFtype(_ raw: Int32) -> Bool {
+    guard raw >= 0 else { return false }
+    let value = Int(raw)
+    let version = value / 1000
+    let base = value % 1000
+    guard version <= 99 else { return false }
+    return (0...29).contains(base)
+  }
+
+  /// Whisper ggml header layout (11 int32 values after the magic):
+  /// n_vocab, n_audio_ctx, n_audio_state, n_audio_head, n_audio_layer,
+  /// n_text_ctx, n_text_state, n_text_head, n_text_layer, n_mels, ftype.
+  private static func isWhisperHeader(_ fields: [Int32]) -> Bool {
+    guard fields.count >= 11 else { return false }
+    let nVocab = Int(fields[0])
+    let nAudioCtx = Int(fields[1])
+    let nAudioState = Int(fields[2])
+    let nAudioHead = Int(fields[3])
+    let nAudioLayer = Int(fields[4])
+    let nTextCtx = Int(fields[5])
+    let nTextState = Int(fields[6])
+    let nTextHead = Int(fields[7])
+    let nTextLayer = Int(fields[8])
+    let nMels = Int(fields[9])
+    let ftype = fields[10]
+
+    guard whisperVocabSizes.contains(nVocab) else { return false }
+    guard nAudioCtx == 1500 else { return false }
+    guard whisperAudioStates.contains(nAudioState) else { return false }
+    guard (1...32).contains(nAudioHead), nAudioState % nAudioHead == 0 else { return false }
+    guard (1...64).contains(nAudioLayer) else { return false }
+    guard nTextCtx == 448 else { return false }
+    guard nTextState == nAudioState else { return false }
+    guard (1...32).contains(nTextHead) else { return false }
+    guard (1...64).contains(nTextLayer) else { return false }
+    guard whisperMelBins.contains(nMels) else { return false }
+    guard isValidGGMLFtype(ftype) else { return false }
+    return true
+  }
+
+  /// Parakeet TDT ggml header layout (15 int32 values after the magic):
+  /// n_vocab, n_audio_ctx, n_audio_state, n_audio_head, n_audio_layer, n_mels,
+  /// ftype, n_fft, subsampling_factor, n_subsampling_channels, n_conv_kernel,
+  /// n_pred_dim, n_pred_layers, n_tdt_durations, n_max_tokens.
+  private static func isParakeetTDTHeader(_ fields: [Int32]) -> Bool {
+    guard fields.count >= 15 else { return false }
+    let nVocab = Int(fields[0])
+    let nAudioCtx = Int(fields[1])
+    let nAudioState = Int(fields[2])
+    let nAudioHead = Int(fields[3])
+    let nAudioLayer = Int(fields[4])
+    let nMels = Int(fields[5])
+    let ftype = fields[6]
+    let nFFT = Int(fields[7])
+    let subsamplingFactor = Int(fields[8])
+    let nSubsamplingChannels = Int(fields[9])
+    let nConvKernel = Int(fields[10])
+    let nPredDim = Int(fields[11])
+    let nPredLayers = Int(fields[12])
+    let nTDTDurations = Int(fields[13])
+    let nMaxTokens = Int(fields[14])
+
+    guard (1...8192).contains(nVocab) else { return false }
+    guard (1...5000).contains(nAudioCtx) else { return false }
+    guard (1...1024).contains(nAudioState),
+      (1...8).contains(nAudioHead),
+      nAudioState % nAudioHead == 0
+    else { return false }
+    guard (1...24).contains(nAudioLayer) else { return false }
+    guard (1...128).contains(nMels) else { return false }
+    guard isValidGGMLFtype(ftype) else { return false }
+    guard (1...512).contains(nFFT) else { return false }
+    guard (1...8).contains(subsamplingFactor) else { return false }
+    guard (1...256).contains(nSubsamplingChannels) else { return false }
+    guard (1...9).contains(nConvKernel) else { return false }
+    guard (1...640).contains(nPredDim) else { return false }
+    guard (1...2).contains(nPredLayers) else { return false }
+    guard (1...5).contains(nTDTDurations) else { return false }
+    guard (1...10).contains(nMaxTokens) else { return false }
+    return true
+  }
+
+  private static func whisperVariantLabel(fields: [Int32]) -> String {
+    let nVocab = Int(fields[0])
+    let nAudioLayer = Int(fields[4])
+    let nTextLayer = Int(fields[8])
+    switch nAudioLayer {
+    case 4: return "Whisper tiny ggml"
+    case 6: return "Whisper base ggml"
+    case 12: return "Whisper small ggml"
+    case 24: return "Whisper medium ggml"
+    case 32:
+      if nTextLayer < nAudioLayer { return "Whisper large-v3-turbo ggml" }
+      return nVocab == 51_866 ? "Whisper large-v3 ggml" : "Whisper large ggml"
+    default: return "Whisper ggml"
+    }
   }
 
   static func inspectGGUF(
@@ -654,6 +940,26 @@ enum SpeechModelFormatValidator {
       formatLabel: "Unsupported GGUF (\(archLabel))",
       reason: "GGUF architecture “\(archLabel)” isn’t recognized as a Parakeet speech model. Windwake only accepts Parakeet/NeMo/TDT GGUF models for parakeet-cli."
     ))
+  }
+
+  /// Validates both the GGUF container and its declared architecture for the bundled
+  /// Parakeet GGUF runtime (`parakeet-cli`). Legacy `.bin` files and Whisper GGUF files fail.
+  static func validateParakeetGGUF(
+    at url: URL,
+    minSizeBytes: UInt64 = defaultMinModelBytes,
+    allowWithinRoot root: URL? = nil
+  ) -> Result<GGUFModelInfo, SpeechFormatIssue> {
+    switch inspectGGUF(at: url, minSizeBytes: minSizeBytes, allowWithinRoot: root) {
+    case .success(let info):
+      switch classifyGGUF(info: info, filename: url.lastPathComponent) {
+      case .success(let verified):
+        return .success(verified)
+      case .failure(let issue):
+        return .failure(issue)
+      }
+    case .failure(let issue):
+      return .failure(issue)
+    }
   }
 
   static func validateParakeetCoreMLDirectory(
@@ -1382,7 +1688,10 @@ final class SpeechModelScanner: @unchecked Sendable {
       }
     }
 
-    let dedupedCompatible = deduplicateCompatible(compatible)
+    // Defense in depth: never publish a model whose engine/format/runtime disagree.
+    let dedupedCompatible = deduplicateCompatible(compatible).filter {
+      SpeechModelRuntimeValidator.validate($0) == nil
+    }
     let dedupedUnsupported = deduplicateUnsupported(unsupported)
     return SpeechDiscoveryResult(
       compatibleModels: dedupedCompatible,
@@ -1626,6 +1935,13 @@ final class SpeechModelScanner: @unchecked Sendable {
           )
         )
       case .failure(let issue):
+        var legacyIDs: [String] = []
+        if SpeechModelFormatValidator.isLegacyWhisperArchitectureRejection(issue) {
+          legacyIDs.append(SpeechSelectionMigration.legacyWhisperModelID(for: blobURL))
+          if root.origin == .managedStore {
+            legacyIDs.append(id)
+          }
+        }
         unsupported.append(
           UnsupportedSpeechCandidate(
             id: candidateID(for: blobURL),
@@ -1633,7 +1949,8 @@ final class SpeechModelScanner: @unchecked Sendable {
             displayName: (json["displayName"] as? String) ?? id,
             formatLabel: issue.formatLabel,
             reason: issue.reason,
-            origin: root.origin
+            origin: root.origin,
+            legacyModelIDs: legacyIDs
           )
         )
       }
@@ -1782,11 +2099,12 @@ final class SpeechModelScanner: @unchecked Sendable {
     }
 
     if ext == "bin" {
-      // Skip non-speech auxiliary `.bin` files (like CoreML analytics) unless named like a whisper model
-      // or sitting directly inside a whisper/user-chosen folder.
-      let likelyWhisper = lower.contains("ggml") || lower.contains("whisper")
+      // Skip non-speech auxiliary `.bin` files (like CoreML analytics) unless named like a
+      // speech model or sitting directly inside a user-chosen/known model folder.
+      let likelySpeechBin = lower.contains("ggml") || lower.contains("whisper")
+        || lower.contains("parakeet") || lower.contains("tdt") || lower.contains("nemo")
         || root.origin != .knownCache(label: "FluidAudio")
-      guard likelyWhisper else { return }
+      guard likelySpeechBin else { return }
       switch SpeechModelFormatValidator.validateWhisperGGMLBin(
         at: url, minSizeBytes: minModelBytes, allowWithinRoot: rootURL
       ) {
@@ -1798,30 +2116,39 @@ final class SpeechModelScanner: @unchecked Sendable {
           curatedBySize: curatedBySize
         )
         let displayName = curated?.displayName ?? humanModelName(from: url.deletingPathExtension().lastPathComponent, fallback: name)
-        compatible.append(
-          DiscoveredSpeechModel(
-            id: discoveredID(format: .whisperGGMLBin, seed: curated?.sha256 ?? SpeechModelFormatValidator.canonicalPath(info.resolvedURL)),
-            displayName: displayName,
-            engine: .whisper,
-            runtime: .whisperCLI,
-            format: .whisperGGMLBin,
-            locationURL: info.resolvedURL,
-            onnxFiles: nil,
-            sizeBytes: info.sizeBytes,
-            fileSHA256: curated?.sha256,
-            matchedCuratedID: curated?.id,
-            origin: root.origin,
-            languages: curated?.languages ?? [],
-            licenseName: curated?.licenseName ?? "User/cache file",
-            isVerified: curated != nil,
-            statusNote: curated != nil
-              ? "Verified match found in \(root.origin.badgeLabel); reused without downloading again."
-              : "Detected in \(root.origin.badgeLabel); used directly without copying.",
-            folderAuthorizationID: root.folderAuthorizationID
-          )
+        let model = DiscoveredSpeechModel(
+          id: discoveredID(format: .whisperGGMLBin, seed: curated?.sha256 ?? SpeechModelFormatValidator.canonicalPath(info.resolvedURL)),
+          displayName: displayName,
+          engine: .whisper,
+          runtime: .whisperCLI,
+          format: .whisperGGMLBin,
+          locationURL: info.resolvedURL,
+          onnxFiles: nil,
+          sizeBytes: info.sizeBytes,
+          fileSHA256: curated?.sha256,
+          matchedCuratedID: curated?.id,
+          origin: root.origin,
+          languages: curated?.languages ?? [],
+          licenseName: curated?.licenseName ?? "User/cache file",
+          isVerified: curated != nil,
+          statusNote: curated != nil
+            ? "Verified match found in \(root.origin.badgeLabel); reused without downloading again."
+            : "Detected in \(root.origin.badgeLabel); used directly without copying.",
+          folderAuthorizationID: root.folderAuthorizationID
         )
+        if SpeechModelRuntimeValidator.validate(model) == nil {
+          compatible.append(model)
+        }
       case .failure(let issue):
-        if lower.contains("whisper") || lower.contains("ggml") || isAuthorizedFolder(root.origin) {
+        let isSpeechName = lower.contains("whisper") || lower.contains("ggml")
+          || lower.contains("parakeet") || lower.contains("tdt") || lower.contains("nemo")
+        if isSpeechName || isAuthorizedFolder(root.origin) {
+          let legacyIDs: [String]
+          if SpeechModelFormatValidator.isLegacyWhisperArchitectureRejection(issue) {
+            legacyIDs = [SpeechSelectionMigration.legacyWhisperModelID(for: url)]
+          } else {
+            legacyIDs = []
+          }
           unsupported.append(
             UnsupportedSpeechCandidate(
               id: candidateID(for: url),
@@ -1829,7 +2156,8 @@ final class SpeechModelScanner: @unchecked Sendable {
               displayName: name,
               formatLabel: issue.formatLabel,
               reason: issue.reason,
-              origin: root.origin
+              origin: root.origin,
+              legacyModelIDs: legacyIDs
             )
           )
         }
@@ -1838,46 +2166,33 @@ final class SpeechModelScanner: @unchecked Sendable {
     }
 
     if ext == "gguf" {
-      switch SpeechModelFormatValidator.inspectGGUF(
+      switch SpeechModelFormatValidator.validateParakeetGGUF(
         at: url, minSizeBytes: minModelBytes, allowWithinRoot: rootURL
       ) {
-      case .success(let info):
-        switch SpeechModelFormatValidator.classifyGGUF(info: info, filename: name) {
-        case .success(let verified):
-          let displayName = verified.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? verified.name!
-            : humanModelName(from: url.deletingPathExtension().lastPathComponent, fallback: name)
-          compatible.append(
-            DiscoveredSpeechModel(
-              id: discoveredID(format: .parakeetGGUF, seed: SpeechModelFormatValidator.canonicalPath(verified.resolvedURL)),
-              displayName: displayName,
-              engine: .parakeet,
-              runtime: .parakeetGGUF,
-              format: .parakeetGGUF,
-              locationURL: verified.resolvedURL,
-              onnxFiles: nil,
-              sizeBytes: verified.sizeBytes,
-              fileSHA256: nil,
-              matchedCuratedID: nil,
-              origin: root.origin,
-              languages: lower.contains("v3") ? ["en", "eu"] : ["en"],
-              licenseName: "User/cache file",
-              isVerified: true,
-              statusNote: "Parakeet GGUF (\(verified.architecture ?? "tdt")) detected in \(root.origin.badgeLabel).",
-              folderAuthorizationID: root.folderAuthorizationID
-            )
-          )
-        case .failure(let issue):
-          unsupported.append(
-            UnsupportedSpeechCandidate(
-              id: candidateID(for: url),
-              url: url,
-              displayName: name,
-              formatLabel: issue.formatLabel,
-              reason: issue.reason,
-              origin: root.origin
-            )
-          )
+      case .success(let verified):
+        let displayName = verified.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+          ? verified.name!
+          : humanModelName(from: url.deletingPathExtension().lastPathComponent, fallback: name)
+        let model = DiscoveredSpeechModel(
+          id: discoveredID(format: .parakeetGGUF, seed: SpeechModelFormatValidator.canonicalPath(verified.resolvedURL)),
+          displayName: displayName,
+          engine: .parakeet,
+          runtime: .parakeetGGUF,
+          format: .parakeetGGUF,
+          locationURL: verified.resolvedURL,
+          onnxFiles: nil,
+          sizeBytes: verified.sizeBytes,
+          fileSHA256: nil,
+          matchedCuratedID: nil,
+          origin: root.origin,
+          languages: lower.contains("v3") ? ["en", "eu"] : ["en"],
+          licenseName: "User/cache file",
+          isVerified: true,
+          statusNote: "Parakeet GGUF (\(verified.architecture ?? "tdt")) detected in \(root.origin.badgeLabel).",
+          folderAuthorizationID: root.folderAuthorizationID
+        )
+        if SpeechModelRuntimeValidator.validate(model) == nil {
+          compatible.append(model)
         }
       case .failure(let issue):
         unsupported.append(
@@ -2033,5 +2348,109 @@ final class SpeechModelScanner: @unchecked Sendable {
       }
     }.joined(separator: " ")
     return cleaned.isEmpty ? fallback : cleaned
+  }
+}
+
+// MARK: - Stale Selection Migration
+
+/// Safely reconciles a persisted speech model selection with the latest discovery pass.
+/// Earlier builds treated every `lmgg` file as a Whisper ggml model, so a Parakeet TDT `.bin`
+/// could be saved as `local-whisper-…`. Only IDs that can be proven to be legacy aliases of a
+/// reclassified model are migrated or cleared; unrelated missing selections are left untouched.
+enum SpeechSelectionMigration {
+  static let selectedModelKey = "windwake.speech.modelID"
+
+  enum Action: Equatable, Sendable {
+    case unchanged(String?)
+    case migrated(from: String, to: String)
+    case cleared(staleModelID: String, reason: String)
+  }
+
+  struct Resolution: Equatable, Sendable {
+    let action: Action
+    let selectedModelID: String?
+    let warning: String?
+
+    var didChange: Bool {
+      switch action {
+      case .unchanged: return false
+      case .migrated, .cleared: return true
+      }
+    }
+  }
+
+  /// The deterministic ID older builds assigned to a discovered `.bin` file based on path.
+  static func legacyWhisperModelID(for url: URL) -> String {
+    let canonical = SpeechModelFormatValidator.canonicalPath(url)
+    return "local-whisper-" + SpeechSHA256.hashData(Data(canonical.utf8)).prefix(12)
+  }
+
+  static func resolve(
+    selectedModelID: String?,
+    discovery: SpeechDiscoveryResult
+  ) -> Resolution {
+    guard let selected = selectedModelID, !selected.isEmpty else {
+      return Resolution(action: .unchanged(selectedModelID), selectedModelID: selectedModelID, warning: nil)
+    }
+
+    // A normal, still-valid selection always wins.
+    if discovery.compatibleModels.contains(where: { $0.id == selected }) {
+      return Resolution(action: .unchanged(selected), selectedModelID: selected, warning: nil)
+    }
+
+    // If the same path is now exposed under a corrected model ID, preserve the user's choice.
+    for model in discovery.compatibleModels where selected == legacyWhisperModelID(for: model.locationURL) {
+      if model.id == selected {
+        return Resolution(action: .unchanged(selected), selectedModelID: selected, warning: nil)
+      }
+      return Resolution(
+        action: .migrated(from: selected, to: model.id),
+        selectedModelID: model.id,
+        warning: "Updated previously selected speech model “\(selected)” to “\(model.id)” after re-validating its architecture and runtime."
+      )
+    }
+
+    // A known unsupported candidate may explicitly carry legacy IDs from the old classifier.
+    if let stale = discovery.unsupportedCandidates.first(where: { $0.legacyModelIDs.contains(selected) }) {
+      let stalePath = SpeechModelFormatValidator.canonicalPath(stale.url)
+      if let replacement = discovery.compatibleModels.first(where: {
+        SpeechModelFormatValidator.canonicalPath($0.locationURL) == stalePath
+      }), replacement.id != selected {
+        return Resolution(
+          action: .migrated(from: selected, to: replacement.id),
+          selectedModelID: replacement.id,
+          warning: "Updated previously selected speech model “\(selected)” to “\(replacement.id)” after re-validating its architecture and runtime."
+        )
+      }
+      return Resolution(
+        action: .cleared(staleModelID: selected, reason: stale.reason),
+        selectedModelID: nil,
+        warning: "Cleared stale speech model selection “\(selected)” because it was misclassified: \(stale.reason)"
+      )
+    }
+
+    // Never silently clear or replace an unexplained missing selection (e.g. moved/removed model).
+    return Resolution(action: .unchanged(selected), selectedModelID: selected, warning: nil)
+  }
+
+  /// Resolves and persists the migration in `UserDefaults`. LocalSpeech should call this with
+  /// its injected defaults and `SpeechPreferencesMigration.selectedModelKey` after discovery.
+  @discardableResult
+  static func migrateStoredSelection(
+    defaults: UserDefaults,
+    discovery: SpeechDiscoveryResult,
+    key: String = selectedModelKey
+  ) -> Resolution {
+    let current = defaults.string(forKey: key)
+    let resolution = resolve(selectedModelID: current, discovery: discovery)
+    switch resolution.action {
+    case .unchanged:
+      break
+    case .migrated(_, let to):
+      defaults.set(to, forKey: key)
+    case .cleared:
+      defaults.removeObject(forKey: key)
+    }
+    return resolution
   }
 }

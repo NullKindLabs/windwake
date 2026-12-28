@@ -205,6 +205,42 @@ struct WindwakeSpeechTests {
       return out
     }
 
+    func makeGGMLBin(fields: [Int32], padBytes: Int = 4096) -> Data {
+      func addI32(_ v: Int32, to d: inout Data) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+      }
+      var out = Data("lmgg".utf8)
+      for field in fields {
+        addI32(field, to: &out)
+      }
+      out.append(Data(count: padBytes))
+      return out
+    }
+
+    func makeWhisperGGMLBin(
+      nVocab: Int32 = 51865,
+      nAudioState: Int32 = 384,
+      nAudioHead: Int32 = 6,
+      nAudioLayer: Int32 = 4,
+      nTextLayer: Int32 = 4,
+      nMels: Int32 = 80,
+      ftype: Int32 = 2009
+    ) -> Data {
+      makeGGMLBin(fields: [
+        nVocab, 1500, nAudioState, nAudioHead, nAudioLayer,
+        448, nAudioState, nAudioHead, nTextLayer, nMels, ftype,
+      ])
+    }
+
+    func makeParakeetTDTGGMLBin(ftype: Int32 = 2007) -> Data {
+      makeGGMLBin(fields: [
+        8192, 5000, 1024, 8, 24,
+        128, ftype, 512, 8, 256, 9, 640,
+        2, 5, 10,
+      ])
+    }
+
     func makeFakeMLModelC(at dir: URL, withWeight: Bool = true) throws {
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       try Data("coreml".utf8).write(to: dir.appendingPathComponent("coremldata.bin"))
@@ -389,13 +425,57 @@ struct WindwakeSpeechTests {
     try? FileManager.default.createDirectory(at: formatsDir, withIntermediateDirectories: true)
 
     let validWhisperBin = formatsDir.appendingPathComponent("ggml-tiny.bin")
-    let whisperPayload = Data("lmgg".utf8) + Data(repeating: 0x11, count: 4096)
+    let whisperPayload = makeWhisperGGMLBin()
     let whisperSHA = SpeechSHA256.hashData(whisperPayload)
     try? whisperPayload.write(to: validWhisperBin)
+    if case .success(let info) = SpeechModelFormatValidator.inspectGGMLBin(at: validWhisperBin, minSizeBytes: 1024),
+      info.architecture == .whisper
+    {
+      check(true, "inspector identifies little-endian lmgg Whisper architecture")
+    } else {
+      check(false, "inspector identifies little-endian lmgg Whisper architecture")
+    }
     if case .success = SpeechModelFormatValidator.validateWhisperGGMLBin(at: validWhisperBin, minSizeBytes: 1024) {
       check(true, "validator accepts little-endian lmgg whisper.cpp .bin")
     } else {
       check(false, "validator accepts little-endian lmgg whisper.cpp .bin")
+    }
+
+    // Parakeet TDT v3 Q8 ggml .bin shares the "lmgg" magic with Whisper and must never be
+    // accepted as a Whisper/local-whisper model.
+    let parakeetGGMLBin = formatsDir.appendingPathComponent("parakeet-tdt-0.6b-v3-q8_0.bin")
+    try? makeParakeetTDTGGMLBin().write(to: parakeetGGMLBin)
+    if case .success(let info) = SpeechModelFormatValidator.inspectGGMLBin(at: parakeetGGMLBin, minSizeBytes: 1024),
+      info.architecture == .parakeetTDT
+    {
+      check(true, "inspector identifies Parakeet TDT ggml .bin despite shared lmgg magic")
+    } else {
+      check(false, "inspector identifies Parakeet TDT ggml .bin despite shared lmgg magic")
+    }
+    if case .failure(let issue) = SpeechModelFormatValidator.validateWhisperGGMLBin(at: parakeetGGMLBin, minSizeBytes: 1024) {
+      let reason = issue.reason.lowercased()
+      check(
+        issue.formatLabel.lowercased().contains("parakeet") && reason.contains("parakeet")
+          && reason.contains("gguf") && reason.contains("whisper"),
+        "validator rejects Parakeet TDT ggml .bin as a Whisper architecture mismatch"
+      )
+    } else {
+      check(false, "validator rejects Parakeet TDT ggml .bin as a Whisper architecture mismatch")
+    }
+    if case .failure = SpeechModelFormatValidator.validateParakeetGGUF(at: parakeetGGMLBin, minSizeBytes: 1024) {
+      check(true, "Parakeet GGUF validator rejects legacy ggml .bin")
+    } else {
+      check(false, "Parakeet GGUF validator rejects legacy ggml .bin")
+    }
+
+    let headerOnlyWhisperBin = formatsDir.appendingPathComponent("ggml-invalid-header.bin")
+    try? makeGGMLBin(fields: Array(repeating: 0, count: 15)).write(to: headerOnlyWhisperBin)
+    if case .failure(let issue) = SpeechModelFormatValidator.validateWhisperGGMLBin(at: headerOnlyWhisperBin, minSizeBytes: 1024),
+      issue.formatLabel.contains("Unrecognized ggml")
+    {
+      check(true, "validator rejects lmgg .bin with unrecognized architecture metadata")
+    } else {
+      check(false, "validator rejects lmgg .bin with unrecognized architecture metadata")
     }
 
     let bigEndianBin = formatsDir.appendingPathComponent("ggml-bad-endian.bin")
@@ -413,6 +493,19 @@ struct WindwakeSpeechTests {
     } else {
       check(false, "validator rejects truncated whisper .bin")
     }
+
+    // Engine/format/runtime consistency rejects mismatched combinations.
+    check(
+      SpeechModelRuntimeValidator.validate(format: .whisperGGMLBin, runtime: .whisperCLI) == nil
+        && SpeechModelRuntimeValidator.validate(format: .parakeetGGUF, runtime: .parakeetGGUF) == nil,
+      "runtime validator accepts matching format/runtime pairs"
+    )
+    check(
+      SpeechModelRuntimeValidator.validate(format: .whisperGGMLBin, runtime: .parakeetGGUF) != nil
+        && SpeechModelRuntimeValidator.validate(engine: .parakeet, format: .parakeetGGUF, runtime: .whisperCLI) != nil
+        && SpeechModelRuntimeValidator.validate(architecture: .parakeetTDT, runtime: .parakeetGGUF) != nil,
+      "runtime validator rejects engine/format/runtime and Parakeet-ggml mismatches"
+    )
 
     // Parakeet CoreML TDT + Unified + incomplete + WhisperKit CoreML.
     let coremlTDT = formatsDir.appendingPathComponent("parakeet-tdt-0.6b-v3-coreml", isDirectory: true)
@@ -577,6 +670,74 @@ struct WindwakeSpeechTests {
         && scanRes.unsupportedCandidates.contains { $0.displayName == "parakeet.safetensors" }
         && scanRes.unsupportedCandidates.contains { $0.displayName == "model.mlpackage" },
       "scanner reports escaping symlinks, .nemo, .safetensors, and .mlpackage as unsupported"
+    )
+    check(
+      scanRes.compatibleModels.allSatisfy { $0.hasCompatibleRuntime },
+      "scanner emits only engine/format/runtime-consistent models"
+    )
+    let parakeetGGMLPath = SpeechModelFormatValidator.canonicalPath(parakeetGGMLBin)
+    check(
+      !scanRes.compatibleModels.contains {
+        SpeechModelFormatValidator.canonicalPath($0.locationURL) == parakeetGGMLPath
+      },
+      "scanner never classifies Parakeet TDT ggml .bin as local-whisper"
+    )
+    if let rejectedParakeetGGML = scanRes.unsupportedCandidates.first(where: {
+      SpeechModelFormatValidator.canonicalPath($0.url) == parakeetGGMLPath
+    }) {
+      check(
+        rejectedParakeetGGML.formatLabel.lowercased().contains("parakeet")
+          && rejectedParakeetGGML.reason.lowercased().contains("gguf"),
+        "scanner reports Parakeet TDT ggml .bin as unsupported with GGUF runtime guidance"
+      )
+      let legacyID = SpeechSelectionMigration.legacyWhisperModelID(for: parakeetGGMLBin)
+      check(
+        legacyID.hasPrefix("local-whisper-") && rejectedParakeetGGML.legacyModelIDs.contains(legacyID),
+        "unsupported Parakeet ggml .bin carries legacy local-whisper selection alias"
+      )
+      let stale = SpeechSelectionMigration.resolve(selectedModelID: legacyID, discovery: scanRes)
+      if case .cleared(let from, let reason) = stale.action {
+        check(
+          from == legacyID && stale.selectedModelID == nil && stale.warning != nil
+            && reason.lowercased().contains("gguf"),
+          "migration clears stale local-whisper selection for Parakeet ggml .bin"
+        )
+      } else {
+        check(false, "migration clears stale local-whisper selection for Parakeet ggml .bin")
+      }
+    } else {
+      check(false, "scanner surfaces Parakeet TDT ggml .bin as unsupported")
+    }
+    let unrelatedMissing = SpeechSelectionMigration.resolve(
+      selectedModelID: "local-whisper-unrelated00", discovery: scanRes
+    )
+    check(
+      unrelatedMissing.action == .unchanged("local-whisper-unrelated00")
+        && unrelatedMissing.selectedModelID == "local-whisper-unrelated00",
+      "migration preserves unrelated missing selections instead of silently switching"
+    )
+    if let validWhisper = scanRes.compatibleModels.first(where: { $0.format == .whisperGGMLBin }) {
+      let kept = SpeechSelectionMigration.resolve(selectedModelID: validWhisper.id, discovery: scanRes)
+      check(
+        kept.action == .unchanged(validWhisper.id) && kept.selectedModelID == validWhisper.id,
+        "migration preserves valid Whisper selection"
+      )
+    } else {
+      check(false, "valid Whisper fixture discovered for selection migration test")
+    }
+    let staleSelectionSuite = "windwake.speech.staleSelection.\(UUID().uuidString)"
+    let staleSelectionDefaults = UserDefaults(suiteName: staleSelectionSuite)!
+    defer { staleSelectionDefaults.removePersistentDomain(forName: staleSelectionSuite) }
+    let staleLegacyID = SpeechSelectionMigration.legacyWhisperModelID(for: parakeetGGMLBin)
+    staleSelectionDefaults.set(staleLegacyID, forKey: SpeechSelectionMigration.selectedModelKey)
+    let migratedStored = SpeechSelectionMigration.migrateStoredSelection(
+      defaults: staleSelectionDefaults, discovery: scanRes
+    )
+    check(
+      migratedStored.didChange && migratedStored.selectedModelID == nil
+        && staleSelectionDefaults.string(forKey: SpeechSelectionMigration.selectedModelKey) == nil
+        && FileManager.default.fileExists(atPath: parakeetGGMLBin.path(percentEncoded: false)),
+      "stored stale selection is cleared without deleting the model file"
     )
 
     // 7. Authorized folder persistence (remove revokes permission without deleting files).
