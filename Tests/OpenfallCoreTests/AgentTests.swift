@@ -2589,7 +2589,7 @@ struct AgentTests {
     let gate = AgentTestGate()
     let answerJSON = try json(["do": "answer", "text": "Provider finished."])
     let transport = FakeHTTPTransport(responses: [
-      .json(try completionBody(answerJSON, tokens: 9), delay: .milliseconds(120))
+      .json(try completionBody(answerJSON, tokens: 9), delay: .milliseconds(400))
     ])
     let brain = ProviderBrain(
       selection: completionSelection(),
@@ -2608,6 +2608,8 @@ struct AgentTests {
     }
     expect(loop.state == .thinking)
     expect(loop.sessionSnapshot.loopState == .thinking)
+    // The phase is told a moment before the credentials are asked for.
+    for _ in 0..<400 where await gate.waitCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
     expect(await gate.waitCount == 1)
     await gate.open()
     try await waitUntil("awaiting provider phase") {
