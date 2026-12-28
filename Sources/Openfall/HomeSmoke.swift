@@ -10,7 +10,7 @@
     /// A check that needs none of the user's own data.
     static let isAsked = CommandLine.arguments.contains {
       $0 == "--home-pictures" || $0 == "--early-speech" || $0 == "--hear-wav"
-        || $0 == "--pointer-picture"
+        || $0 == "--pointer-picture" || $0 == "--web-check"
     }
 
     static func runIfAsked(_ model: AppModel) async {
@@ -269,6 +269,28 @@
       )
       await shot("error")
       bar.close()
+
+      // Tasks in the background: one is done, one asks, one is on its way.
+      let tasks = BackgroundTasks()
+      tasks.brain = { BesideDemoBrain() }
+      bar.background = tasks
+      for goal in ["Compare the three train passes", "Find a table for Friday", "Look up the opening hours"] {
+        _ = try? tasks.start(goal, isPersistent: false)
+      }
+      await wait { _ in tasks.items.filter { $0.isOver || $0.needsUser }.count == 2 }
+      bar.open(listens: false, takesKeyboard: false)
+      await shot("background")
+      for item in tasks.items { tasks.end(item) }
+      bar.close()
+    }
+
+    private final class BesideDemoBrain: AgentBrain, @unchecked Sendable {
+      func reply(system: String, user: String) async throws -> (String, tokens: Int) {
+        if user.contains("train") { return (#"{"do":"answer","text":"The regional pass is the cheapest for two trips a week. It costs 49 a month."}"#, 1) }
+        if user.contains("table") { return (#"{"do":"ask","text":"For how many people?"}"#, 1) }
+        try await Task.sleep(for: .seconds(60))
+        return ("", 0)
+      }
     }
 
     private final class ErrorDemoBrain: AgentBrain, @unchecked Sendable {

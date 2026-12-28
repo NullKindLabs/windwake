@@ -1054,7 +1054,8 @@ public enum ResponsesClient {
     effort: String? = "low",
     cacheKey: String? = nil,
     isFast: Bool = false,
-    transport: any HTTPTransport = Planner.defaultTransport
+    transport: any HTTPTransport = Planner.defaultTransport,
+    limits: ResponsesStreamLimits = .default
   ) async throws -> ResponsesCompletion {
     try await completeWithDiagnostics(
       instructions: instructions,
@@ -1065,7 +1066,7 @@ public enum ResponsesClient {
       cacheKey: cacheKey,
       isFast: isFast,
       transport: transport,
-      limits: .default,
+      limits: limits,
       onDiagnostics: nil
     ).completion
   }

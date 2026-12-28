@@ -68,7 +68,7 @@ struct SettingsForm: View {
       case .ai: ai
       case .permissions: permissions
       case .screen: screen
-      case .saved: SavedPage(kept: model.kept)
+      case .saved: SavedPage(kept: model.kept, miniApps: model.miniApps)
       }
     }
     .formStyle(.grouped)
@@ -325,6 +325,7 @@ private struct Status: View {
 /// Everything Windwake keeps for later, to look at and to end.
 private struct SavedPage: View {
   let kept: KeptRequests
+  let miniApps: MiniApps
 
   var body: some View {
     if !kept.watches.isEmpty {
@@ -339,6 +340,19 @@ private struct SavedPage: View {
         }
       }
     }
+    if !miniApps.apps.isEmpty {
+      Section("Mini apps") {
+        ForEach(miniApps.apps) { app in
+          LabeledContent(app.name) {
+            HStack(spacing: 8) {
+              Button("Open") { Task { await miniApps.open(app) } }
+              Button("Remove") { miniApps.remove(app) }
+            }
+            .controlSize(.small)
+          }
+        }
+      }
+    }
     if kept.list.items.isEmpty {
       Section {
         VStack(alignment: .leading, spacing: 6) {
@@ -347,6 +361,8 @@ private struct SavedPage: View {
           Text("“Every weekday at 9, open my dashboard”")
           Text("“In 20 minutes, remind me to call back”")
           Text("“Tell me when the download is done”")
+          Text("“In the background, find the cheapest flight to Lisbon”")
+          Text("“Make me a tip calculator”")
         }
         .foregroundStyle(.secondary)
       }

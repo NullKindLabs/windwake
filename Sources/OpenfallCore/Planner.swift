@@ -93,6 +93,9 @@ public struct Context: Codable, Sendable {
 public enum Planner {
   public static let model = "deepseek-v4.1-flash"
   public static let defaultTransport: any HTTPTransport = EphemeralHTTPTransport()
+  /// For replies that take minutes to write. Made only when one is asked for.
+  public static let patientTransport: any HTTPTransport = EphemeralHTTPTransport(
+    protocolClasses: nil, defaultLimits: HTTPStreamLimits(requestTimeout: 300, resourceTimeout: 300))
 
   public static func legacyDefaultDescriptor(for provider: Provider) -> ModelDescriptor {
     ModelDescriptor(
@@ -472,18 +475,20 @@ public enum Planner {
     selection: ModelSelection,
     sessionID: UUID,
     effort: String = "low",
+    isLong: Bool = false,
     transport: any HTTPTransport = defaultTransport
   ) async throws -> (String, tokens: Int) {
     let token = try credential.bearerToken()
-    let req = try completionRequest(
+    var req = try completionRequest(
       system: system,
       user: user,
       credential: credential,
       selection: selection,
       sessionID: sessionID,
       preferredReasoning: effort,
-      maxTokens: 4096
+      maxTokens: isLong ? 16_000 : 4096
     )
+    if isLong { req.timeoutInterval = 300 }
     let data = try await fetch(
       req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
       transport: transport)

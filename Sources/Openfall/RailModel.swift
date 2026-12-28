@@ -34,6 +34,8 @@ enum RailDrawer: Equatable, Sendable {
   case details
   case answer
   case stopped
+  /// A task in the background is done, or waits for the user.
+  case background
 
   struct Facts: Equatable, Sendable {
     var asksUser = false
@@ -49,6 +51,7 @@ enum RailDrawer: Equatable, Sendable {
     /// The pointer is on the strip, or it was clicked.
     var isLookedAt = false
     var hearsWords = false
+    var hasBackgroundNews = false
   }
 
   static func resolve(_ facts: Facts) -> RailDrawer {
@@ -61,6 +64,7 @@ enum RailDrawer: Equatable, Sendable {
     let isUnread = !facts.isResultFolded || facts.isLookedAt
     if facts.isFinished, isUnread, !facts.hearsWords { return .answer }
     if facts.isStopped, isUnread, !facts.hearsWords { return .stopped }
+    if facts.hasBackgroundNews, !facts.hearsWords { return .background }
     if facts.hasKeyboard || facts.hasNotice || facts.isLookedAt { return .compose }
     return facts.hearsWords ? .heard : .none
   }

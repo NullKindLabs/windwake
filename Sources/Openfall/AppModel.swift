@@ -34,6 +34,8 @@ enum KeyStore {
   let visited = BrowserHistory()
   let providers = ProviderController()
   let kept = KeptRequests(file: KeptRequests.defaultFile)
+  let background = BackgroundTasks()
+  let miniApps = MiniApps(folder: KeptRequests.defaultFile.deletingLastPathComponent().appending(path: "mini-apps"))
   /// The request being started is about the app in front, without naming it.
   @ObservationIgnored private var isAboutFrontApp = false
   private(set) var activity: [Activity] = []
@@ -387,17 +389,43 @@ enum KeyStore {
       bar.runKept(request)
       isAboutFrontApp = false
     }
-    kept.ask = { [weak self] system, user in
-      guard let self, let selection = providers.selectionSnapshot() else { throw Problem("No AI provider is set up.") }
-      let brain = ProviderBrain(
-        selection: selection, isFast: false, credentialProvider: providers.credentialProvider(for: selection))
-      let (text, used) = try await brain.reply(system: system, user: user)
-      tokens += used
-      return text
-    }
+    kept.ask = { [weak self] in try await self?.ask($0, $1) ?? "" }
     agent.loop.keep = { [weak self] order in
       guard let self else { throw Problem("Windwake is closing.") }
       return try kept.keep(order, in: agent.watchedApp)
+    }
+    background.brain = { [weak self] in
+      guard let self, let selection = providers.selectionSnapshot() else { return nil }
+      return ProviderBrain(
+        selection: selection, isFast: UserDefaults.standard.bool(forKey: "chatGPTFast"),
+        credentialProvider: providers.credentialProvider(for: selection))
+    }
+    background.approvals = { [weak self] in self?.approvals ?? .all }
+    background.onStandingApproval = { [weak self] in self?.approvals.standing.insert($0) }
+    background.onNews = { [weak self] item in
+      guard let self else { return }
+      bar.showBackground()
+      guard item.isOver else { return kept.notify("Needs you: \(item.goal)") }
+      tokens += item.loop.tokens
+      kept.notify(item.status)
+      var outcome = Activity.Outcome.done
+      if case .stopped = item.loop.state { outcome = .stopped }
+      record(item.goal, outcome, item.status, origin: .localCommand)
+    }
+    background.onEmpty = { [weak self] in self?.bar.backgroundIsEmpty() }
+    kept.startInBackground = { [weak self] in
+      guard let self else { throw Problem("Windwake is closing.") }
+      return try background.start($0)
+    }
+    miniApps.ask = { [weak self] in try await self?.ask($0, $1, isLong: true) ?? "" }
+    miniApps.tell = { [weak self] in self?.bar.tell($0) }
+    miniApps.start()
+    kept.makeTool = { [miniApps] in try miniApps.make($0, $1) }
+    bar.background = background
+    bar.openMiniApp = { [miniApps] said in
+      guard let app = miniApps.app(named: said) else { return false }
+      Task { await miniApps.open(app) }
+      return true
     }
     bar.savedRequest = { [kept] in kept.request(named: $0) }
     bar.kept = kept
@@ -423,6 +451,17 @@ enum KeyStore {
       record(request, .running, "", origin: origin)
     }
     return problem
+  }
+
+  /// One reply outside of any task.
+  private func ask(_ system: String, _ user: String, isLong: Bool = false) async throws -> String {
+    guard let selection = providers.selectionSnapshot() else { throw Problem("No AI provider is set up.") }
+    let brain = ProviderBrain(
+      selection: selection, isLong: isLong, transport: isLong ? Planner.patientTransport : Planner.defaultTransport,
+      credentialProvider: providers.credentialProvider(for: selection))
+    let (text, used) = try await brain.reply(system: system, user: user)
+    tokens += used
+    return text
   }
 
   func record(

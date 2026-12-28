@@ -19,6 +19,7 @@ import SwiftUI
       if HomeSmoke.isAsked {
         AppDelegate.onDidFinishLaunching = {
           Task {
+            await WebSmoke.runIfAsked()
             await EarlySmoke.runIfAsked()
             await LiveSmoke.runIfAsked()
             AgentPointer.savePictureIfAsked()

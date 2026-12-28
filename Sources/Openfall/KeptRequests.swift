@@ -32,6 +32,9 @@ import UserNotifications
   /// What the user asked for last, for "save that as …".
   @ObservationIgnored var lastRequest: () -> String? = { nil }
 
+  @ObservationIgnored var startInBackground: (String) throws -> String = { _ in throw Problem("Not possible now.") }
+  @ObservationIgnored var makeTool: (String, String) throws -> String = { _, _ in throw Problem("Not possible now.") }
+
   @ObservationIgnored private let file: URL?
   @ObservationIgnored private var clock: Task<Void, Never>?
   @ObservationIgnored private var waiting: [Task<Void, Never>] = []
@@ -90,6 +93,8 @@ import UserNotifications
       let item = try list.add(order)
       save()
       return "Saved. Say “\(name)” and I will: \(item.order.request ?? "")"
+    case .background: return try startInBackground(order.request ?? "")
+    case .tool(let name): return try makeTool(name, order.request ?? name)
     case .time:
       let item = try list.add(order)
       save()
@@ -252,6 +257,10 @@ import UserNotifications
 
   private func say(_ text: String) {
     tell(text)
+    notify(text)
+  }
+
+  func notify(_ text: String) {
     // A binary outside an app has no notifications.
     guard Bundle.main.bundleURL.pathExtension == "app" else { return }
     let content = UNMutableNotificationContent()

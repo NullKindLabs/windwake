@@ -52,6 +52,10 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     case name(String)
     case time(Date, every: Rhythm?)
     case sight(String)
+    /// At once, but on a web page of its own while the user goes on.
+    case background
+    /// A small tool with that name, to be written now.
+    case tool(String)
   }
   public var start: Start
   /// What to do then. Nil: for a name what was asked for last, for the others only to tell the user.
@@ -71,13 +75,15 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     switch start {
     case .name(let name): parts.append(name)
     case .sight(let sight): parts.append(sight)
-    case .time: break
+    case .time, .background, .tool: break
     }
     return parts.joined(separator: " ")
   }
 
   /// Whether the user said it. What a page asks for must not come back day after day.
   public func isFrom(_ goal: String) -> Bool {
+    // A tool can reach nothing, so it may be described in any words.
+    if case .tool = start { return true }
     let small: Set<String> = [
       "it", "is", "are", "has", "have", "been", "the", "a", "an", "that", "this", "my", "me", "to", "then", "and",
       "when", "on", "in", "of", "for", "at", "be", "was",
@@ -91,6 +97,8 @@ public struct KeptOrder: Codable, Equatable, Sendable {
     switch start {
     case .name(let name): return "“\(name)”"
     case .sight(let sight): return "When \(sight)"
+    case .background: return "In the background"
+    case .tool(let name): return "Make “\(name)”"
     case .time(let date, let every):
       let time = date.formatted(date: .omitted, time: .shortened)
       if let every { return "\(every.title) at \(time)" }
@@ -204,21 +212,26 @@ public struct KeptList: Codable, Equatable, Sendable {
   ]
   private static func key(_ text: String) -> [String] { AgentPolicy.words(ScreenState.folded(text)) }
 
-  /// The request that `text` is the name of. Words around it such as "run my" do not matter; any
-  /// other word makes it a request of its own.
-  public func named(_ text: String) -> KeptRequest? {
-    let said = Self.key(text)
-    guard !said.isEmpty else { return nil }
+  /// Whether `text` is nothing but this name. Words around it such as "run my" do not matter; any other
+  /// word makes it a request of its own.
+  public static func isName(_ name: String, saidIn text: String, opening: Bool = false) -> Bool {
+    let said = key(text), key = key(name)
+    guard !said.isEmpty, !key.isEmpty else { return false }
+    let small = opening ? openers.union(["open", "show", "me", "app", "mini"]) : openers
     func trimmed(_ words: [String]) -> [String] {
       var words = words[...]
-      while let first = words.first, Self.openers.contains(first) { words.removeFirst() }
-      while let last = words.last, Self.openers.contains(last) { words.removeLast() }
+      while let first = words.first, small.contains(first) { words.removeFirst() }
+      while let last = words.last, small.contains(last) { words.removeLast() }
       return Array(words)
     }
-    return items.first { item in
+    return said == key || !trimmed(key).isEmpty && trimmed(said) == trimmed(key)
+  }
+
+  /// The request that `text` is the name of.
+  public func named(_ text: String) -> KeptRequest? {
+    items.first { item in
       guard !item.isPaused, case .name(let name) = item.order.start else { return false }
-      let key = Self.key(name)
-      return said == key || !trimmed(key).isEmpty && trimmed(said) == trimmed(key)
+      return Self.isName(name, saidIn: text)
     }
   }
 

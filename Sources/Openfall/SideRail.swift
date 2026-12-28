@@ -74,6 +74,10 @@ private struct RailDrawerView: View {
       case .compose:
         ComposeLine(bar: bar, isMain: true)
         if let kept = bar.kept, !kept.watches.isEmpty { WatchLines(kept: kept) }
+        if let tasks = bar.background, !tasks.items.isEmpty { BackgroundLines(tasks: tasks) }
+      case .background:
+        if let tasks = bar.background { BackgroundLines(tasks: tasks) }
+        if bar.isPanelKey { ComposeLine(bar: bar, isMain: true) }
       case .question: RailQuestion(bar: bar)
       case .details: RailDetails(bar: bar)
       case .answer: RailAnswer(bar: bar)
@@ -144,6 +148,78 @@ private struct SharingLine: View {
         .help(what)
         .accessibilityLabel("Visual sharing: \(what)")
     }
+  }
+}
+
+/// The tasks in the background: what each does, asks or found.
+private struct BackgroundLines: View {
+  let tasks: BackgroundTasks
+  var body: some View {
+    VStack(alignment: .leading, spacing: 13) {
+      ForEach(tasks.items) { BackgroundLine(tasks: tasks, item: $0) }
+    }
+  }
+}
+
+private struct BackgroundLine: View {
+  let tasks: BackgroundTasks
+  let item: BackgroundTasks.Item
+  @State private var reply = ""
+
+  var body: some View {
+    let loop = item.loop
+    VStack(alignment: .leading, spacing: 6) {
+      Text(item.goal)
+        .font(Look.ours(11.5))
+        .foregroundStyle(Look.quiet)
+        .lineLimit(1)
+        .help(item.goal)
+      if item.isOver || item.needsUser {
+        LongText(text: item.status, font: Look.ours(13.5), limit: 200)
+      } else {
+        Text(item.status).font(Look.ours(12)).foregroundStyle(Look.ink.opacity(0.8)).lineLimit(1)
+      }
+      if let message = loop.approvalMessage, case .confirming = loop.state {
+        LongText(text: message, font: Look.yours(13, .regular), limit: 160)
+      }
+      if case .asking = loop.state {
+        TextField("Your answer", text: $reply, prompt: Text("Type your answer").foregroundStyle(Look.quiet), axis: .vertical)
+          .textFieldStyle(.plain)
+          .lineLimit(1...3)
+          .font(Look.yours(13.5, .regular))
+          .foregroundStyle(Look.ink)
+          .onSubmit(answer)
+      }
+      HStack(spacing: 12) {
+        switch loop.state {
+        case .confirming:
+          Button("Allow") { loop.respond(true) }.buttonStyle(WordButton(isMain: true))
+          Button("Don’t") { loop.respond(false) }.buttonStyle(WordButton())
+        case .asking:
+          Button("Answer", action: answer).buttonStyle(WordButton(isMain: true))
+            .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        default: EmptyView()
+        }
+        if !item.isOver { Button("Show") { tasks.show(item) }.buttonStyle(PlainWord()) }
+        if case .finished(let text) = loop.state {
+          Button("Copy") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+          }
+          .buttonStyle(PlainWord())
+        }
+        Spacer(minLength: 0)
+        Button(item.isOver ? "Close" : "End") { tasks.end(item) }.buttonStyle(PlainWord())
+          .accessibilityLabel(item.isOver ? "Close result" : "End background task")
+      }
+    }
+  }
+
+  private func answer() {
+    let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, case .asking = item.loop.state else { return }
+    reply = ""
+    item.loop.answer(text)
   }
 }
 

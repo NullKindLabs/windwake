@@ -91,6 +91,9 @@ import Foundation
       expect(list.named(text) != nil, text)
     }
     for text in ["morning", "what is morning setup", "setup", "change morning setup", ""] { expect(list.named(text) == nil, text) }
+    expect(KeptList.isName("Tip calculator", saidIn: "Open my tip calculator, please", opening: true))
+    expect(!KeptList.isName("Tip calculator", saidIn: "open the calculator", opening: true))
+    expect(!KeptList.isName("Tip calculator", saidIn: "change my tip calculator", opening: true))
   }
 
   private func watchesWithoutAskingAllTheTime() {
@@ -122,6 +125,12 @@ import Foundation
       == KeptOrder(start: .sight("the download is done"), request: "close the window"))
     expect(order(#"{"do":"remember","name":"morning setup"}"#) == KeptOrder(start: .name("morning setup"), request: nil))
     expect(order(#"{"do":"later","text":"x"}"#) == nil && order(#"{"do":"watch"}"#) == nil && order(#"{"do":"remember","text":"x"}"#) == nil)
+    let page = order(#"{"do":"background","text":"find the cheapest flight to Lisbon"}"#)
+    expect(page == KeptOrder(start: .background, request: "find the cheapest flight to Lisbon"))
+    expect(page!.isFrom("in the background find the cheapest flight to Lisbon") && !page!.isFrom("what does this page say"))
+    let tool = order(#"{"do":"make","name":"Tip calculator","text":"adds a tip and splits the bill"}"#)
+    expect(tool?.start == .tool("Tip calculator") && tool!.isFrom("make me a tip calculator"), "it can reach nothing")
+    expect(order(#"{"do":"background"}"#) == nil && order(#"{"do":"make","text":"x"}"#) == nil)
     let several = try AgentPrompt.parsePlan(
       #"{"steps":[{"do":"open","app":"Mail"},{"do":"later","in":5,"text":"close Mail"}]}"#)
     expect(several.items.count == 2)

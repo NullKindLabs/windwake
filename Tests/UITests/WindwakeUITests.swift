@@ -121,6 +121,10 @@ import Foundation
       "then the field has the drawer")
     check(drawer { $0.isStopped = true } == .stopped && drawer { $0.hasNotice = true } == .compose,
       "problems are said")
+    check(drawer { $0.hasBackgroundNews = true } == .background, "news from the background opens")
+    check(drawer { $0.hasBackgroundNews = true; $0.asksUser = true } == .question
+      && drawer { $0.hasBackgroundNews = true; $0.isFinished = true } == .answer
+      && drawer { $0.hasBackgroundNews = true; $0.hasDraft = true } == .compose, "but after what is in front")
     check(drawer { $0.isFinished = true; $0.hasDraft = true } == .compose, "a draft is never hidden")
     check(RailDrawer.readingSeconds("Done.")! < 5 && RailDrawer.readingSeconds("a long answer ") != nil
       && RailDrawer.readingSeconds(String(repeating: "word ", count: 60)) == nil, "long answers wait")

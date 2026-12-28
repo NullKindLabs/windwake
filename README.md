@@ -58,6 +58,9 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - Tasks run with visible status, approvals, and **Stop**; the model plans several steps ahead, so there is less waiting between them
 - Touch the mouse or keyboard and the task waits; it goes on by itself when you are done
 - Speech transcription runs locally and independently of reasoning and desktop observation
+- **“In the background, find the cheapest flight to Lisbon”** works on a page of its own while you go on. It asks before anything serious, and **Show** gives you the page to look or sign in
+- **“At 5 remind me to call Sam”**, **“every weekday at 9 open my mail”**, **“tell me when the download is done”**, **“save that as morning setup”** (Settings → Saved)
+- **“Make me a tip calculator”** writes a small app of your own. It runs sealed off: no network, no files, nothing but its own notes
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
 
 </td>
@@ -76,6 +79,7 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 
 ### Firm limits in code
 - Paying always asks; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
+- A message that Windwake wrote itself is shown in full before it goes out
 - Password fields (`AXSecureTextField`), password managers, terminals and System Settings are **off limits**
 - Policy rules live in `AgentPolicy`, not in the model prompt
 - Untrusted page text is separated inside `SCREEN … (end of SCREEN)`
@@ -172,6 +176,9 @@ Screen Recording is never requested in the default **Accessibility** mode.
 - **Browser history is read in place, read-only, and never copied.** For longer tasks, up to five matching page titles and addresses go to your AI provider **without query or fragment**. You can turn this off in Settings.
 - **Never sent without explicit authorization:** password field values (`AXSecureTextField`), contents of ungranted apps, contents of blocked apps (terminals, password managers, System Settings, Keychain Access, Windwake itself), raw audio, or recorded replay video. Video files are **never** uploaded.
 - **Opt-in screen capture (`Accessibility`, `Screenshot`, `Live`, `Adaptive`):** Accessibility stays the default with zero Screen Recording prompt and zero image payloads. In Screenshot, Live, or Adaptive mode, ScreenCaptureKit captures only your chosen window/app/display with mandatory exclusions, bounded local change detection, **no audio**, and immediate teardown on Stop/Esc/end/error. Still frames leave this Mac **only** after explicit remote visual consent and only when the selected provider model explicitly advertises vision support in its catalog. Optional MP4 replay recording is off by default and stored privately on this Mac (`0700`/`0600`) for local replay only.
+- **Background tasks have a browser of their own.** It has its own cookies, separate from Safari and your other browsers, and is signed in only where you signed in through **Show**. The page text goes to your AI provider as in any other task; passwords never do.
+- **Watching a window** sends its text to your AI provider when it changed, less and less often (once a minute in the end), for up to eight hours or until you end it.
+- **Saved requests and mini apps stay on this Mac**, readable for you alone. A mini app cannot reach the network, your files or other apps.
 - **No telemetry or Windwake account.**
 
 Text on a web page or inside an app can contain prompt injections meant to mislead an AI model. `AgentPolicy` enforces hard rules in code to guard against mistakes; it is not a sandbox.

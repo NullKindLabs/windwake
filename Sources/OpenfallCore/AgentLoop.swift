@@ -12,6 +12,8 @@ public struct ProviderBrain: VisualAgentBrain {
   private var effort = "low"
   /// The user's "Fast" switch for ChatGPT.
   private let isFast: Bool
+  /// The reply is a whole page and not a few steps.
+  private let isLong: Bool
 
   public func thinkingHarder() -> any AgentBrain {
     var other = self
@@ -23,12 +25,14 @@ public struct ProviderBrain: VisualAgentBrain {
     selection: ModelSelection,
     sessionID: UUID = UUID(),
     isFast: Bool = false,
+    isLong: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport,
     credentialProvider: @escaping @Sendable () async throws -> ProviderCredential
   ) {
     self.selection = selection
     self.sessionID = sessionID
     self.isFast = isFast
+    self.isLong = isLong
     self.transport = transport
     self.credentialProvider = credentialProvider
   }
@@ -57,6 +61,7 @@ public struct ProviderBrain: VisualAgentBrain {
       sessionID: sessionID,
       effort: effort,
       isFast: isFast,
+      isLong: isLong,
       transport: transport
     )
   }
@@ -185,6 +190,8 @@ public enum AgentPrompt {
     {"do":"later","in":20,"text":"open the calendar"} in that many minutes; or "at":"2026-05-31 09:00" instead of "in". For something that comes again add "every": "day", "weekday", "weekend" or days like "monday, friday". Add "remind":true when the user only wants to be reminded
     {"do":"watch","text":"the download is done","then":"close the window"} wait until something can be seen in the window in front, then tell the user. "then" only if something is to be done then. No need to look first
     {"do":"remember","name":"morning setup","text":"open Mail and then the calendar"} from now on the user says this name for that request. Leave out "text" to save what they asked for last
+    {"do":"background","text":"find the cheapest flight to Lisbon"} only when GOAL says that you should do the work in the background, not that something should play there: works on a web page of its own while the user goes on
+    {"do":"make","name":"Tip calculator","text":"what it should do, in full"} only when GOAL asks for a small tool, app or game of their own to be made, or to change one made before
 
     Several steps in one reply. Every reply costs the user seconds, so give all the steps you can foresee, at most 8:
     {"steps":[{"do":"type","id":3,"text":"Sam"},{"do":"click","id":4},{"do":"click","name":"Canada","kind":"item"},{"do":"click","id":9}]}
@@ -339,7 +346,7 @@ public enum AgentPrompt {
   }
 
   private static func item(_ reply: Reply) throws -> AgentPlan.Item {
-    guard reply.id == nil, reply.do != "remember", let name = reply.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+    guard reply.id == nil, !["remember", "make"].contains(reply.do), let name = reply.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
       reply.do == "click" || reply.do == "type"
     else { return .now(try step(reply)) }
     guard name.count <= 200 else { throw Problem("\"name\" is too long.") }
@@ -420,6 +427,10 @@ public enum AgentPrompt {
       guard then.count <= 1000 else { throw Problem("\"then\" is too long.") }
       return .keep(
         KeptOrder(start: .sight(try need(reply.text, "text", 400)), request: then.isEmpty ? nil : then))
+    case "background":
+      return .keep(KeptOrder(start: .background, request: try need(reply.text, "text", 1000)))
+    case "make":
+      return .keep(KeptOrder(start: .tool(try need(reply.name, "name", 60)), request: try need(reply.text, "text", 2000)))
     case "remember":
       let text = reply.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       guard text.count <= 1000 else { throw Problem("\"text\" is too long.") }
@@ -2363,7 +2374,7 @@ public enum AgentPrompt {
           }
           // What a page says must not come back day after day.
           if !order.isFrom(context.policyUserWords) {
-            let response = await confirm(summary, "This will run later, and some of its words are not yours.")
+            let response = await confirm(summary, order.start == .background ? "Some of these words are not yours." : "This will run later, and some of its words are not yours.")
             guard isCurrent(run) else { return }
             switch response {
             case .cancelled: return
@@ -2374,7 +2385,7 @@ public enum AgentPrompt {
               continue
             case .declined:
               log.append(Entry(id: log.count, text: summary, outcome: .declined))
-              state = .finished("I did not save it.")
+              state = .finished(order.start == .background ? "I did not start it." : "I did not save it.")
               return
             case .approved: break
             }

@@ -575,7 +575,11 @@ public enum AgentStep: Equatable, Sendable {
     case .ask(let text): return text
     case .keep(let order):
       let what = order.request.map { ": \(ScreenState.clean($0, 200))" } ?? ""
-      return (order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
+      let isNow = switch order.start {
+      case .background, .tool: true
+      default: false
+      }
+      return (isNow ? "" : order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
     }
   }
 }

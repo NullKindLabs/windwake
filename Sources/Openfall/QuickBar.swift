@@ -644,6 +644,30 @@ import SwiftUI
   /// What is kept for later, to show what is being watched.
   @ObservationIgnored weak var kept: KeptRequests?
 
+  @ObservationIgnored weak var background: BackgroundTasks?
+  @ObservationIgnored var openMiniApp: (String) -> Bool = { _ in false }
+
+  /// What needs neither the task nor the Mac: something for the background, or a mini app.
+  private func runsBeside(_ request: String) -> Bool {
+    if !isTaskActive, openMiniApp(request) { return true }
+    guard let background, let goal = BackgroundTasks.goal(in: request) else { return false }
+    do {
+      message = try background.start(goal)
+    } catch {
+      message = error.localizedDescription
+      hasFailedAtOnce = !isTaskActive
+    }
+    return true
+  }
+
+  func showBackground() {
+    if !isOpen { open(listens: false, takesKeyboard: false) }
+  }
+  func backgroundIsEmpty() {
+    guard isOpen, !isTaskActive, text.isEmpty, !isListening, isResultFolded, !isPanelKey else { return }
+    dismiss()
+  }
+
   /// Says something the user did not just ask for, without taking the keyboard.
   func tell(_ text: String) {
     guard !isTaskActive, self.text.isEmpty else { return busyNotice = text }
@@ -936,6 +960,7 @@ import SwiftUI
     facts.isResultFolded = isResultFolded
     facts.isLookedAt = isLookedAt || !busyNotice.isEmpty || !pendingBusyInstructions.isEmpty
     facts.hearsWords = !heardWords.isEmpty
+    facts.hasBackgroundNews = background?.hasNews == true
     return .resolve(facts)
   }
 
@@ -1705,7 +1730,7 @@ import SwiftUI
     runSteps(SpokenSteps.remaining(ready, done: turn.steps.map(\.step)), of: id)
     if turn.isClear { remember(steps.scene) }
     if live.isLast, !turn.isClear, !steps.isRevised, !steps.isOpenEnded, startEarlyAgent != nil,
-      savedRequest(words) == nil,
+      savedRequest(words) == nil, BackgroundTasks.goal(in: words) == nil,
       EarlyRequest.ending(of: words, isUncertain: false) == .complete,
       !Self.requiresVoiceReview(words), BarRoute.route(
         words, installedApps: Array(Desktop.apps.keys), sites: sites()) == .agent
@@ -1903,7 +1928,8 @@ import SwiftUI
   /// Begins the task as soon as one clause of the request is certain. The task does what is easily
   /// undone and waits for the last word before it types, sends or answers anything.
   private func startEarlyIfClear(heard: String?) {
-    guard early == nil, startEarlyAgent != nil, let heard, savedRequest(heard) == nil, let latest = utteranceClauses.last,
+    guard early == nil, startEarlyAgent != nil, let heard, savedRequest(heard) == nil,
+      BackgroundTasks.goal(in: heard) == nil, let latest = utteranceClauses.last,
       !isTaskActive, !isPatient, acceptsVoiceSafeClauses, text.isEmpty, voiceDraftText == nil,
       !hasPendingVoiceTurnOrSpelling, pendingBusyInstructions.isEmpty,
       utteranceClauses.allSatisfy(Self.isCompleteExplicitlySafeClause),
@@ -3361,6 +3387,13 @@ import SwiftUI
     guard !request.isEmpty, isOpen else { return }
     guard request.count <= 1000 else {
       message = "Please use fewer than 1,000 characters."
+      return
+    }
+    if early == nil, runsBeside(request) {
+      text = ""
+      voiceDraftText = nil
+      wasSpoken = false
+      listenAgain()
       return
     }
     if early != nil, isTaskActive { return finishEarly(request) }

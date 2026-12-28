@@ -1057,6 +1057,7 @@ public enum ProviderInference {
     sessionID: UUID,
     effort: String = "low",
     isFast: Bool = false,
+    isLong: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     switch selection.model.transport {
@@ -1068,6 +1069,7 @@ public enum ProviderInference {
         selection: selection,
         sessionID: sessionID,
         effort: effort,
+        isLong: isLong,
         transport: transport
       )
     case .responses:
@@ -1079,7 +1081,8 @@ public enum ProviderInference {
         effort: effort,
         cacheKey: sessionID.uuidString.lowercased(),
         isFast: isFast,
-        transport: transport
+        transport: transport,
+        limits: isLong ? ResponsesStreamLimits(requestTimeout: 120, resourceTimeout: 300) : .default
       )
       return (result.text, result.tokens ?? 0)
     }
