@@ -272,6 +272,9 @@ struct SpeedTests {
     expect(same(part) && same(part + sound(0.001, 0.4)) && same(part + sound(0, 0.4)))
     expect(!same(part + sound(0.2, 0.1) + sound(0.001, 0.4)), "more was said")
     expect(!same(part + sound(0.004, 0.4)), "something soft was said")
+    let ringing = sound(0.001, 0.5) + sound(0.2, 1) + sound(0.01, 0.1) + sound(0.001, 0.1)
+    expect(SpeechSegmenter.onlyAddsQuiet(ringing + sound(0.001, 0.4), to: ringing, quiet: 0.2))
+    expect(!SpeechSegmenter.onlyAddsQuiet(ringing + sound(0.008, 0.2) + sound(0.001, 0.2), to: ringing, quiet: 0.2), "a soft last word")
     expect(!same(sound(0.1, 1.6)) && !same(sound(0.2, 0.5)), "another recording")
     // The segmenter hears it too, even when it is no louder than the room was before.
     var segmenter = SpeechSegmenter(pause: 0.8)

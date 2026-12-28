@@ -180,7 +180,7 @@ enum PlanAhead {
     "error", "failed", "failure", "unable", "invalid", "required", "denied", "expired", "oops",
     "wrong", "unavailable", "couldn't", "cannot", "can't", "unsaved",
   ]
-  private static let denials: Set<String> = [
+  fileprivate static let denials: Set<String> = [
     "not", "no", "never", "nothing", "none", "isn't", "wasn't", "weren't", "aren't", "hasn't", "haven't",
     "didn't", "doesn't", "don't", "won't", "nor", "without", "un", "before", "until", "pending",
   ]
@@ -214,7 +214,7 @@ enum PlanAhead {
     return false
   }
 
-  private static func plainWords(_ text: String) -> [String] {
+  fileprivate static func plainWords(_ text: String) -> [String] {
     text.lowercased().replacingOccurrences(of: "’", with: "'").split { !$0.isLetter && $0 != "'" }.map(String.init)
   }
 
@@ -222,17 +222,17 @@ enum PlanAhead {
   /// before the steps, and nothing went wrong or asks something.
   static func isReached(_ finish: PlannedFinish, from before: ScreenState, to now: ScreenState, goal: String) -> Bool {
     guard !wantsAnswer(goal), !asks(now, since: before) else { return false }
-    let old = Set(before.lines.map { ScreenState.folded(ScreenState.content($0)) })
-    let fresh = now.lines.indices.filter { !now.hidden.contains($0) }
-      .filter { !old.contains(ScreenState.folded(ScreenState.content(now.lines[$0]))) }
-    let hasTrouble = fresh.contains { index in
-      let words = plainWords(ScreenState.content(now.lines[index]))
-      return words.count < 40 && !troubles.isDisjoint(with: words)
-    }
+    // Every line once: the checks below look at all of them again and again.
+    let texts = now.lines.map { Told(ScreenState.content($0)) }
+    let oldTexts = before.lines.map { Told(ScreenState.content($0)) }
+    let old = Set(oldTexts.map(\.words)), oldKinds = Set(oldTexts.map(\.withoutNumbers))
+    let new = Set(now.lines.indices.filter { !now.hidden.contains($0) && !old.contains(texts[$0].words) })
+    let hasTrouble = new.contains { texts[$0].plain.count < 40 && !troubles.isDisjoint(with: texts[$0].plain) }
     guard !hasTrouble else { return false }
     let sends = AgentPolicy.wantsToSend(in: goal)
-    let isNewTitle = ScreenState.folded(now.window) != ScreenState.folded(before.window)
-    let new = Set(fresh)
+    let title = Told(now.window)
+    // "Inbox (13)" after "Inbox (12)" is the same page.
+    let isNewTitle = title.withoutNumbers != Told(before.window).withoutNumbers
     let shown = now.lines.indices.filter { index in
       if now.hidden.contains(index) || now.browserLines.contains(index) && !new.contains(index) { return false }
       guard case .control(let control) = now.lines[index] else { return true }
@@ -242,37 +242,56 @@ enum PlanAhead {
     }
     return finish.see.contains { see in
       // SCREEN puts short lines on one, with | between them. All must be there, and one must be new.
-      let pieces = see.split(separator: "|").map { String($0) }.filter { !AgentPolicy.words($0).isEmpty }
+      let pieces = see.split(separator: "|").map { Told(String($0)) }.filter { !$0.words.isEmpty }
       guard !pieces.isEmpty else { return false }
       var hasNew = false
       var spots: [[Int]] = []
-      let areAllThere = pieces.allSatisfy { piece in
-        // "Not sent" holds the word "sent" too.
-        let allowed = Set(plainWords(piece))
-        func says(_ text: String) -> Bool {
-          ScreenState.tells(text, piece) && Set(plainWords(text)).intersection(denials).isSubset(of: allowed)
-        }
-        if isNewTitle, says(now.window) || shown.contains(where: { new.contains($0) && says(ScreenState.content(now.lines[$0])) }) {
+      for piece in pieces {
+        if isNewTitle, title.tells(piece) {
           hasNew = true
-          return true
+          continue
         }
-        let places = shown.filter { says(ScreenState.content(now.lines[$0])) }
-        hasNew = hasNew || places.contains(where: new.contains)
-        if !places.isEmpty { spots.append(places) }
-        return !places.isEmpty
+        let places = shown.filter { texts[$0].tells(piece) }
+        guard !places.isEmpty else { return false }
+        // "Sent 13" after "Sent 12" says nothing about "Sent": something else counted on.
+        hasNew = hasNew || places.contains { new.contains($0) && (piece.hasNumber || !oldKinds.contains(texts[$0].withoutNumbers)) }
+        spots.append(places)
       }
-      return areAllThere && hasNew && isTogether(spots)
+      guard hasNew, isTogether(spots) else { return false }
+      // Of a message, only what was nowhere before speaks: there may be others that were sent.
+      return !sends || isNewTitle || !isTogether(pieces.map { piece in oldTexts.indices.filter { oldTexts[$0].tells(piece) } })
+    }
+  }
+
+  /// A text as the proof of an end looks at it.
+  private struct Told {
+    let words: [String]
+    /// With "don't" and the like in one piece.
+    let plain: [String]
+    let withoutNumbers: [String]
+    var hasNumber: Bool { withoutNumbers.count < words.count }
+
+    init(_ text: String) {
+      words = AgentPolicy.words(ScreenState.folded(text))
+      plain = plainWords(text)
+      withoutNumbers = words.filter { !$0.contains(where: \.isNumber) }
+    }
+    /// "Not sent" holds the word "sent" too, and does not tell it.
+    func tells(_ part: Told) -> Bool {
+      ScreenState.tells(words, part.words) && Set(plain).intersection(denials).isSubset(of: part.plain)
     }
   }
 }
 
 extension PlanAhead {
-  /// Whether one piece of each kind stands close to the others: the state of one row does not prove
-  /// anything about another.
+  /// Whether the pieces stand together in their order, each at most one line after the one before: the
+  /// state of one row does not prove anything about another. False when one of them is nowhere.
   static func isTogether(_ spots: [[Int]]) -> Bool {
-    guard let first = spots.first, spots.count > 1 else { return true }
-    let reach = spots.count + 3
-    return first.contains { at in spots.dropFirst().allSatisfy { $0.contains { abs($0 - at) <= reach } } }
+    guard var ends = spots.first else { return true }
+    for places in spots.dropFirst() {
+      ends = places.filter { place in ends.contains { place >= $0 && place - $0 <= 2 } }
+    }
+    return !ends.isEmpty
   }
 }
 
@@ -303,20 +322,22 @@ extension ScreenState {
     return .none
   }
 
-  /// `says`, or two words and more in their order with at most two others between them: "Opened 143"
-  /// for "Opened job 143". A number between them speaks of something else: "Opened 7 of 143".
-  static func tells(_ text: String, _ part: String) -> Bool {
-    if says(text, part) { return true }
-    let (all, wanted) = (AgentPolicy.words(folded(text)), AgentPolicy.words(folded(part)))
-    guard wanted.count >= 2 else { return false }
-    for start in all.indices where all[start] == wanted[0] {
-      var next = 1
-      for word in all[(start + 1)...].prefix(wanted.count + 1) where next < wanted.count {
-        if word == wanted[next] { next += 1 } else if word.contains(where: \.isNumber) { break }
+  /// All of `wanted` in its order and without a gap, but for names of things before a number: "Opened
+  /// 143" for "Opened job 143". A number between them speaks of something else: "Opened 7 of 143".
+  static func tells(_ all: [String], _ wanted: [String]) -> Bool {
+    guard let head = wanted.first else { return false }
+    return all.indices.contains { start in
+      guard all[start] == head else { return false }
+      var at = start + 1, gap = 0
+      for word in wanted.dropFirst() {
+        if word.contains(where: \.isNumber) {
+          while gap < 2, at < all.count, all[at] != word, !all[at].contains(where: \.isNumber) { at += 1; gap += 1 }
+        }
+        guard at < all.count, all[at] == word else { return false }
+        at += 1
       }
-      if next == wanted.count { return true }
+      return true
     }
-    return false
   }
 
   /// All the words of `part`, in their order.

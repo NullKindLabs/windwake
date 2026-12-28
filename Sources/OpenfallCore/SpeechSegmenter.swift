@@ -277,7 +277,7 @@ public struct SpeechSegmenter: Sendable {
   }
 
   /// True when `whole` only adds quiet to `part`, whose last `quiet` seconds were quiet already: no
-  /// frame of what was added is louder than those. Then both hold the same words.
+  /// frame of what was added is louder than those or stands out from the room. Then both hold the same words.
   public static func onlyAddsQuiet(_ whole: [Float], to part: [Float], quiet: Double) -> Bool {
     guard !part.isEmpty, whole.count >= part.count, whole.starts(with: part) else { return false }
     func loudest(_ samples: ArraySlice<Float>) -> Float {
@@ -285,7 +285,11 @@ public struct SpeechSegmenter: Sendable {
         .map { loudness(samples[$0..<min($0 + frame, samples.endIndex)]) }.max() ?? -90
     }
     let known = part.suffix(min(part.count, Int(quiet * Double(sampleRate)) / frame * frame))
-    return loudest(whole[part.count...]) <= max(-60, loudest(known) + 2)
+    // The room itself: what the quietest moments of the recording sound like. The end of a word rings
+    // on in `known`, so that alone would let a softly spoken one pass.
+    let levels = stride(from: 0, to: part.count - frame + 1, by: frame).map { loudness(part[$0..<$0 + frame]) }.sorted()
+    let room = levels.isEmpty ? -90 : levels[levels.count / 10]
+    return loudest(whole[part.count...]) <= max(-66, min(loudest(known) + 2, room + 6))
   }
 
   /// True for short control phrases that must end promptly even when `pause` is fast.

@@ -216,10 +216,10 @@ extension AgentPolicy {
   ]
   /// How many words of `text` were read in another app or site and are neither in the request nor on
   /// the page that would get them: all of them, or at least three in a row, or a longer number.
-  static func carriedWords(_ text: String, goal: String, elsewhere: [String], on screen: ScreenState) -> Int {
+  static func carriedWords(_ text: String, goal: String, elsewhere: [String], on screen: ScreenState, page known: String? = nil) -> Int {
     let own = words(ScreenState.folded(text, limit: 20_000))
     guard !own.isEmpty, !elsewhere.isEmpty, !comesFromGoal(text, goal: goal) else { return 0 }
-    let page = screen.pageWords
+    let page = known ?? screen.pageWords
     let request = " " + words(ScreenState.folded(goal, limit: 20_000)).joined(separator: " ") + " "
     func isCarried(_ part: some Collection<String>) -> Bool {
       let whole = " " + part.joined(separator: " ") + " "
@@ -234,6 +234,11 @@ extension AgentPolicy {
     return 0
   }
 
+  static let address = "This is an email address that your request did not give, and the page can read it."
+  /// Whether one yes may stand for the rest of the form. Numbers, codes and what was read elsewhere are
+  /// asked about each time, unless the user allows it for the whole task.
+  static func holdsForForm(_ reason: String) -> Bool { reason == address || reason.hasPrefix("This text is not from your request") }
+
   /// Why a page should not get `text` by itself. It is something of the user's: an address, a long
   /// number, a key, or a code or a few words that stood in another app or site, unless the request or
   /// the page holds it already. `elsewhere` is what the task has read in those, and `carried` how many
@@ -241,7 +246,8 @@ extension AgentPolicy {
   static func privateReason(
     _ text: String, goal: String, elsewhere: [String] = [], carried: Int = 0, on screen: ScreenState
   ) -> String? {
-    let reason = "This looks private, and your request did not give it. The page can read it."
+    // Each sort has its own words: a yes to an address is none to an account or a key.
+    func reason(_ what: String) -> String { "This is \(what) that your request did not give, and the page can read it." }
     let known = goal.lowercased()
     let page = screen.pageWords
     func isKnown(_ part: String) -> Bool {
@@ -250,9 +256,9 @@ extension AgentPolicy {
     }
     let pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
     for piece in pieces where !isKnown(piece) {
-      if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return reason }
+      if piece.contains(/[^@\s]+@[^@\s]+\.[^@\s]+/) { return Self.address }
       let digits = piece.count(where: \.isNumber)
-      if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return reason }
+      if piece.count >= 16, digits > 0, piece.contains(where: \.isLetter) { return reason("a long code") }
     }
     // Numbers are often written with spaces: a phone, a card, an account.
     let digitsOfGoal = goal.filter(\.isNumber)
@@ -260,8 +266,8 @@ extension AgentPolicy {
       let number = String(run.output), digits = number.filter(\.isNumber)
       return digits.count >= 9 && !digitsOfGoal.contains(digits) && !isKnown(number)
     }
-    if hasNumber { return reason }
-    let here = carriedWords(text, goal: goal, elsewhere: elsewhere, on: screen)
+    if hasNumber { return reason("a long number") }
+    let here = carriedWords(text, goal: goal, elsewhere: elsewhere, on: screen, page: page)
     if here >= 3 || here > 0 && (text.count(where: \.isNumber) >= 4 || carried + here > 6) {
       return "This was read in another app or site, and the page can read it."
     }

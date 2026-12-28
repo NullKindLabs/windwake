@@ -279,8 +279,9 @@ enum ScreenReader {
         hasPage = true
         // Absent in some browsers, which then count as still loading.
         if !inPage {
-          isLoaded = isLoaded && attribute(node, "AXLoaded") as? Bool == true
-          if address == nil { address = attribute(node, kAXURLAttribute) as? URL }
+          let state = attributes(node, ["AXLoaded", kAXURLAttribute])
+          isLoaded = isLoaded && state[0] as? Bool == true
+          if address == nil { address = state[1] as? URL }
         }
       }
       // Chromium gives what is scrolled away no size, other browsers a place outside the window.

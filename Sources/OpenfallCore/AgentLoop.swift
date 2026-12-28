@@ -202,7 +202,7 @@ public enum AgentPrompt {
     - Look one page ahead at most. Whatever sends, pays, books, deletes, saves or agrees must be on the SCREEN you see now; never give it by "name".
     - Do not guess wildly: stop the list where you cannot say what will be there.
 
-    Ending without another reply: always when the last of these steps should complete the GOAL and the user did not ask for information. It saves them seconds. Add "finish": "say" is what to tell the user; "see" is up to 3 short texts, each of which alone proves it by being NEW on screen: a title, value, state, count, or the first entry of the changed list.
+    Ending without another reply: always when the last of these steps should complete the GOAL and the user did not ask for information. It saves them seconds. Add "finish": "say" is what to tell the user; "see" is up to 3 short texts, each of which alone proves it by being NEW on screen: a title, value, state, count, or the first entry of the changed list. Put | only between texts that stand next to each other.
     {"do":"click","id":12,"finish":{"say":"Only the open orders are shown now.","see":["Open orders selected","Order 7 | Open"]}}
     {"steps":[...],"finish":{"say":"...","see":["..."]}}
     What SCREEN shows already proves nothing. If none of the texts appears you simply get the next screen, so nothing is lost. When the user asked for information: read the screen, then "answer".
@@ -2522,7 +2522,7 @@ public enum AgentPrompt {
               continue
             }
             actual = held
-            if offer?.approval.kind == .typing, !judged.1.place.hasSuffix("|") {
+            if offer?.approval.kind == .typing, AgentPolicy.holdsForForm(reason), !judged.1.place.hasSuffix("|") {
               typingAllowed.insert(judged.1.place + "|" + reason)
             }
           }

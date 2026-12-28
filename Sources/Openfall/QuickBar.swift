@@ -1804,7 +1804,12 @@ import SwiftUI
     let start = sceneNow
     let steps = SpokenSteps(request, names: spokenNames, scene: start)
     guard steps.rest == nil, !steps.items.isEmpty, !steps.isRevised, !steps.isOpenEnded,
-      steps.items.count <= 8
+      steps.items.count <= 8,
+      // "Search for Paris and say the population" is no search for all of that.
+      !steps.items.contains(where: { item in
+        guard case .search(let query, _, _, _) = item.step else { return false }
+        return query.lowercased().split { !$0.isLetter }.contains { $0 == "and" || $0 == "then" }
+      })
     else { return false }
     let id = UUID()
     turns[id] = LiveTurn(scene: start, isClear: true, isWhole: true)

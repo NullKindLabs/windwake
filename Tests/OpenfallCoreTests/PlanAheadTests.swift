@@ -285,6 +285,16 @@ private actor Shaky {
     expect(!reached([.text("Kappa"), .text("Orion")], see: "Kappa | Orion", before: [.text("Kappa"), .text("Orion")]))
     expect(reached([.text("Opened job 143")], see: "Opened 143") && !reached([.text("Opened job 1434")], see: "Opened 143"))
     expect(!reached([.text("Opened the list of all the jobs, 143 of them")], see: "Opened 143"), "too far apart")
+    expect(!reached([.text("Sent 13")], see: "Sent", before: [.text("Sent 12")]), "something else counted on")
+    expect(!reached([.text("Payment scheduled to be completed")], see: "Payment completed"))
+    let rows: [ScreenLine] = [.text("Order 7"), .text("Closed"), .text("Order 8"), .text("Open")]
+    expect(!reached(rows, see: "Order 7 | Open"), "that is the next order")
+    expect(reached(rows, see: "Order 7 | Closed") && !reached(rows, see: "Closed | Order 7"))
+    let other = PlanAhead.isReached(
+      PlannedFinish(say: "x", see: "Order 7 | Open"), from: ScreenState(app: "A", window: "Home", lines: []),
+      to: ScreenState(app: "A", window: "Orders", lines: rows), goal: "open order 7")
+    expect(!other, "a new page is no excuse")
+    expect(!reached([.text("Sent an hour ago"), .text("Sam")], see: "Sent", goal: "send Sam a note", before: [.text("Sent a minute ago"), .text("Sam")]))
     expect(!reached([.text("Not opened: job 143")], see: "Opened 143"))
     expect(!reached([.text("Opened 7 of 143")], see: "Opened 143"), "another number is another thing")
     let far = (1...12).map { ScreenLine.text("Row \($0)") }
@@ -319,6 +329,18 @@ private actor Shaky {
       try await Task.sleep(for: .milliseconds(5))
     }
     expect(world.performed.count == 2)
+    // A number is another matter than an address, and is asked about each time.
+    let numbers = TripWorld()
+    numbers.site = "trips.example/form"
+    let (third, _) = try await run(numbers, [
+      type, #"{"do":"type","id":1,"text":"DE89 3704 0044 0532 0130 00"}"#, #"{"do":"type","id":1,"text":"4111 1111 1111 1111"}"#, done,
+    ])
+    var questions = 0
+    for _ in 0..<600 where third.state.isActive {
+      if case .confirming = third.state { questions += 1; third.respond(true) }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    expect(questions == 3, "\(questions)")
     // Another site is another question.
     let other = TripWorld()
     other.site = "trips.example/form"
