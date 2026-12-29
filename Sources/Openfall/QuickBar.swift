@@ -140,8 +140,38 @@ import SwiftUI
   }
   private enum FinalTextDecision {
     case suppress(message: String?)
+    case review(words: String, note: String)
     case replace(String)
   }
+  /// Words held for confirmation in the drawer ("Do it" / "Cancel", or say "yes" / "do it").
+  struct PendingReview: Equatable {
+    let words: String
+    let note: String
+    /// Loud phrases that did not sound like a request auto-dismiss after ~4 s.
+    let isChatter: Bool
+    /// Loudness of the held utterance itself (nil if unknown).
+    var loudnessDB: Float? = nil
+    /// True when an early-started task is waiting on this review (times out visibly after ~12 s).
+    var hasEarlyTask = false
+  }
+  /// Typed notice state for the rail/drawer so UI never compares localized message strings.
+  enum BarNotice: Equatable, Sendable {
+    case none
+    case transcribing
+    case finishing
+    case audioProblem
+  }
+  private(set) var barNotice: BarNotice = .none
+  private(set) var pendingReview: PendingReview?
+  @ObservationIgnored private var reviewTimer: Task<Void, Never>?
+  @ObservationIgnored private var handsFree = HandsFreeGate()
+  @ObservationIgnored private var hasAcceptedFirstRequest = false
+  @ObservationIgnored private var openedAt: ContinuousClock.Instant?
+  @ObservationIgnored private var statusUtteranceID: UUID?
+  @ObservationIgnored private var handoverGeneration = 0
+  @ObservationIgnored private var stepWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+  /// Timeout for a held review that is keeping an early-started task waiting (default 12 s).
+  @ObservationIgnored var earlyReviewTimeout: Duration = .seconds(12)
   @ObservationIgnored private var handledSafeClauseIDs: Set<UUID> = []
   @ObservationIgnored private var handledSafeClauses: [HandledSafeClause] = []
   /// The request whose task began before its last word, until that word is known.
@@ -162,9 +192,6 @@ import SwiftUI
   @ObservationIgnored private var pendingSpellingTurnText: String?
   @ObservationIgnored private var pendingSpellingTurnID: UUID?
   @ObservationIgnored private var pendingSpellingIsUncertain = false
-  @ObservationIgnored private var pendingFinalUtteranceID: UUID?
-  @ObservationIgnored private var pendingFinalOriginClauseID: UUID?
-  @ObservationIgnored private var pendingFinalIsUncertain = false
   @ObservationIgnored private var pendingFinalEmittedClauseIDs: [UUID] = []
   /// Stable IDs of recent stable clauses and final turns (bounded) prevent duplicate deliveries
   /// from minting fresh IDs or re-running local controls.
@@ -204,6 +231,9 @@ import SwiftUI
     /// Where the phrase began, so that reading it again gives the same steps.
     let scene: SpokenScene
     var steps: [Step] = []
+    /// Steps explicitly replaced by a correction ("actually") in this phrase, so a late live
+    /// revision that drops the correction word cannot resurrect and run them.
+    var retractedSteps: [SpokenStep] = []
     /// Everything heard so far is such a step.
     var isClear = false
     /// Its last words were heard.
@@ -211,6 +241,7 @@ import SwiftUI
     /// The latest attempt to hand the phrase to a task; an earlier one gives way to it.
     var handover: UUID?
     var kept: [SpokenStep] { steps.filter { $0.status != .failed }.map(\.step) }
+    var executed: [SpokenStep] { steps.filter { $0.status == .done }.map(\.step) }
     var isWorking: Bool { steps.contains { $0.status == .waiting } }
   }
   @ObservationIgnored private var turns: [UUID: LiveTurn] = [:]
@@ -446,19 +477,67 @@ import SwiftUI
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
-    mic.onText = { [weak self] in self?.handleFinalTranscript($0) }
+    mic.onLiveStop = { [weak self] id, text in self?.handleLiveStop(id: id, text: text) }
     mic.onPartialOutcome = { [weak self] outcome in self?.applyPartialOutcome(outcome) }
+    mic.onFinalDelivery = { [weak self] outcome, record, text in
+      guard let self else { return }
+      self.applyFinalOutcome(outcome)
+      self.applyStableClauses(outcome.stableClauses)
+      self.heard(
+        text,
+        utterance: record,
+        originClauseID: outcome.final.flatMap {
+          self.originClauseID(
+            for: $0.text, emitted: $0.emittedClauseIDs, finalClauses: outcome.stableClauses)
+        },
+        isUncertain: outcome.final?.isUncertain ?? record.isUncertain
+      )
+    }
     mic.hasCommittedClause = { [weak self] id in
       guard let self else { return false }
       return self.early == nil
         && (!self.handledSafeClauses.isEmpty || self.turns[id]?.steps.isEmpty == false)
     }
     mic.onLive = { [weak self] in self?.followLive($0) }
-    mic.live.vocabulary = { [weak self] in self?.spokenNames.vocabulary ?? [] }
-    mic.onFinalOutcome = { [weak self] outcome in
-      self?.applyFinalOutcome(outcome)
-      // Final clauses are display-only (`.finalTranscript`); never execute them here.
-      self?.applyStableClauses(outcome.stableClauses)
+    mic.standsAlone = { [weak self] text in
+      guard let self else { return false }
+      let steps = SpokenSteps(text, names: self.spokenNames, scene: self.sceneNow)
+      if steps.rest == nil, !steps.items.isEmpty, !steps.isRevised, !steps.isOpenEnded { return true }
+      return self.route(text) != .agent && SpokenRequest.judge(text) == .complete
+    }
+    mic.decideQueuedJoin = { [weak self] record, text in
+      guard let self else { return true }
+      let isKnown =
+        self.route(text) != .agent
+        || !SpokenSteps(text, names: self.spokenNames, scene: self.sceneNow).items.isEmpty
+      let context: HandsFreeGate.Context =
+        self.hasQuestion ? .answeringQuestion
+        : (!self.hasAcceptedFirstRequest
+          && self.openedAt.map { $0.duration(to: .now) < .seconds(10) } == true
+          ? .firstAfterOpening : .followUp)
+      let wordCount = Self.normalizedVoiceWords(text).count
+      if context != .answeringQuestion,
+        self.mic.usesLiveWords, !record.hadLiveWords, wordCount <= 3, !isKnown
+      {
+        if !record.soundsSpoken || record.isUncertain { return false }
+      }
+      if context == .firstAfterOpening, let knownDB = record.loudnessDB,
+        self.handsFree.isQuietComparedToSpeaker(knownDB)
+      {
+        return false
+      }
+      let decision = self.handsFree.decide(
+        text, loudnessDB: record.loudnessDB ?? -90, context: context,
+        language: self.mic.language, isKnownCommand: isKnown)
+      guard decision == .accept else { return false }
+      self.acceptUtterance(record.id)
+      self.turns[record.id] = nil
+      self.resumeWaiters(for: record.id)
+      return true
+    }
+    mic.live.vocabulary = { [weak self] in
+      let controls = ["Stop", "Cancel", "Never mind", "Do it", "Yes", "No"]
+      return controls + (self?.spokenNames.vocabulary ?? [])
     }
     mic.onPartialDisplayCleared = { [weak self] _ in self?.clearPartialTranscript() }
     mic.onTranscript = { [weak self] transcript in
@@ -467,9 +546,45 @@ import SwiftUI
       else { return }
       self?.recordSpeechLatency(milliseconds: Int(ms))
     }
+    mic.onOver = { [weak self] in self?.phraseIsOver($0) }
     mic.onNothing = { [weak self] in self?.heardNothing() }
+    mic.onPhraseEnded = { [weak self] id in
+      guard let self, self.isOpen, !self.isTaskActive, !self.showsNotice,
+        self.turns[id]?.steps.isEmpty ?? true,
+        self.pendingReview == nil || self.pendingReview?.isChatter == true
+      else { return }
+      // Never blink "Thinking…" for room noise/clicks, but DO show it for real speech even when
+      // the English live recognizer emitted no words (e.g. Spanish).
+      if self.mic.usesLiveWords, let record = self.mic.utterance(id: id) {
+        guard record.hadLiveWords || record.soundsSpoken else { return }
+      } else if self.mic.usesLiveWords {
+        return
+      }
+      self.statusUtteranceID = id
+      self.barNotice = .transcribing
+      self.message = "Thinking…"
+    }
+    mic.onPhraseStalled = { [weak self] id in
+      guard let self, self.isOpen, !self.isTaskActive else { return }
+      if self.mic.isTranscribing {
+        self.statusUtteranceID = id
+        self.barNotice = .transcribing
+        self.message = "Transcribing what you said…"
+      } else if self.message.isEmpty || self.message == "Opening…" {
+        self.statusUtteranceID = id
+        self.barNotice = .finishing
+        self.message = "Finishing the last phrase…"
+      }
+    }
+    mic.onAudioRecovered = { [weak self] in
+      guard let self, self.barNotice == .audioProblem else { return }
+      self.barNotice = .none
+      if self.message == "No audio is arriving from the microphone." { self.message = "" }
+    }
     mic.onProblem = { [weak self] in
       guard let self else { return }
+      self.clearSearchingMessage()
+      if $0 == "No audio is arriving from the microphone." { self.barNotice = .audioProblem }
       self.message = FailureDiagnostics.sanitize($0)
       if self.early != nil, self.text.isEmpty { self.reviewEarly() }
       // One failed phrase is no reason to stop; a missing microphone or speech runtime is.
@@ -547,9 +662,6 @@ import SwiftUI
     pendingSpellingTurnText = nil
     pendingSpellingTurnID = nil
     pendingSpellingIsUncertain = false
-    pendingFinalUtteranceID = nil
-    pendingFinalOriginClauseID = nil
-    pendingFinalIsUncertain = false
     pendingFinalEmittedClauseIDs.removeAll()
     pendingFinalAllowsBareLocalContinuation = false
     voiceDraftText = nil
@@ -562,9 +674,6 @@ import SwiftUI
     pendingSpellingTurnText = nil
     pendingSpellingTurnID = nil
     pendingSpellingIsUncertain = false
-    pendingFinalUtteranceID = nil
-    pendingFinalOriginClauseID = nil
-    pendingFinalIsUncertain = false
     pendingFinalEmittedClauseIDs.removeAll()
     pendingFinalAllowsBareLocalContinuation = false
     clearVoiceDraft()
@@ -586,17 +695,6 @@ import SwiftUI
     wasSpoken = false
   }
 
-  private func consumePendingFinalMetadata() -> (UUID?, UUID?, Bool) {
-    let utteranceID = pendingFinalUtteranceID
-    let originClauseID = pendingFinalOriginClauseID
-    let uncertain = pendingFinalIsUncertain
-    pendingFinalUtteranceID = nil
-    pendingFinalOriginClauseID = nil
-    pendingFinalIsUncertain = false
-    pendingFinalEmittedClauseIDs.removeAll()
-    return (utteranceID, originClauseID, uncertain)
-  }
-
   private func resetVoiceUtteranceTracking() {
     handledSafeClauseIDs.removeAll()
     handledSafeClauses.removeAll()
@@ -610,6 +708,13 @@ import SwiftUI
     resetVoiceTurnState()
   }
 
+  #if DEBUG
+    /// Advances `openedAt` backward for deterministic 10-second opening window smoke tests.
+    func ageOpenedAt(by duration: Duration) {
+      openedAt = openedAt.map { $0.advanced(by: Duration.zero - duration) }
+    }
+  #endif
+
   /// `docked` uses the main window instead of the floating bar, for as long as it is in front.
   func open(docked: Bool = false, listens: Bool = true, takesKeyboard: Bool = true) {
     guard !isOpen else { return }
@@ -618,6 +723,11 @@ import SwiftUI
     isDocked = docked
     isDismissedWhileActive = false
     resetVoiceUtteranceTracking()
+    clearPendingReview()
+    hasAcceptedFirstRequest = false
+    openedAt = .now
+    statusUtteranceID = nil
+    barNotice = .none
     text = ""
     message = busy ? workingMessage : ""
     voiceUnavailableNotice = false
@@ -713,6 +823,7 @@ import SwiftUI
     if early != nil { stopActiveTask(reason: "Stopped before the end of your request.") }
     pauseStart()
     cancelPendingLocalActions()
+    clearPendingReview()
     turns.removeAll()
     scene = nil
     isListening = false
@@ -813,6 +924,7 @@ import SwiftUI
     }
     pauseStart()
     cancelPendingLocalActions()
+    clearPendingReview()
     turns.removeAll()
     scene = nil
     isListening = false
@@ -857,8 +969,12 @@ import SwiftUI
     old?.close()
   }
 
-  /// Esc stops a running task. Without one it cancels a countdown/draft, then dismisses the bar.
+  /// Esc stops a running task. Without one it cancels a review/countdown/draft, then dismisses the bar.
   func escape() {
+    if pendingReview != nil {
+      cancelPendingReview()
+      return
+    }
     if isTaskActive {
       stopActiveTask(reason: "Stopped with Esc.")
       return
@@ -870,6 +986,7 @@ import SwiftUI
   private func drop(_ message: String) {
     pauseStart()
     cancelPendingLocalActions()
+    clearPendingReview()
     clearActiveVoiceTurn()
     text = ""
     partialTranscript = nil
@@ -976,9 +1093,11 @@ import SwiftUI
       && (task?.isUserInControl == false || task?.asksToGoOn == true)
     facts.hasKeyboard = isPanelKey
     // What was just said is only shown; the task starts by itself.
+    // A plain statement held as chatter opens nothing on its own (shows dimmed only if already open).
     let isOnlyShown = isStarting && !isPanelKey && text == voiceDraftText
-    facts.hasDraft = !text.isEmpty && !isOnlyShown
-    facts.hasNotice = showsNotice
+    let showsReviewDrawer = pendingReview.map { !$0.isChatter } ?? false
+    facts.hasDraft = showsReviewDrawer || (!text.isEmpty && !isOnlyShown)
+    facts.hasNotice = showsNotice || barNotice != .none
     facts.isWorking = isWorking
     if !isWorking {
       if case .finished(let answer) = task?.state, !answer.isEmpty { facts.isFinished = true }
@@ -1093,6 +1212,9 @@ import SwiftUI
   /// already shows its own answer field.
   var takesRequest: Bool { isOpen && !isAsking }
   private func show(takesKeyboard: Bool = true) {
+    #if DEBUG
+      if HomeSmoke.isUnseen { return }
+    #endif
     if let panel {
       if isImagePreviewOrSheetPresented() {
         if !isPanelHiddenForImagePreview {
@@ -1332,6 +1454,8 @@ import SwiftUI
     // During a task every phrase stands alone, so that "stop" or redirects stay distinct.
     let isBusy = isTaskActive && early == nil
     mic.joinsPhrases = isAnswering || (isListening && !isBusy)
+    mic.isSensitiveStopMode = isTaskActive
+    mic.isAskingQuestion = hasQuestion
     mic.configurePauses(
       profile: isPatient ? .patient : .balanced,
       isPatient: isPatient,
@@ -1371,9 +1495,235 @@ import SwiftUI
     updateMic()
   }
 
+  /// Stops at once when the live recognizer hears "stop"/"cancel" (even on a quiet or sensitive
+  /// burst while a task runs). Runs at most once per utterance ID (guarded in `MicListener`).
+  private func handleLiveStop(id: UUID, text: String) {
+    clearSearchingMessage()
+    clearPendingReview()
+    cancelPendingLocalActions()
+    if isTaskActive {
+      clearVoiceDraft()
+      stopActiveTask(reason: "Stopped by voice.")
+    } else if isOpen {
+      clearActiveVoiceTurn()
+      drop("Cancelled. What next?")
+    }
+    closeUtterance(id)
+  }
+
+  /// Clears `"Searching…"` / utterance-owned transcribing status on terminal paths.
+  private func clearSearchingMessage(for id: UUID? = nil) {
+    if let id, let owner = statusUtteranceID, owner != id { return }
+    if message == "Searching…" || message == "Thinking…" || message == "Transcribing what you said…"
+      || message == "Finishing the last phrase…"
+    {
+      message = ""
+    }
+    if barNotice == .transcribing || barNotice == .finishing { barNotice = .none }
+    if id == nil || statusUtteranceID == id { statusUtteranceID = nil }
+  }
+
+  /// Keeps listening without resetting active capture, live recognizer, tracker, or queued finals.
+  private func keepListening() {
+    if isOpen, wantsVoice, isVoiceReady { isListening = true } else if !isVoiceReady { isListening = false }
+    updateMic()
+  }
+
+  /// Single acceptance hook: marks the bar as having an accepted request, commits joined audio,
+  /// and learns speaker loudness at most once per utterance.
+  private func acceptUtterance(_ utteranceID: UUID?) {
+    hasAcceptedFirstRequest = true
+    guard let id = utteranceID else { return }
+    mic.commitJoined(for: id)
+    guard var record = mic.utterance(id: id), !record.loudnessLearned,
+      let db = record.loudnessDB, db > -70
+    else { return }
+    record.loudnessLearned = true
+    mic.updateUtterance(id) { $0.loudnessLearned = true }
+    handsFree.accept(loudnessDB: db)
+  }
+
+  /// Single close hook: releases the turn, wakes any waiting handover, clears its status, and
+  /// closes the utterance record (watchdog entry + uncommitted joined audio).
+  private func closeUtterance(_ id: UUID) {
+    clearSearchingMessage(for: id)
+    turns[id] = nil
+    resumeWaiters(for: id)
+    mic.closeUtterance(id)
+  }
+
+  private func resumeWaiters(for id: UUID) {
+    guard let waiters = stepWaiters.removeValue(forKey: id) else { return }
+    for waiter in waiters { waiter.resume() }
+  }
+
+  /// Suspends until all local steps for `id` have finished (zero polling).
+  private func awaitTurnIdle(_ id: UUID) async {
+    guard turns[id]?.isWorking == true else { return }
+    await withCheckedContinuation { continuation in
+      stepWaiters[id, default: []].append(continuation)
+    }
+  }
+
+  /// Single decision per utterance before any final execution, early start, or spoken confirmation.
+  /// Stop/cancel always passes. Short non-commands with no live words drop silently in every
+  /// language. Confirming a held request with "yes"/"do it" requires the known loudness of THIS
+  /// very utterance (never nil/borrowed).
+  private func decideUtterance(
+    _ text: String,
+    utteranceID: UUID?,
+    isKnownCommand: Bool,
+    isApprovalPhrase: Bool = false,
+    checkGrammarOnFirst: Bool = false
+  ) -> HandsFreeGate.Decision {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if SpokenRequest.isStopCommand(trimmed) || SpokenRequest.isTakenBack(trimmed)
+      || SpokenRequest.closesBar(trimmed)
+    {
+      return .accept
+    }
+    let record = mic.utterance(id: utteranceID)
+    let db = record?.loudnessDB
+    if isApprovalPhrase {
+      guard let db else { return .dropQuiet }
+      return handsFree.isQuietComparedToSpeaker(db) ? .dropQuiet : .accept
+    }
+    // No live words + short + not a command drops in every language ONLY when there is also no
+    // strong evidence of a real person speaking (so non-English commands like Spanish still pass,
+    // while key clicks/noise stay dropped).
+    let wordCount = Self.normalizedVoiceWords(trimmed).count
+    if mic.usesLiveWords, let record, !record.hadLiveWords, wordCount <= 3, !isKnownCommand {
+      if !record.soundsSpoken || record.isUncertain { return .dropQuiet }
+    }
+    // First phrase within 10 s of opening skips English grammar, but still respects learned
+    // loudness whenever a baseline exists.
+    let inOpeningWindow =
+      !hasAcceptedFirstRequest
+      && openedAt.map { $0.duration(to: .now) < .seconds(10) } == true
+    if inOpeningWindow && !hasQuestion && !isTaskActive {
+      if let db, handsFree.isQuietComparedToSpeaker(db) { return .dropQuiet }
+      if checkGrammarOnFirst, !isKnownCommand,
+        HandsFreeGate.shouldFilterGrammar(language: mic.language, text: trimmed),
+        !HandsFreeGate.looksLikeRequest(trimmed)
+      {
+        return .holdAsChatter
+      }
+      return .accept
+    }
+    let context: HandsFreeGate.Context =
+      hasQuestion ? .answeringQuestion
+      : (isTaskActive ? .runningTask : .followUp)
+    let resolvedDB = db ?? -90
+    return handsFree.decide(
+      trimmed, loudnessDB: resolvedDB, context: context,
+      language: mic.language, isKnownCommand: isKnownCommand)
+  }
+
+  /// Holds spoken words in the drawer with "Do it" and "Cancel" so no state waits silently.
+  /// Stored separately from the editable draft so clearing voice draft state never hides them,
+  /// and never calls `mic.forget()` so newer speech stays intact.
+  /// When `isChatter` is true, opens nothing, shows no buttons and no message; if the drawer is
+  /// already open its words show dimmed for 4 s, and "do it" still runs it.
+  private func holdForReview(
+    _ words: String,
+    note: String,
+    isChatter: Bool = false,
+    loudnessDB: Float? = nil
+  ) {
+    reviewTimer?.cancel()
+    reviewTimer = nil
+    let cleaned = words.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return }
+    pauseStart()
+    clearSearchingMessage()
+    if !isChatter { message = note }
+    let hasEarly = !isChatter && early != nil
+    pendingReview = PendingReview(
+      words: cleaned, note: isChatter ? "" : note, isChatter: isChatter,
+      loudnessDB: loudnessDB, hasEarlyTask: hasEarly)
+    if isChatter {
+      reviewTimer = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(4))
+        guard !Task.isCancelled, let self,
+          self.pendingReview?.isChatter == true,
+          self.pendingReview?.words == cleaned
+        else { return }
+        self.clearPendingReview()
+      }
+    } else if hasEarly {
+      let timeout = earlyReviewTimeout
+      reviewTimer = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: timeout)
+        guard !Task.isCancelled, let self,
+          self.pendingReview?.hasEarlyTask == true,
+          self.pendingReview?.words == cleaned
+        else { return }
+        self.clearPendingReview()
+        self.takeBackEarly()
+        self.message = "Cancelled — nothing ran because I didn’t get confirmation."
+        self.keepListening()
+      }
+    }
+    keepListening()
+  }
+
+  private func clearPendingReview() {
+    reviewTimer?.cancel()
+    reviewTimer = nil
+    pendingReview = nil
+  }
+
+  /// Runs the words currently held for review.
+  func confirmPendingReview() {
+    guard let review = pendingReview else { return }
+    clearPendingReview()
+    if early != nil && isTaskActive {
+      finishEarly(review.words)
+      return
+    }
+    if review.isChatter, let db = review.loudnessDB, db > -70 {
+      handsFree.accept(loudnessDB: db)
+    }
+    hasAcceptedFirstRequest = true
+    text = review.words
+    voiceDraftText = nil
+    wasSpoken = true
+    submit()
+  }
+
+  /// Dismisses the words currently held for review and keeps listening.
+  /// If an early task was started for the reviewed phrase, takes it back cleanly.
+  func cancelPendingReview() {
+    clearPendingReview()
+    if early != nil {
+      takeBackEarly()
+      keepListening()
+      return
+    }
+    message = ""
+    keepListening()
+  }
+
+  private static func isReviewConfirmation(_ raw: String) -> Bool {
+    let words = normalizedVoiceWords(raw)
+    let phrase = words.joined(separator: " ")
+    return [
+      "yes", "yeah", "yep", "yup", "do it", "please do it", "yes do it",
+      "go ahead", "run it", "sure", "ok do it", "okay do it",
+    ].contains(phrase)
+  }
+
+  private static func isReviewCancellation(_ raw: String) -> Bool {
+    let words = normalizedVoiceWords(raw)
+    let phrase = words.joined(separator: " ")
+    return ["no", "nope", "nah", "cancel", "cancel it", "never mind", "nevermind", "forget it"]
+      .contains(phrase) || SpokenRequest.isStopCommand(raw)
+  }
+
   /// The microphone button.
   func silence() {
     wantsVoice = false
+    clearPendingReview()
     if early != nil, text.isEmpty {
       stopActiveTask(reason: "Stopped before the end of your request.")
     }
@@ -1482,6 +1832,7 @@ import SwiftUI
   }
 
   private func heardNothing() {
+    clearSearchingMessage()
     if early != nil, text.isEmpty { return reviewEarly() }
     if isActivelyListening, !isStarting { message = "Didn’t catch that. Still listening, say it again" }
   }
@@ -1587,6 +1938,18 @@ import SwiftUI
         pathway: .stableClause,
         host: voiceDirectiveHostState
       )
+      // Drop clearly quieter background clauses (except stop commands) before they can start
+      // early work or append to an in-flight request.
+      let isStopClause: Bool = {
+        if case .local(.stop) = decision.intent { return true }
+        return SpokenRequest.isStopCommand(clause.text)
+      }()
+      if !isStopClause, hasAcceptedFirstRequest,
+        let clauseDB = mic.utterance(id: clause.utteranceID)?.loudnessDB,
+        handsFree.isQuietComparedToSpeaker(clauseDB)
+      {
+        continue
+      }
       let allowsBareLocalContinuation = !isTaskActive && !hasPendingVoiceTurnOrSpelling
         && !earlyDispatchedActionKeys.isEmpty
         && voiceLocalActionPlan(for: clause.text, allowsBareContinuation: true) != nil
@@ -1668,7 +2031,9 @@ import SwiftUI
           cancelPendingLocalActions()
           updatePartialTranscript(
             clause.text, id: clause.id, safety: .partialOnly, allowExecution: false)
-          message = "Review the correction before running. Earlier actions may have completed."
+          holdForReview(
+            clause.text,
+            note: "Review the correction before running. Earlier actions may have completed.")
         }
       }
     }
@@ -1729,49 +2094,141 @@ import SwiftUI
   }
 
   /// Nothing else is going on that the words could be meant for.
+  /// A held chatter review never blocks the next live command.
   private var followsSpeech: Bool {
-    !isPatient && early == nil && !isTaskActive && !isWatching && acceptsVoiceSafeClauses && text.isEmpty
-      && voiceDraftText == nil && !hasPendingVoiceTurnOrSpelling && pendingBusyInstructions.isEmpty
+    let blocksDraft = pendingReview == nil && ( !text.isEmpty || voiceDraftText != nil )
+    return !isPatient && early == nil && !isTaskActive && !isWatching && acceptsVoiceSafeClauses
+      && !blocksDraft && !hasPendingVoiceTurnOrSpelling && pendingBusyInstructions.isEmpty
   }
 
   /// Does each plain step of a request as soon as it is said: "open Brave" opens it while the user
-  /// goes on with "and then go to Wikipedia". No model is asked. A step runs once the words after
-  /// it show that it is complete, or once the user is quiet and all their words are known.
+  /// goes on with "and then go to Wikipedia". No model is asked. A certain command waits until
+  /// the speaker pauses briefly (or words stay unchanged ~0.7 s, or another non-correction step
+  /// begins), so corrections like "Open Notes, actually open Calculator" do not misfire.
   func followLive(_ live: MicListener.LiveHearing) {
     let id = live.utteranceID
     guard followsSpeech, id != droppedUtteranceID, !settledTurns.contains(id),
+      mic.utterance(id: id)?.isClosed != true,
       // An earlier phrase that still waits for its meaning may go on in this one.
       turns.allSatisfy({ $0.key == id || $0.value.isClear })
     else { return }
-    var turn = turns[id] ?? LiveTurn(scene: sceneNow)
     let words = WakePhrase.command(in: live.text) ?? live.text
+    // Stop commands and close words are handled separately (never acted on as local steps).
+    if SpeechSegmenter.isExactStopOrCancel(words) || SpeechSegmenter.isExplicitEndStop(words) {
+      return
+    }
+    // Drop live speech clearly quieter than the learned speaker (even on first phrase if learned).
+    if let db = live.loudnessDB, handsFree.isQuietComparedToSpeaker(db) {
+      return
+    }
+    var turn = turns[id] ?? LiveTurn(scene: sceneNow)
     var steps = SpokenSteps(words, names: spokenNames, scene: turn.scene)
-    if live.isLast, steps.isRevised,
-      let better = SpokenSteps.corrected(words, names: spokenNames, scene: turn.scene)
-    {
-      steps = better
+    if steps.isRevised {
+      // Immediately remember any step before a correction word as withdrawn — even while the
+      // replacement is still incomplete ("Open Notes actually open") — so a later live rewrite or
+      // final that drops "actually" can never resurrect it.
+      let priorSteps = SpokenSteps.beforeRevision(words, names: spokenNames, scene: turn.scene)
+      for old in priorSteps
+      where !turn.retractedSteps.contains(where: { $0.isSame(as: old) }) {
+        turn.retractedSteps.append(old)
+      }
+      if let better = SpokenSteps.corrected(words, names: spokenNames, scene: turn.scene) {
+        let wanted = better.items.map(\.step)
+        turn.retractedSteps.removeAll { r in wanted.contains { $0.isSame(as: r) } }
+        let hasStale = turn.steps.contains { old in
+          old.status != .failed && !wanted.contains { $0.isSame(as: old.step) }
+        }
+        if hasStale { cancelPendingLocalActions() }
+        steps = better
+      } else {
+        if turn.steps.contains(where: { $0.status == .waiting }) { cancelPendingLocalActions() }
+        turn.isClear = false
+        turn.isWhole = live.isLast
+        turns[id] = turn
+        return
+      }
     }
     turn.isClear = steps.rest == nil && !steps.items.isEmpty
     turn.isWhole = live.isLast
     turns[id] = turn
     let ready = steps.items.filter { item in
-      if item.isClosed || live.isLast { return true }
-      // A search shows its words to a site, so it waits a little longer than opening something.
-      if case .search = item.step { return live.quietSeconds >= MicListener.sureSeconds }
-      return live.quietSeconds >= MicListener.settleSeconds
+      // Free text (search words) waits for final text unless EVERY word reported high confidence.
+      // Check confidence BEFORE `isLast` so unconfident live searches never fire at phrase end.
+      if case .search = item.step {
+        if !live.isConfident {
+          if message.isEmpty || message == "Done. What next?" {
+            statusUtteranceID = id
+            message = "Searching…"
+          }
+          return false
+        }
+        return live.isLast || live.quietSeconds >= MicListener.sureSeconds
+          || (live.steadySeconds >= MicListener.steadyLongSeconds && !live.soundsLikeSpeaker)
+      }
+      if live.isLast { return true }
+      if item.isClosed && !steps.isRevised { return true }
+      // A certain multi-word .open step runs when:
+      // - speaker quiet >=200 ms with words steady >=150 ms, OR
+      // - the speaker has already been silent >=300 ms and words held >=80 ms, OR
+      // - nobody sounds like the speaker with words steady >=700 ms.
+      if item.isCertain {
+        return (live.steadySeconds >= MicListener.certainSteadySeconds
+          && live.speakerQuietSeconds >= MicListener.speakerQuietForCertainSeconds)
+          || (live.quietSeconds >= 0.30 && live.steadySeconds >= 0.08)
+          || (!live.soundsLikeSpeaker && live.steadySeconds >= MicListener.certainFallbackSteadySeconds)
+      }
+      // Single-word or growing names wait for a real pause so comma corrections ("Open Notes, actually…")
+      // do not fire prematurely even in noisy rooms where "actually" arrives late.
+      if item.mayGrow {
+        return live.quietSeconds >= MicListener.sureSeconds
+          || (!live.soundsLikeSpeaker && live.steadySeconds >= MicListener.steadyLongSeconds)
+      }
+      return (live.steadySeconds >= MicListener.steadySeconds
+        && live.speakerQuietSeconds >= 0.30)
+        || live.quietSeconds >= MicListener.sureSeconds
+        || (!live.soundsLikeSpeaker && live.steadySeconds >= MicListener.certainFallbackSteadySeconds)
     }
-    runSteps(SpokenSteps.remaining(ready, done: turn.steps.map(\.step)), of: id)
+    let toRun = SpokenSteps.remaining(
+      ready, done: turn.steps.map(\.step) + turn.retractedSteps)
+    let canStartEarly = live.isLast && !turn.isClear && !steps.isRevised && !steps.isOpenEnded
+      && startEarlyAgent != nil && savedRequest(words) == nil
+      && BackgroundTasks.goal(in: words) == nil
+      && EarlyRequest.ending(of: words, isUncertain: false) == .complete
+      && !Self.requiresVoiceReview(words)
+    // Compute route/grammar gate ONLY when an early task is actually possible, and BEFORE state updates.
+    let shouldStartEarly: Bool
+    if canStartEarly {
+      let isKnownRoute = BarRoute.route(
+        words, installedApps: Array(Desktop.apps.keys), sites: sites()) != .agent
+      shouldStartEarly = !isKnownRoute
+        && decideUtterance(
+          words, utteranceID: id, isKnownCommand: false, checkGrammarOnFirst: true) == .accept
+    } else {
+      shouldStartEarly = false
+    }
+    if !toRun.isEmpty {
+      if pendingReview != nil { clearPendingReview() }
+      mic.markPhraseHandled(id: id)
+      barNotice = .none
+      clearSearchingMessage()
+      acceptUtterance(id)
+    }
+    runSteps(toRun, of: id)
     if turn.isClear { remember(steps.scene) }
-    if live.isLast, !turn.isClear, !steps.isRevised, !steps.isOpenEnded, startEarlyAgent != nil,
-      savedRequest(words) == nil, BackgroundTasks.goal(in: words) == nil,
-      EarlyRequest.ending(of: words, isUncertain: false) == .complete,
-      !Self.requiresVoiceReview(words), BarRoute.route(
-        words, installedApps: Array(Desktop.apps.keys), sites: sites()) == .agent
-    {
+    if shouldStartEarly {
       // The final text takes a second or two. The task thinks meanwhile, and still types, sends
       // and answers nothing before that text is there.
       startTask(words, turn: id, isWhole: false)
     }
+  }
+
+  /// The phrase has no final text of its own. What it began is done; what was unclear in it must not
+  /// keep the next phrase waiting.
+  private func phraseIsOver(_ id: UUID) {
+    clearSearchingMessage(for: id)
+    guard let turn = turns[id] else { return }
+    if turn.handover != nil, turn.isWorking { return }
+    if turn.isClear { forgetTurnWhenDone(id) } else { turns[id] = nil; resumeWaiters(for: id) }
   }
 
   private func remember(_ value: SpokenScene) {
@@ -1794,9 +2251,10 @@ import SwiftUI
 
   private func note(_ step: UUID?, _ status: LiveTurn.Step.Status) {
     guard let step else { return }
-    for id in turns.keys {
+    for id in Array(turns.keys) {
       if let index = turns[id]!.steps.firstIndex(where: { $0.id == step }) {
         turns[id]!.steps[index].status = status
+        if turns[id]?.isWorking == false { resumeWaiters(for: id) }
       }
     }
   }
@@ -1856,13 +2314,17 @@ import SwiftUI
   private func settleTurn(_ id: UUID) -> LiveTurn? {
     settledTurns.append(id)
     if settledTurns.count > 32 { settledTurns.removeFirst() }
-    return turns.removeValue(forKey: id)
+    let removed = turns.removeValue(forKey: id)
+    if removed != nil { resumeWaiters(for: id) }
+    return removed
   }
 
   /// Compares the final text with what was done while it was said. Only what is really new is left
   /// to do. Returns false when the request is none of these steps' business.
   private func finishLive(_ final: SpeechFinalUpdate, turn: LiveTurn?) -> Bool {
+    guard mic.utterance(id: final.utteranceID)?.isClosed != true else { return suppressFinal() }
     let done = turn?.kept ?? []
+    let executed = turn?.executed ?? []
     guard !isTaskActive else { return !done.isEmpty && suppressFinal() }
     guard turn?.steps.isEmpty == false || followsSpeech else { return false }
     if final.isRetracted {
@@ -1871,6 +2333,19 @@ import SwiftUI
       return suppressFinal("Cancelled. Earlier actions may have completed.")
     }
     let words = WakePhrase.command(in: final.text) ?? final.text
+    let isKnown =
+      route(words) != .agent
+      || !SpokenSteps(words, names: spokenNames, scene: turn?.scene ?? sceneNow).items.isEmpty
+    // Single decision BEFORE any final execution from `finishLive`.
+    let gate = decideUtterance(words, utteranceID: final.utteranceID, isKnownCommand: isKnown)
+    if done.isEmpty && gate == .dropQuiet {
+      mic.discardUtterance(final.utteranceID)
+      return suppressFinal()
+    }
+    if done.isEmpty && gate == .holdAsChatter {
+      // Hand off to processFinalSpoken so hallucination drop vs chatter hold uses one rule.
+      return false
+    }
     let start = turn?.scene ?? sceneNow
     var steps = SpokenSteps(words, names: spokenNames, scene: start)
     if steps.isRevised {
@@ -1879,23 +2354,38 @@ import SwiftUI
       } else {
         guard !done.isEmpty else { return false }
         cancelPendingLocalActions()
-        text = words
-        return suppressFinal("Check what I heard before running. Earlier actions may have completed.")
+        return suppressReview(
+          words: words,
+          note: "Check what I heard before running. Earlier actions may have completed.")
       }
     }
     guard !done.isEmpty || !steps.items.isEmpty else { return false }
-    let left = SpokenSteps.remaining(steps.items, done: done)
-    // The user saw every word done; that the other recognizer made something else of it is no request.
-    if let turn, turn.isWhole, turn.isClear, !done.isEmpty, left.isEmpty, steps.rest != nil,
-      steps.items.count <= done.count, !steps.isOpenEnded
-    {
+    // Compare late final against what already ran (and never resurrect steps retracted by an
+    // earlier correction word in this same utterance).
+    let retracted = turn?.retractedSteps ?? []
+    let compareDone = done.isEmpty ? executed : done
+    let outcome = SpokenSteps.compareLateFinal(
+      turnWasClear: turn?.isClear == true, turnIsWhole: turn?.isWhole == true,
+      done: compareDone, finalSteps: steps, finalText: words)
+    let left: [SpokenStep]
+    switch outcome {
+    case .ignore:
+      acceptUtterance(final.utteranceID)
       return suppressFinal()
+    case .confirmConflict(let newText, let prompt):
+      // Restore the removed turn so in-flight workers can still settle cleanly without losing it.
+      if let turn, turns[final.utteranceID] == nil {
+        turns[final.utteranceID] = turn
+      }
+      acceptUtterance(final.utteranceID)
+      return suppressReview(words: newText, note: prompt)
+    case .continueWith(let remainingSteps, _):
+      left = remainingSteps.filter { step in !retracted.contains { $0.isSame(as: step) } }
     }
     let isNew = !left.isEmpty || steps.rest != nil
     if isNew, final.isUncertain {
       guard !done.isEmpty else { return false }
-      text = words
-      return suppressFinal("Check what I heard before running.")
+      return suppressReview(words: words, note: "Check what I heard before running.")
     }
     if let rest = steps.rest {
       // Without a head start this is an ordinary request, which is shown for a moment first.
@@ -1904,10 +2394,12 @@ import SwiftUI
         pendingFinalTextDecision = .replace(Self.strippingLeadingContinuationConnectors(rest))
         return true
       }
-      guard !Self.requiresVoiceReview(words) else {
-        text = words
-        return suppressFinal("Review the remaining words before running.")
+      guard !Self.requiresVoiceReview(rest) else {
+        return suppressReview(words: words, note: "Review the remaining words before running.")
       }
+    }
+    if !done.isEmpty || !left.isEmpty {
+      acceptUtterance(final.utteranceID)
     }
     if !left.isEmpty || steps.rest != nil {
       turns[final.utteranceID] = LiveTurn(
@@ -1928,28 +2420,43 @@ import SwiftUI
     return true
   }
 
+  private func suppressReview(words: String, note: String) -> Bool {
+    pendingFinalTextDecision = .review(words: words, note: note)
+    return true
+  }
+
   private func forgetTurnWhenDone(_ id: UUID) {
     guard turns[id] != nil else { return }
     Task { @MainActor [weak self] in
-      for _ in 0..<400 {
-        guard let self, self.turns[id]?.isWorking == true else { break }
-        try? await Task.sleep(for: .milliseconds(25))
-      }
-      self?.turns[id] = nil
+      guard let self else { return }
+      await self.awaitTurnIdle(id)
+      self.closeUtterance(id)
     }
   }
 
-  /// Hands the request to a task that knows what was done, once that is known.
+  /// Hands the request to a task that knows what was done, once that is known (no polling).
+  /// Checks `handoverGeneration` right before `begin()` so Stop invalidates delayed handovers.
   private func startTask(_ request: String, turn id: UUID, isWhole: Bool) {
+    acceptUtterance(id)
     let handover = UUID()
+    let gen = handoverGeneration
     turns[id]?.handover = handover
     Task { @MainActor [weak self] in
-      for _ in 0..<400 {
-        guard let self, self.turns[id]?.isWorking == true else { break }
-        try? await Task.sleep(for: .milliseconds(20))
+      guard let self else { return }
+      await self.awaitTurnIdle(id)
+      guard self.handoverGeneration == gen,
+        let turn = self.turns[id], turn.handover == handover
+      else {
+        // Stale or superseded handover returns without closing the newer owner's turn.
+        return
       }
-      guard let self, let turn = self.turns[id], turn.handover == handover else { return }
-      if isWhole { self.turns[id] = nil }
+      // Retire the bar's turn so later live commands are never blocked. Keep the mic utterance
+      // record open for `!isWhole` so Whisper's final text can reach `endEarlyPhrase` (instead of
+      // being dropped as closed and forcing the agent to wait 60 s).
+      self.turns[id]?.handover = nil
+      self.turns[id] = nil
+      self.resumeWaiters(for: id)
+      if isWhole { self.closeUtterance(id) }
       guard self.followsSpeech else { return }
       let front = NSWorkspace.shared.frontmostApplication
       let isOwn = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
@@ -1988,9 +2495,16 @@ import SwiftUI
     guard !handledSafeClauses.contains(where: { $0.text == latest }),
       !VoiceStableClausePolicy.isLoneWordOrSpellingFragment(latest), route(latest) == .agent
     else { return }
+    // Apply the exact same request/speaker gate as final speech before starting an early task.
+    let earlyGate = decideUtterance(
+      latest, utteranceID: activePartialUtteranceID, isKnownCommand: false,
+      checkGrammarOnFirst: true)
+    guard earlyGate == .accept else { return }
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
-    _ = begin(EarlyRequest(clauses: utteranceClauses), front: front, done: done)
+    if begin(EarlyRequest(clauses: utteranceClauses), front: front, done: done) == nil {
+      acceptUtterance(activePartialUtteranceID)
+    }
   }
 
   /// Starts a task that goes on listening. Returns why it cannot.
@@ -2063,13 +2577,12 @@ import SwiftUI
     message = "Cancelled. Earlier actions may have completed."
   }
 
-  /// The task keeps waiting until the user has looked at what was heard.
+  /// The task keeps waiting until the user confirms or cancels what was heard (bounded timeout).
   private func reviewEarly() {
     guard let early else { return }
-    setVoiceDraft(early.text)
-    earlyNotice = "Check what I heard, then press Return."
+    holdForReview(early.text, note: "Check what I heard before running.")
+    earlyNotice = "Check what I heard before running."
     message = workingMessage
-    mic.forget()
   }
 
   private func finishEarly(_ request: String, isCorrected: Bool = false) {
@@ -2138,14 +2651,7 @@ import SwiftUI
       return
     }
     if finishLive(final, turn: turn) { return }
-    pendingFinalUtteranceID = final.utteranceID
-    pendingFinalIsUncertain = final.isUncertain
     pendingFinalEmittedClauseIDs = final.emittedClauseIDs
-    pendingFinalOriginClauseID = originClauseID(
-      for: final.text,
-      emitted: final.emittedClauseIDs,
-      finalClauses: outcome.stableClauses
-    )
     if !handledAny {
       if final.isRetracted {
         pendingFinalTextDecision = .suppress(message: "Cancelled. What next?")
@@ -2166,17 +2672,21 @@ import SwiftUI
         stopActiveTask(reason: "Voice instruction revised.")
       }
       pauseStart()
-      text = final.isRetracted ? "" : final.text
-      pendingFinalTextDecision = .suppress(message: final.isRetracted
-        ? "Cancelled. Earlier actions may have completed."
-        : "Review the correction before running. Earlier actions may have completed.")
+      if final.isRetracted {
+        text = ""
+        pendingFinalTextDecision = .suppress(message: "Cancelled. Earlier actions may have completed.")
+      } else {
+        pendingFinalTextDecision = .review(
+          words: final.text,
+          note: "Review the correction before running. Earlier actions may have completed.")
+      }
       return
     }
     if final.isUncertain || final.safety != .safe {
       cancelPendingLocalActions()
       pauseStart()
-      text = final.uncommittedTail.isEmpty ? final.text : final.uncommittedTail
-      pendingFinalTextDecision = .suppress(message: "Check what I heard before running.")
+      let draft = final.uncommittedTail.isEmpty ? final.text : final.uncommittedTail
+      pendingFinalTextDecision = .review(words: draft, note: "Check what I heard before running.")
       return
     }
     guard
@@ -2185,9 +2695,9 @@ import SwiftUI
     else {
       cancelPendingLocalActions()
       pauseStart()
-      text = final.text
-      pendingFinalTextDecision = .suppress(
-        message: "Heard a revision. Check what I heard before running.")
+      pendingFinalTextDecision = .review(
+        words: final.text,
+        note: "Heard a revision. Check what I heard before running.")
       return
     }
     let tail = Self.strippingLeadingContinuationConnectors(remaining)
@@ -2196,8 +2706,8 @@ import SwiftUI
     } else if Self.requiresVoiceReview(tail) {
       cancelPendingLocalActions()
       pauseStart()
-      text = tail
-      pendingFinalTextDecision = .suppress(message: "Review the remaining words before running.")
+      pendingFinalTextDecision = .review(
+        words: tail, note: "Review the remaining words before running.")
     } else if VoiceTail.isIndependent(tail) {
       pendingFinalTextDecision = .replace(tail)
     } else if !isTaskActive, !isConfirming, !isAsking, !isVisualConsentPending,
@@ -2208,17 +2718,14 @@ import SwiftUI
       // clauses keeps the local pathway and executes the tail immediately without duplicating it.
       pendingFinalAllowsBareLocalContinuation = true
       pendingFinalTextDecision = .replace(tail)
+    } else if !isTaskActive, !isConfirming, !isAsking, !isVisualConsentPending {
+      // Harmless, complete, safe remaining work runs without stopping at a dead-end prompt.
+      pendingFinalTextDecision = .replace(tail)
     } else {
       pauseStart()
-      text = tail
-      pendingFinalTextDecision = .suppress(message: "Review the remaining words before running.")
+      pendingFinalTextDecision = .review(
+        words: tail, note: "Review the remaining words before running.")
     }
-  }
-
-  /// Receives only the finalized local speech transcript from `MicListener.onText`; `heard`
-  /// applies any safe-clause dedup decision prepared by `applyFinalOutcome`.
-  private func handleFinalTranscript(_ text: String) {
-    heard(text)
   }
 
   private func markStableClauseSeen(_ id: UUID) -> Bool {
@@ -2360,13 +2867,13 @@ import SwiftUI
   }
 
   /// Complete explicitly safe text that routes to a reversible local action (never `.agent`).
+  /// Free-text `.search` routes wait for the authoritative final transcript instead of live clauses.
   private func earlyLocalActionRoute(for trimmed: String) -> BarRoute? {
     guard Self.isCompleteExplicitlySafeClause(trimmed) else { return nil }
     let routed = route(trimmed)
     switch routed {
-    case .open, .result, .search, .site: return routed
-    // One of these may well be meant twice, so it waits for the last word.
-    case .agent, .quick: return nil
+    case .open, .result, .site: return routed
+    case .search, .agent, .quick: return nil
     }
   }
 
@@ -2441,10 +2948,14 @@ import SwiftUI
   }
 
   private func cancelPendingLocalActions() {
-    for id in turns.keys {
+    handoverGeneration &+= 1
+    Desktop.cancelOpenCheck()
+    for id in Array(turns.keys) {
+      turns[id]!.handover = nil
       for index in turns[id]!.steps.indices where turns[id]!.steps[index].status == .waiting {
         turns[id]!.steps[index].status = .failed
       }
+      resumeWaiters(for: id)
     }
     localActionGeneration &+= 1
     localActionQueue.removeAll()
@@ -2480,12 +2991,25 @@ import SwiftUI
         foldWhenRead()
       }
     case .open, .search, .site, .quick:
-      message = "Opening…"
+      let openAppName: String? = {
+        if case .open(let name) = item.route { return name }
+        return nil
+      }()
+      message = openAppName.map { "Opening \($0)…" } ?? "Opening…"
       let frontApp = NSWorkspace.shared.frontmostApplication
       let front = frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         ? nil : frontApp
+      let previousStatusHandler = Self.activeOpenStatus
+      if let openAppName {
+        Self.activeOpenStatus = { [weak self] status in
+          guard let self, self.isOpen, !self.isTaskActive else { return }
+          if !status.isEmpty { self.message = status }
+          else if self.message == "Opening \(openAppName)…" { self.message = "" }
+        }
+      }
       do {
         try await perform(item.route, front)
+        Self.activeOpenStatus = previousStatusHandler
         note(item.step, .done)
         guard localActionGeneration == generation else { return }
         let elapsed = Self.elapsedMilliseconds(since: started)
@@ -2494,10 +3018,17 @@ import SwiftUI
           finalizePerformance(outcomeLabel: "done", active: false, requestID: perfID)
         }
         onInstant?(item.request, "Opened")
-        if isOpen, localActionQueue.isEmpty, message == "Opening…" {
-          message = "Done. What next?"
+        // Non-blocking `.open` keeps "Opening X…" until `Desktop.openApp`'s `onStatus` confirms
+        // frontmost (or fails); checks with stubbed `perform` report done right away.
+        if isOpen, localActionQueue.isEmpty,
+          openAppName == nil || isCheck || message == "Opening…"
+        {
+          if message == "Opening…" || message == openAppName.map({ "Opening \($0)…" }) {
+            message = "Done. What next?"
+          }
         }
       } catch {
+        Self.activeOpenStatus = previousStatusHandler
         note(item.step, .failed)
         guard localActionGeneration == generation else { return }
         if performance?.requestID == perfID {
@@ -2505,7 +3036,7 @@ import SwiftUI
         }
         let safe = FailureDiagnostics.sanitize(error.localizedDescription)
         onInstant?(item.request, safe)
-        if isOpen, message == "Opening…" {
+        if isOpen, message == "Opening…" || message == openAppName.map({ "Opening \($0)…" }) {
           message = safe
           hasFailedAtOnce = true
         }
@@ -2536,14 +3067,37 @@ import SwiftUI
   }
 
   /// Everything said since the request began, as text.
-  func heard(_ rawSpoken: String) {
-    let (finalUtteranceID, capturedOriginClauseID, finalIsUncertain) = consumePendingFinalMetadata()
-    var originClauseID = capturedOriginClauseID
+  func heard(
+    _ rawSpoken: String,
+    utterance: MicListener.Utterance? = nil,
+    originClauseID initialOriginClauseID: UUID? = nil,
+    isUncertain finalIsUncertain: Bool = false
+  ) {
+    let finalUtteranceID = utterance?.id
+    if let finalUtteranceID {
+      guard mic.utterance(id: finalUtteranceID)?.isClosed != true else {
+        clearSearchingMessage(for: finalUtteranceID)
+        return
+      }
+      mic.markPhraseHandled(id: finalUtteranceID)
+    }
+    clearSearchingMessage(for: finalUtteranceID)
+    var originClauseID = initialOriginClauseID
     var spoken = rawSpoken
     if let decision = pendingFinalTextDecision {
       pendingFinalTextDecision = nil
       switch decision {
+      case .review(let words, let note):
+        clearActiveVoiceTurn()
+        if let finalUtteranceID { mic.closeUtterance(finalUtteranceID) }
+        holdForReview(
+          words, note: note, loudnessDB: mic.utterance(id: finalUtteranceID)?.loudnessDB)
+        return
       case .suppress(let notice):
+        // Keep the turn alive while a scheduled handover owns it; `startTask` closes it when done.
+        if let finalUtteranceID, turns[finalUtteranceID]?.handover == nil {
+          closeUtterance(finalUtteranceID)
+        }
         if let notice, !notice.isEmpty {
           message = notice
           if notice.hasPrefix("Cancelled") || notice.hasPrefix("Check what I heard")
@@ -2561,9 +3115,40 @@ import SwiftUI
         spoken = replacement
       }
     }
+    let command = WakePhrase.command(in: spoken)
+    let checkText = command ?? spoken
+    // Stop always runs BEFORE review handling and takes back any early-started task.
+    if pendingReview != nil, Self.isReviewCancellation(checkText) {
+      cancelPendingReview()
+      if let finalUtteranceID { closeUtterance(finalUtteranceID) }
+      return
+    }
+    if pendingReview != nil, !isConfirming, !isAsking, !isVisualConsentPending {
+      if Self.isReviewConfirmation(checkText) {
+        // Confirming a held request with "yes"/"do it" requires the known loudness of THIS utterance.
+        if decideUtterance(checkText, utteranceID: finalUtteranceID, isKnownCommand: false, isApprovalPhrase: true) == .accept {
+          confirmPendingReview()
+        } else if let finalUtteranceID {
+          closeUtterance(finalUtteranceID)
+        }
+        return
+      }
+      // Unrelated quiet speech OR chatter must NOT clear a held request or its timer.
+      let reviewCheckDB = mic.utterance(id: finalUtteranceID)?.loudnessDB ?? -90
+      let isKnownFollowUp =
+        route(checkText) != .agent
+        || !SpokenSteps(checkText, names: spokenNames, scene: sceneNow).items.isEmpty
+      let reviewGate = handsFree.decide(
+        checkText, loudnessDB: reviewCheckDB, context: .followUp,
+        language: mic.language, isKnownCommand: isKnownFollowUp)
+      if reviewGate == .dropQuiet || reviewGate == .holdAsChatter {
+        if let finalUtteranceID { closeUtterance(finalUtteranceID) }
+        return
+      }
+      clearPendingReview()
+    }
     clearPartialTranscript()
     onWords(spoken)
-    let command = WakePhrase.command(in: spoken)
     if let recorder, recorder.isOn {
       // Whoever shows something may talk while they do. Only its end is meant for Windwake.
       clearActiveVoiceTurn()
@@ -2575,10 +3160,18 @@ import SwiftUI
       clearActiveVoiceTurn()
       return task.showNext()
     }
-    if isOpen, SpokenRequest.closesBar(spoken, isAnswer: hasQuestion)
-      || SpokenRequest.closesBar(command ?? "", isAnswer: hasQuestion)
+    if isOpen,
+      SpokenRequest.closesBar(spoken, isAnswer: hasQuestion)
+        || SpokenRequest.closesBar(command ?? "", isAnswer: hasQuestion)
     {
-      return close()
+      let db = mic.utterance(id: finalUtteranceID)?.loudnessDB
+      let quietClose = db.map { handsFree.isQuietComparedToSpeaker($0) } ?? false
+      if !quietClose {
+        if let finalUtteranceID { closeUtterance(finalUtteranceID) }
+        return close()
+      }
+      if let finalUtteranceID { closeUtterance(finalUtteranceID) }
+      return
     }
     if isTaskActive, task?.isForeign == true, !isConfirming, !isAsking, isListening || command != nil,
       SpokenRequest.judge(command ?? spoken) != .nothing
@@ -2593,6 +3186,14 @@ import SwiftUI
       if isTaskActive {
         if case .local(let control) = ended {
           _ = executeLocalVoiceControl(control, id: finalUtteranceID ?? UUID(), text: spoken)
+          return
+        }
+        // Drop clearly quieter background chatter instead of appending it to the running early request.
+        if !SpokenRequest.isStopCommand(command ?? spoken),
+          let db = mic.utterance(id: finalUtteranceID)?.loudnessDB,
+          handsFree.isQuietComparedToSpeaker(db)
+        {
+          if let finalUtteranceID { closeUtterance(finalUtteranceID) }
           return
         }
         return endEarlyPhrase(spoken)
@@ -2617,12 +3218,20 @@ import SwiftUI
           .stop, id: stopID, text: candidate, hadPendingTurn: hadPending)
         return
       }
-      // Local host controls stay local even while a question is pending; other speech answers it.
+      // Ordinary answers to a question the app asked come FIRST, even when spoken quietly.
       var routesLocalControl = false
       if case .local = immediateIntent { routesLocalControl = true }
       if isAnswering, !routesLocalControl, isAnswer(spoken) {
         clearActiveVoiceTurn()
         answerAgent?(spoken)
+        return
+      }
+      // Drop clearly quieter background voices while a task runs (stop & question answers passed above).
+      if !SpokenRequest.isStopCommand(candidate),
+        let db = mic.utterance(id: finalUtteranceID)?.loudnessDB,
+        handsFree.isQuietComparedToSpeaker(db)
+      {
+        if let finalUtteranceID { closeUtterance(finalUtteranceID) }
         return
       }
       processFinalSpoken(
@@ -2795,8 +3404,8 @@ import SwiftUI
     // "Don't send that" is reviewed before it is used. The task must not go on and send it meanwhile.
     let isHeldForReview = busy && VoiceDirectiveIntent.forbids(trimmed) && pauseForReview()
     defer {
-      if isHeldForReview, task?.isPaused == true, voiceDraftText != nil {
-        message = "Paused. Check what I heard, then press Return."
+      if isHeldForReview, task?.isPaused == true, let draft = voiceDraftText {
+        holdForReview(draft, note: "Paused. Check what I heard before running.")
       }
     }
 
@@ -2896,17 +3505,19 @@ import SwiftUI
           message = reason.message
         } else {
           setVoiceDraft(nameOutcome.text)
-          message =
-            outcome.requiresReview || nameOutcome.requiresReview
-            ? "Check what I heard before running."
-            : reason.message
+          if outcome.requiresReview || nameOutcome.requiresReview {
+            holdForReview(nameOutcome.text, note: "Check what I heard before running.")
+          } else {
+            message = reason.message
+          }
         }
       case .appendClause, .correction:
-        setVoiceDraft(nameOutcome.text)
-        message =
-          outcome.requiresReview || nameOutcome.requiresReview
-          ? "Check what I heard before running."
-          : "Go on, I’m listening…"
+        if outcome.requiresReview || nameOutcome.requiresReview {
+          holdForReview(nameOutcome.text, note: "Check what I heard before running.")
+        } else {
+          setVoiceDraft(nameOutcome.text)
+          message = "Go on, I’m listening…"
+        }
       }
     case .dispatch, .review:
       let rawTurn = outcome.turn?.text ?? ingestText
@@ -2981,36 +3592,61 @@ import SwiftUI
           clearVoiceDraft()
           message = reason.message
         } else {
-          setVoiceDraft(nameOutcome.text)
-          message = reviewRequired ? "Check what I heard before running." : reason.message
-          if reviewRequired { mic.forget() }
+          if reviewRequired {
+            holdForReview(nameOutcome.text, note: "Check what I heard before running.")
+          } else {
+            setVoiceDraft(nameOutcome.text)
+            message = reason.message
+          }
         }
       case .appendClause, .correction:
-        if reviewRequired {
-          setVoiceDraft(nameOutcome.text)
-          message = "Check what I heard before running."
-          mic.forget()
-          return
-        }
-        if busy {
-          let disposition = submitBusyInstruction(
-            resolved, source: .voice, id: decision.id)
-          switch disposition {
-          case .steered, .queued, .stopRequested:
-            clearVoiceDraft()
-          case .approvalBlocked(let reason):
-            if Self.isHeldOrBlockedVoiceMessage(reason) {
-              setVoiceDraft(resolved)
-            }
-          case .queueFull, .ignoredEmpty:
-            break
+        if !busy {
+          let isKnown =
+            route(resolved) != .agent
+            || !SpokenSteps(resolved, names: spokenNames, scene: sceneNow).items.isEmpty
+          let gate = decideUtterance(
+            resolved, utteranceID: utteranceID, isKnownCommand: isKnown)
+          if gate == .dropQuiet {
+            if let utteranceID { closeUtterance(utteranceID) }
+            return
           }
-        } else {
+          if gate == .holdAsChatter {
+            holdForReview(
+              resolved, note: "Not sure you meant me.", isChatter: true,
+              loudnessDB: mic.utterance(id: utteranceID)?.loudnessDB)
+            return
+          }
+          if reviewRequired {
+            holdForReview(
+              nameOutcome.text, note: "Check what I heard before running.",
+              loudnessDB: mic.utterance(id: utteranceID)?.loudnessDB)
+            return
+          }
+          if !SpokenRequest.isStopCommand(resolved), !SpokenRequest.closesBar(resolved) {
+            acceptUtterance(utteranceID)
+          }
           routeIdleFinalSpeech(
             resolved,
             id: decision.id,
             isContinuation: outcome.fragmentCount > 1 || voiceDraftText != nil
           )
+          return
+        }
+        if reviewRequired {
+          holdForReview(nameOutcome.text, note: "Check what I heard before running.")
+          return
+        }
+        let disposition = submitBusyInstruction(
+          resolved, source: .voice, id: decision.id)
+        switch disposition {
+        case .steered, .queued, .stopRequested:
+          clearVoiceDraft()
+        case .approvalBlocked(let reason):
+          if Self.isHeldOrBlockedVoiceMessage(reason) {
+            setVoiceDraft(resolved)
+          }
+        case .queueFull, .ignoredEmpty:
+          break
         }
       }
     }
@@ -3050,11 +3686,8 @@ import SwiftUI
       mic.forget()
     case .preview, .draft:
       if Self.requiresVoiceReview(words) {
-        // Risky/uncertain final speech is reviewed as a draft and never auto-started.
-        text = words
-        voiceDraftText = words
-        message = "Check what I heard before running."
-        mic.forget()
+        // Risky/uncertain final speech is reviewed with "Do it" / "Cancel" and never auto-started.
+        holdForReview(words, note: "Check what I heard before running.")
         return
       }
       // Complete safe local turns (including multi-action sequences) start immediately with no
@@ -3077,10 +3710,7 @@ import SwiftUI
             return heardNothing()
           }
           if Self.requiresVoiceReview(words) {
-            text = words
-            voiceDraftText = words
-            message = "Check what I heard before running."
-            mic.forget()
+            holdForReview(words, note: "Check what I heard before running.")
             return
           }
         } else {
@@ -3420,6 +4050,7 @@ import SwiftUI
   /// Typing takes over from the microphone and from a request about to start.
   func typed(_ value: String) {
     guard value != text else { return }
+    clearPendingReview()
     text = value
     onWords(value)
     message = isTaskActive ? workingMessage : ""
@@ -3445,6 +4076,7 @@ import SwiftUI
     let recordedDelayMs = isSpokenRequest ? lastStartDelayMs : 0
     let recordedSTTMs = isSpokenRequest ? pendingSTTMs : nil
     pauseStart()
+    clearPendingReview()
     guard !request.isEmpty, isOpen else { return }
     guard request.count <= 1000 else {
       message = "Please use fewer than 1,000 characters."
@@ -3626,10 +4258,12 @@ import SwiftUI
     BarRoute.route(request, installedApps: Array(Desktop.apps.keys), sites: sites())
   }
 
+  @ObservationIgnored private static var activeOpenStatus: (@MainActor (String) -> Void)?
+
   private static func run(_ route: BarRoute, _ front: NSRunningApplication?) async throws {
     switch route {
     case .open(let name):
-      try await Desktop.perform(.open(name), target: "", pid: nil, expected: nil)
+      _ = try await Desktop.openApp(name, onStatus: activeOpenStatus)
       AgentPointer.shared.show(name, doing: "Open \(name)")
     case .search(let query):
       let url = try WebSearch.url(for: query)
@@ -3652,6 +4286,12 @@ import SwiftUI
       guard let browser = known ?? NSWorkspace.shared.urlForApplication(toOpen: site.url) else {
         throw Problem("No browser is available.")
       }
+      if let appName = site.browser.flatMap({ bundle in
+        Desktop.apps.first { $0.value.caseInsensitiveCompare(bundle) == .orderedSame }?.key
+      }) {
+        await Desktop.awaitOpen(of: appName)
+      }
+      guard !Task.isCancelled else { throw CancellationError() }
       let config = NSWorkspace.OpenConfiguration()
       config.activates = true
       let opened = try await NSWorkspace.shared.open(

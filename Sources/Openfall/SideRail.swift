@@ -295,7 +295,37 @@ private struct ComposeLine: View {
         .accessibilityLabel(bar.isActivelyListening ? "Stop listening" : "Listen")
         .help(bar.isActivelyListening ? "Turn the microphone off" : bar.speechStatusSummary.micTooltip)
       }
-      if bar.isStarting {
+      if let review = bar.pendingReview {
+        if review.isChatter {
+          Text(review.words)
+            .font(Look.yours(13.5, .regular))
+            .foregroundStyle(Look.quiet)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel("Heard: \(review.words)")
+        } else {
+          VStack(alignment: .leading, spacing: 7) {
+            Text(review.words)
+              .font(Look.yours(14, .medium))
+              .foregroundStyle(Look.ink)
+              .lineLimit(3)
+              .fixedSize(horizontal: false, vertical: true)
+              .accessibilityLabel("Heard: \(review.words)")
+            Text(review.note)
+              .font(Look.ours(11.5))
+              .foregroundStyle(Look.quiet)
+              .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+              Button("Do it") { bar.confirmPendingReview() }
+                .buttonStyle(WordButton(isMain: true))
+                .accessibilityLabel("Do it")
+              Button("Cancel") { bar.cancelPendingReview() }
+                .buttonStyle(PlainWord())
+                .accessibilityLabel("Cancel")
+            }
+          }
+        }
+      } else if bar.isStarting {
         HStack(spacing: 14) {
           Button("Start now") { bar.runNow() }.buttonStyle(PlainWord(color: Look.falls))
             .accessibilityLabel("Run now")
@@ -325,7 +355,8 @@ private struct ComposeLine: View {
 
   private func footer(_ interaction: InteractionPresentation, hasDraft: Bool) -> some View {
     let hint = bar.hintResolution
-    let isPlain = hint.suggestedAction == nil && !bar.showsNotice && !hasDraft
+    let showsBarNotice = bar.barNotice != .none && !bar.message.isEmpty
+    let isPlain = hint.suggestedAction == nil && !bar.showsNotice && !showsBarNotice && !hasDraft
     let isLong = hint.suggestedAction != nil
     let row = isLong
       ? AnyLayout(VStackLayout(alignment: .leading, spacing: 7))
@@ -336,7 +367,7 @@ private struct ComposeLine: View {
           Button(bar.aiSummary(), action: openAISettings).buttonStyle(.plain)
             .help("Open AI provider and model settings")
         } else {
-          Text(isPlain ? bar.aiSummary() : hint.text).lineLimit(5)
+          Text(showsBarNotice ? bar.message : (isPlain ? bar.aiSummary() : hint.text)).lineLimit(5)
             .fixedSize(horizontal: false, vertical: true)
         }
       }

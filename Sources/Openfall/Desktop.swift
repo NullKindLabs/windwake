@@ -174,40 +174,7 @@ import OpenfallCore
       return
     }
     if case .open(let name) = action {
-      if let id = InstalledApps.builtinBundleIDs[name] {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-          throw Problem("\(name) is unavailable.")
-        }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-        launched.unhide()
-        if name == "Calculator" {
-          _ = launched.activate(options: [.activateAllWindows])
-          for _ in 0..<40 {
-            if launched.isActive && hasWindow(launched.processIdentifier) { return }
-            try await Task.sleep(for: .milliseconds(100))
-          }
-          throw Problem(
-            "Calculator launched but its window was not in front. Check the Dock or retry.")
-        }
-        return
-      }
-      guard let entry = InstalledApps.catalog.entries[name] else {
-        throw Problem("\(name) is unavailable.")
-      }
-      let url = try InstalledApps.revalidatedURL(for: entry)
-      let config = NSWorkspace.OpenConfiguration()
-      config.activates = true
-      let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-      guard launched.bundleIdentifier == entry.bundleID,
-        let launchedURL = launched.bundleURL,
-        launchedURL.standardizedFileURL.path == url.standardizedFileURL.path,
-        launchedURL.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path
-      else {
-        throw Problem("\(name) did not open from its catalog location. Check the app.")
-      }
-      launched.unhide()
+      _ = try await openApp(name)
       return
     }
     if action == .shortcut("newTab"), target == "Safari" {
@@ -257,5 +224,126 @@ import OpenfallCore
       event.postToPid(id)
     default: throw Problem("No executable action.")
     }
+  }
+
+  /// Active non-blocking frontmost check task for the most recent app launch.
+  private static var openCheckTask: Task<Void, Never>?
+  private static var openCheckGeneration = 0
+  /// Pending launch check per app name so a dependent step can wait without blocking unrelated work.
+  private static var pendingOpenTasks: [String: Task<Bool, Never>] = [:]
+
+  /// Cancels any pending non-blocking frontmost check (called on Stop).
+  static func cancelOpenCheck() {
+    openCheckGeneration &+= 1
+    openCheckTask?.cancel()
+    openCheckTask = nil
+    for (_, task) in pendingOpenTasks { task.cancel() }
+    pendingOpenTasks.removeAll()
+  }
+
+  /// Waits for an in-flight launch check for `name` (used only by steps that target that app).
+  static func awaitOpen(of name: String) async {
+    guard let task = pendingOpenTasks[name] else { return }
+    _ = await task.value
+  }
+
+  /// Launches an app and returns once macOS has been asked to open it. Frontmost checking runs
+  /// beside it without stealing focus back (no re-activation retry).
+  static func openApp(
+    _ name: String,
+    onStatus: (@MainActor (String) -> Void)? = nil
+  ) async throws -> NSRunningApplication {
+    let launchGen = openCheckGeneration
+    let initialFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    if let id = InstalledApps.builtinBundleIDs[name] {
+      guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+        throw Problem("\(name) is unavailable.")
+      }
+      let config = NSWorkspace.OpenConfiguration()
+      config.activates = true
+      let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+      launched.unhide()
+      if openCheckGeneration == launchGen {
+        startOpenCheck(
+          launched, name: name, expectedBundleID: id, initialFront: initialFront,
+          onStatus: onStatus)
+      }
+      return launched
+    }
+    guard let entry = InstalledApps.catalog.entries[name] else {
+      throw Problem("\(name) is unavailable.")
+    }
+    let url = try InstalledApps.revalidatedURL(for: entry)
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+    guard launched.bundleIdentifier == entry.bundleID,
+      let launchedURL = launched.bundleURL,
+      launchedURL.standardizedFileURL.path == url.standardizedFileURL.path,
+      launchedURL.resolvingSymlinksInPath().standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path
+    else {
+      throw Problem("\(name) did not open from its catalog location. Check the app.")
+    }
+    launched.unhide()
+    if openCheckGeneration == launchGen {
+      startOpenCheck(
+        launched, name: name, expectedBundleID: entry.bundleID, initialFront: initialFront,
+        onStatus: onStatus)
+    }
+    return launched
+  }
+
+  private static func startOpenCheck(
+    _ app: NSRunningApplication,
+    name: String,
+    expectedBundleID: String,
+    initialFront: String?,
+    onStatus: (@MainActor (String) -> Void)?
+  ) {
+    openCheckGeneration &+= 1
+    let gen = openCheckGeneration
+    openCheckTask?.cancel()
+    pendingOpenTasks[name]?.cancel()
+    let ownBundleID = Bundle.main.bundleIdentifier
+    let checkTask = Task { @MainActor () -> Bool in
+      defer {
+        if openCheckGeneration == gen {
+          openCheckTask = nil
+          pendingOpenTasks.removeValue(forKey: name)
+        }
+      }
+      if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == expectedBundleID && app.isActive {
+        onStatus?("Done. What next?")
+        return true
+      }
+      onStatus?("Opening \(name)…")
+      for tick in 0..<120 {
+        guard !Task.isCancelled, openCheckGeneration == gen else { return false }
+        let currentFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if currentFront == expectedBundleID && app.isActive {
+          onStatus?("Done. What next?")
+          return true
+        }
+        // User deliberately switched to a different app meanwhile: do not pull the first one back
+        // and do not report failure.
+        if tick >= 2, let currentFront, currentFront != initialFront,
+          currentFront != expectedBundleID, currentFront != ownBundleID
+        {
+          onStatus?("")
+          return false
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+      guard !Task.isCancelled, openCheckGeneration == gen else { return false }
+      let finalFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+      if finalFront == expectedBundleID && app.isActive {
+        onStatus?("Done. What next?")
+        return true
+      }
+      onStatus?("Opening \(name) took too long — check the Dock.")
+      return false
+    }
+    pendingOpenTasks[name] = checkTask
+    openCheckTask = Task { _ = await checkTask.value }
   }
 }

@@ -11,7 +11,27 @@
     static let isAsked = CommandLine.arguments.contains {
       $0 == "--home-pictures" || $0 == "--early-speech" || $0 == "--hear-wav"
         || $0 == "--pointer-picture" || $0 == "--marks-picture" || $0 == "--web-check"
-        || $0 == "--door-check"
+        || $0 == "--door-check" || $0 == "--voice-order-check"
+    }
+
+    /// Checks that need no window run without one, and without the menu bar icon: whoever uses this Mac
+    /// meanwhile must not take a check for the app.
+    static let isUnseen = CommandLine.arguments.contains {
+      $0 == "--early-speech" || $0 == "--hear-wav" || $0 == "--door-check"
+        || $0 == "--voice-order-check"
+    }
+
+    static func runUnseen() {
+      let app = NSApplication.shared
+      app.setActivationPolicy(.prohibited)
+      Task { @MainActor in
+        await EarlySmoke.runIfAsked()
+        await DoorSmoke.runIfAsked()
+        await VoiceOrderSmoke.runIfAsked()
+        await LiveSmoke.runIfAsked()
+        exit(1)
+      }
+      app.run()
     }
 
     static func runIfAsked(_ model: AppModel) async {

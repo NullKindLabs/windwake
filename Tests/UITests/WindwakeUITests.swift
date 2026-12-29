@@ -441,14 +441,14 @@ import Foundation
       "VoiceDispatchTiming.startDelayMs",
       "VoiceDispatchTiming.micPauseSeconds",
       "mic.onPartialOutcome",
-      "mic.onFinalOutcome",
+      "mic.onFinalDelivery",
       "mic.onPartialDisplayCleared",
       "mic.onTranscript",
       "mic.configurePauses",
       "applyStableClauses(outcome.stableClauses)",
       "profile: isPatient ? .patient : .balanced",
       "handledSafeClauseIDs",
-      "handleFinalTranscript",
+      "applyFinalOutcome(outcome)",
       "var isIntentionalVoiceInput: Bool",
       "var acceptsVoiceSafeClauses: Bool",
       "requiresVoiceReview",
@@ -569,7 +569,7 @@ import Foundation
     }
     if let start = quickBar.range(of: "func applyFinalOutcome("),
       let end = quickBar.range(
-        of: "private func handleFinalTranscript", range: start.upperBound..<quickBar.endIndex)
+        of: "private func markStableClauseSeen", range: start.upperBound..<quickBar.endIndex)
     {
       let finalBlock = String(quickBar[start.lowerBound..<end.lowerBound])
       check(finalBlock.contains("voiceLocalActionPlan(for: tail, allowsBareContinuation: true)")
@@ -651,7 +651,7 @@ import Foundation
       "nameOutcome.requiresReview",
       "clearActiveVoiceTurn",
       "resetVoiceTurnState",
-      "consumePendingFinalMetadata()",
+      "utterance: record,",
       "originClauseID(",
       "recentFinalTurnID(for:",
       "pathway: .stableClause",
@@ -837,7 +837,7 @@ import Foundation
         && finalPath.contains("case .wait:")
         && finalPath.contains("case .dispatch, .review:"),
         "split 'Search for.' then 'Devansh.' while busy waits for the second fragment, then routes one completed turn")
-      check(finalPath.contains("submitBusyInstruction(\n            resolved, source: .voice, id: decision.id)"),
+      check(finalPath.contains("submitBusyInstruction(\n          resolved, source: .voice, id: decision.id)"),
         "busy final routing preserves the stable directive ID")
       if let dispatchRange = finalPath.range(of: "case .dispatch, .review:"),
         let nameRange = finalPath.range(
@@ -890,7 +890,9 @@ import Foundation
       check(finalPath.contains("pendingSpellingTurnText = rawTurn")
         && finalPath.contains("setVoiceDraft(nameOutcome.text)"),
         "incomplete or conflicting spelling remains a held draft instead of acting prematurely")
-      check(finalPath.contains("if reviewRequired {") && finalPath.contains("message = \"Check what I heard before running.\""),
+      check(finalPath.contains("if reviewRequired {")
+        && finalPath.contains("holdForReview(")
+        && finalPath.contains("\"Check what I heard before running.\""),
         "risky, uncertain, truncated, or conflicting speech is reviewed before routing")
       if let blockedStart = finalPath.range(of: "case .blocked(let reason):"),
         let holdStart = finalPath.range(
@@ -942,7 +944,7 @@ import Foundation
       check(false, "QuickBar local voice control handler stays inspectable")
     }
 
-    if let start = quickBar.range(of: "func heard(_ rawSpoken: String)"),
+    if let start = quickBar.range(of: "func heard(\n    _ rawSpoken: String,"),
       let end = quickBar.range(
         of: "private static let recentFinalIDWindowSeconds", range: start.upperBound..<quickBar.endIndex)
     {

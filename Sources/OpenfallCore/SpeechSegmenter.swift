@@ -182,14 +182,27 @@ public struct SpeechSegmenter: Sendable {
   public static let sampleRate = 16_000
   static let frame = 320  // 20 ms
   public static let frameDurationSeconds = 0.02
+  static let memory = 75  // 1.5 s
+  static let steady = 40  // 0.8 s
+  static let steadyInKnownRoom = 75  // 1.5 s
+  static let click = 3  // 60 ms
   static let runUp = 25  // 500 ms, so that the first word is whole
   static let longest = 1500  // 30 s
+  /// How long after the last speaker-loud frame new words from the (lagging) recognizer still count.
+  public static let speakerMemorySeconds = 0.7
+  /// Trailing audio kept past the speaker's last loud frame so final consonants stay intact.
+  private static let speakerTailSamples = Int(0.5 * Double(sampleRate))
+  /// Real room-level gap required before a quieter voice counts as separate from a fading ending.
+  private static let minSeparateVoiceGapFrames = 15  // 0.30 s
   /// Silence used to end ongoing speech when `pause` is configured shorter for fast commands.
   /// A natural 350 ms pause between words stays below this hold so one spoken task stays whole.
   public static let defaultNaturalPause = 0.6
   /// Short utterances up to this duration still end at the fast `pause` threshold, so brief
   /// commands such as "stop" or "cancel" stay immediate.
   public static let defaultFastStopMaxSpeechSeconds = 0.45
+  /// When work is active, listen more sensitively for short low-volume "stop" / "cancel" words
+  /// through the live recognizer without ever sending noise-only phrases to Whisper.
+  public var isSensitiveStopMode = false
 
   /// The quiet that ends a phrase, in seconds. May change while someone speaks.
   public var pause: Double
@@ -223,6 +236,47 @@ public struct SpeechSegmenter: Sendable {
   private var noise: Float = -55
   private var loudRun = 0
   private var quietRun = 0
+  /// Sounds since the last quiet frame. A key press or a click is no word.
+  private var soundRun = 0
+  /// Loudness of the last second and a half of the phrase. Even quick speech falls back to the room
+  /// between its words, so the lower end of it is what the room sounds like now.
+  private var recent: [Float] = []
+  /// How loud the speaker is in this phrase.
+  private var voice: Float = -90
+  private var voicedFrames = 0
+  private var steadyRun = 0
+  /// Consecutive frames loud enough to be the speaker (above click length).
+  private var speakerRun = 0
+  /// Frames elapsed since someone as loud as this phrase's speaker was heard.
+  private var framesSinceSpeaker = 0
+  /// True only after a real room-level gap (>= 0.30 s) occurred since the speaker's last loud frame.
+  private var hadQuietGapSinceSpeaker = false
+  /// True only when a quieter voice actually resumed after that room-level gap (not plain silence).
+  private var quieterVoiceResumedAfterGap = false
+  /// Sample offset inside `speech` at the end of the speaker's last loud frame.
+  private var lastSpeakerSampleCount = 0
+  /// True when the active phrase crossed only the sensitive stop threshold, never normal speech.
+  public private(set) var startedSensitively = false
+  private var normalLoudTotal = 0
+  /// Frames heard between phrases since the microphone was opened.
+  private var roomFrames = 0
+  /// The microphone was open for a moment before anybody spoke.
+  private var knowsRoom: Bool { roomFrames >= Self.runUp }
+  private var mustEnd = false
+  /// Loudness of the most recently ended phrase, estimated from its active frames (dBFS).
+  public private(set) var lastPhraseLoudnessDB: Float = -90
+  /// Total seconds clearly above the room floor in the most recently ended phrase.
+  public private(set) var lastPhraseVoicedSeconds: Double = 0
+  /// Peak loudness above the learned room floor (dB) in the most recently ended phrase.
+  public private(set) var lastPhraseAboveRoomDB: Float = 0
+
+  /// Estimated loudness (dBFS) of the currently active phrase, or -90 while idle.
+  public var currentPhraseLoudnessDB: Float {
+    guard isSpeaking, !recent.isEmpty else { return -90 }
+    let sorted = recent.sorted()
+    let pick = min(sorted.count - 1, Int(Double(sorted.count) * 0.85))
+    return sorted[pick]
+  }
   /// How often a pause ended because something was heard again. It only ever grows.
   public private(set) var pausesEnded = 0
   private var loudTotal = 0
@@ -255,6 +309,48 @@ public struct SpeechSegmenter: Sendable {
     self.fastStopMaxSpeechSeconds = fastStopMaxSpeechSeconds
   }
 
+  /// What the room was last known to sound like, in decibels. The next recording begins with it.
+  public var room: Float {
+    get { noise }
+    set { noise = min(-35, max(-70, newValue)) }
+  }
+
+  /// Ends the phrase with the next frame, whatever the room sounds like: its words show it is over.
+  public mutating func end() { mustEnd = isSpeaking }
+
+  /// How long someone was clearly louder than the room in this phrase.
+  public var voicedSeconds: Double { Double(voicedFrames) * Self.frameDurationSeconds }
+
+  /// The last moments are as loud as the speaker was and clearly above the room floor.
+  /// Then new words may still be on their way.
+  public var soundsLikeSpeaker: Bool {
+    guard isSpeaking, recent.count >= 15 else { return isSpeaking }
+    let sorted = recent.sorted()
+    let floor = sorted[sorted.count / 10]
+    let last = recent.suffix(15).sorted()
+    return last[11] >= voice - 8 && (recent.count < 25 || last[11] > floor + 5)
+  }
+
+  /// True when someone as loud as this phrase's speaker was heard within the last ~0.7 s.
+  /// Lets slightly late recognizer words count while ignoring a quieter person in the background.
+  public var heardSpeakerRecently: Bool {
+    guard isSpeaking else { return false }
+    return Double(framesSinceSpeaker) * Self.frameDurationSeconds <= Self.speakerMemorySeconds
+  }
+
+  /// Seconds since someone as loud as this phrase's speaker was heard (not reset by typing or fan).
+  public var speakerQuietSeconds: Double {
+    guard isSpeaking else { return 0 }
+    return Double(framesSinceSpeaker) * Self.frameDurationSeconds
+  }
+
+  /// True only when the speaker ended >0.7 s ago, there was a real room-level gap (>= 0.30 s),
+  /// AND a quieter voice actually resumed after that gap — distinguishing a separate quieter voice
+  /// from a user's own sentence fading softly into silence.
+  public var isSeparateQuieterVoice: Bool {
+    isSpeaking && !heardSpeakerRecently && hadQuietGapSinceSpeaker && quieterVoiceResumedAfterGap
+  }
+
   /// Asks the current utterance to end on the next quiet frame. Used when a partial decode
   /// recognizes a fast stop/close command while the utterance is long enough to be held open.
   public mutating func requestEnd() {
@@ -264,6 +360,14 @@ public struct SpeechSegmenter: Sendable {
 
   /// How long the speaker has been quiet inside the current phrase.
   public var quietSeconds: Double { isSpeaking ? Double(quietRun) * Self.frameDurationSeconds : 0 }
+
+  /// How long the current phrase is so far, without its run-up.
+  public var speakingSeconds: Double {
+    isSpeaking ? Double(speakingFrames) * Self.frameDurationSeconds : 0
+  }
+
+  /// How long the current phrase is so far, its run-up included.
+  public var phraseSeconds: Double { isSpeaking ? Double(speech.count) / Double(Self.sampleRate) : 0 }
 
   /// What was recorded of the current phrase after its first `count` samples, its run-up included.
   public func phrase(after count: Int) -> [Float] {
@@ -276,24 +380,48 @@ public struct SpeechSegmenter: Sendable {
     return max(-90, 10 * log10(power / Float(max(1, frame.count)) + 1e-10))
   }
 
-  /// True when `whole` only adds quiet to `part`, whose last `quiet` seconds were quiet already: no
-  /// frame of what was added is louder than those or stands out from the room. Then both hold the same words.
-  public static func onlyAddsQuiet(_ whole: [Float], to part: [Float], quiet: Double) -> Bool {
+  /// Estimates a speaker's loudness (dBFS) from the upper range of frame levels in a phrase, so
+  /// leading/trailing room quiet and isolated key clicks do not skew it.
+  public static func speakerLoudness(of samples: [Float]) -> Float {
+    guard samples.count >= frame else { return -90 }
+    var levels: [Float] = []
+    levels.reserveCapacity(samples.count / frame)
+    var index = 0
+    while index + frame <= samples.count {
+      levels.append(loudness(samples[index..<index + frame]))
+      index += frame
+    }
+    guard !levels.isEmpty else { return -90 }
+    levels.sort()
+    let pick = min(levels.count - 1, Int(Double(levels.count) * 0.85))
+    return levels[pick]
+  }
+
+  /// True when `whole` only adds quiet (or sound clearly quieter than `speakerDB` when known)
+  /// to `part`, whose last `quiet` seconds were quiet already.
+  public static func onlyAddsQuiet(
+    _ whole: [Float], to part: [Float], quiet: Double, speakerDB: Float? = nil
+  ) -> Bool {
     guard !part.isEmpty, whole.count >= part.count, whole.starts(with: part) else { return false }
     func loudest(_ samples: ArraySlice<Float>) -> Float {
       stride(from: samples.startIndex, to: samples.endIndex, by: frame)
         .map { loudness(samples[$0..<min($0 + frame, samples.endIndex)]) }.max() ?? -90
+    }
+    let addedMax = loudest(whole[part.count...])
+    if let speakerDB, speakerDB.isFinite, speakerDB > -89 {
+      return addedMax <= speakerDB - 10
     }
     let known = part.suffix(min(part.count, Int(quiet * Double(sampleRate)) / frame * frame))
     // The room itself: what the quietest moments of the recording sound like. The end of a word rings
     // on in `known`, so that alone would let a softly spoken one pass.
     let levels = stride(from: 0, to: part.count - frame + 1, by: frame).map { loudness(part[$0..<$0 + frame]) }.sorted()
     let room = levels.isEmpty ? -90 : levels[levels.count / 10]
-    return loudest(whole[part.count...]) <= max(-66, min(loudest(known) + 2, room + 6))
+    return addedMax <= max(-66, min(loudest(known) + 2, room + 6))
   }
 
-  /// True for short control phrases that must end promptly even when `pause` is fast.
-  public static func isFastStopPhrase(_ text: String) -> Bool {
+  /// True for an exact stop/cancel phrase (never close/dismiss, never a longer sentence starting
+  /// with "cancel"/"stop" like "Cancel my 3 pm meeting").
+  public static func isExactStopOrCancel(_ text: String) -> Bool {
     let normalized = text.lowercased().replacingOccurrences(of: "’", with: "'")
     var words = normalized.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
     while words.first == "please" { words.removeFirst() }
@@ -303,7 +431,6 @@ public struct SpeechSegmenter: Sendable {
       "stop", "stop windwake", "stop wind wake", "stop openfall", "stop open fall",
       "windwake stop", "wind wake stop", "openfall stop", "open fall stop",
       "cancel", "cancel that", "never mind", "nevermind", "forget it",
-      "close", "close it", "close bar", "dismiss", "that's all", "that is all",
     ]
     var variants = [words]
     while let last = words.last, ["now", "it"].contains(last), words.count > 1 {
@@ -312,9 +439,43 @@ public struct SpeechSegmenter: Sendable {
     }
     return variants.contains { variant in
       let phrase = variant.joined(separator: " ")
-      return stops.contains(phrase) || SpokenRequest.isTakenBack(phrase)
-        || SpokenRequest.closesBar(phrase)
+      return stops.contains(phrase)
     } || SpokenRequest.isStopCommand(text)
+  }
+
+  /// True only for unmistakable repeats or interruptions ("no no stop", "stop stop", "wait, stop")
+  /// that may act immediately without waiting for the 250/200 ms provisional boundary.
+  /// Polite or single forms ("please cancel", "please stop") must use the boundary instead.
+  public static func isExplicitEndStop(_ text: String) -> Bool {
+    let normalized = text.lowercased().replacingOccurrences(of: "’", with: "'")
+    let words = normalized.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+    guard words.count >= 2 else { return false }
+    let urgent: Set<String> = ["no", "nope", "wait", "stop", "hold"]
+    if let last = words.last, last == "stop" {
+      let prefix = words.dropLast()
+      return prefix.allSatisfy { urgent.contains($0) || $0 == "on" }
+        && prefix.contains { $0 == "no" || $0 == "nope" || $0 == "wait" || $0 == "stop" }
+    }
+    return false
+  }
+
+  /// True when the whole phrase is a single lone word that sounds like "stop" in a noisy room.
+  /// Intended to run only while work is active (with the same short boundary as provisional stop),
+  /// never for longer sentences such as "start the timer".
+  public static func isLoneStopLookalike(_ text: String) -> Bool {
+    let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    guard words.count == 1 else { return false }
+    let lookalikes: Set<String> = [
+      "start", "started", "stopped", "stops", "stock", "stalk", "top", "shop", "shot", "spot",
+      "step", "stuff", "stomp", "strop", "stob", "sot",
+    ]
+    return lookalikes.contains(words[0])
+  }
+
+  /// True for short control phrases that must end promptly even when `pause` is fast.
+  /// Excludes close/dismiss words so dismissing the bar is never conflated with stopping.
+  public static func isFastStopPhrase(_ text: String) -> Bool {
+    isExactStopOrCancel(text) || isExplicitEndStop(text)
   }
 
   private var effectiveEndQuietFrames: Int {
@@ -334,8 +495,10 @@ public struct SpeechSegmenter: Sendable {
     before = []
     speech = []
     noise = -55
+    roomFrames = 0
     loudRun = 0
     quietRun = 0
+    forgetVoice()
     loudTotal = 0
     utteranceID = nil
     lastStartedUtteranceID = nil
@@ -347,6 +510,23 @@ public struct SpeechSegmenter: Sendable {
     speakingFrames = 0
     isSpeaking = false
     level = 0
+    lastPhraseLoudnessDB = -90
+  }
+
+  private mutating func forgetVoice() {
+    soundRun = 0
+    recent = []
+    voice = -90
+    voicedFrames = 0
+    steadyRun = 0
+    speakerRun = 0
+    framesSinceSpeaker = 0
+    hadQuietGapSinceSpeaker = false
+    quieterVoiceResumedAfterGap = false
+    lastSpeakerSampleCount = 0
+    startedSensitively = false
+    normalLoudTotal = 0
+    mustEnd = false
   }
 
   public mutating func process(_ samples: [Float]) -> [Event] {
@@ -365,15 +545,20 @@ public struct SpeechSegmenter: Sendable {
   private mutating func step(_ frame: [Float]) -> [Event] {
     let loudness = Self.loudness(frame[...])
     level = min(1, max(0, (loudness + 60) / 45))
-    let isLoud = loudness > max(noise + 10, -50)
+    let isNormalLoud = loudness > max(noise + 10, -50)
+    let isSensitiveLoud = isSensitiveStopMode && loudness > max(noise + 6, -62)
+    let isLoud = isNormalLoud || isSensitiveLoud
     if !isSpeaking {
       // Falls quickly to a quieter room, rises slowly, so speech does not count as noise.
       noise += (loudness - noise) * (loudness < noise ? 0.2 : 0.01)
       noise = min(noise, -25)
+      roomFrames += 1
       before.append(frame)
       if before.count > Self.runUp { before.removeFirst() }
       loudRun = isLoud ? loudRun + 1 : max(0, loudRun - 1)
-      guard loudRun >= 4 else { return [] }
+      if isNormalLoud { normalLoudTotal += 1 } else { normalLoudTotal = max(0, normalLoudTotal - 1) }
+      let neededRun = isSensitiveStopMode ? 3 : 4
+      guard loudRun >= neededRun else { return [] }
       isSpeaking = true
       let startedID = UUID()
       utteranceID = startedID
@@ -386,32 +571,110 @@ public struct SpeechSegmenter: Sendable {
       speech = before.flatMap { $0 }
       before = []
       quietRun = 0
+      let priorNormalLoud = normalLoudTotal
+      forgetVoice()
+      normalLoudTotal = priorNormalLoud
       loudTotal = loudRun
       speakingFrames = loudRun
+      soundRun = loudRun
+      speakerRun = loudRun
+      lastSpeakerSampleCount = speech.count
+      startedSensitively = isSensitiveStopMode && priorNormalLoud < 4
       return [.started]
     }
     speech += frame
     speakingFrames += 1
     samplesSinceLastPartial += frame.count
+    if isNormalLoud {
+      normalLoudTotal += 1
+      if normalLoudTotal >= 4 { startedSensitively = false }
+    }
     if isLoud { loudTotal += 1 }
-    // Speech ends a little above where it began, or a loud room would never end it.
-    let wasQuiet = loudness <= max(noise + 7, -53)
-    if !wasQuiet, quietRun > 0 { pausesEnded += 1 }
-    quietRun = wasQuiet ? quietRun + 1 : 0
-    if !wasQuiet {
-      clausePauseTriggered = false
-      finalOpportunityTriggered = false
-      endRequested = false
+    recent.append(loudness)
+    if recent.count > Self.memory { recent.removeFirst() }
+    let sorted = recent.sorted()
+    let floor = sorted[sorted.count / 10]
+    // Speech ends a little above where it began, or where the room is by now: far below the speaker
+    // and about as loud as the quietest moments between the words.
+    let isRoom = recent.count >= 25 && loudness <= floor + 6 && loudness <= voice - 8
+    let quietThreshold = isSensitiveStopMode && startedSensitively ? max(noise + 4, -64) : max(noise + 7, -53)
+    let wasQuiet = loudness <= quietThreshold || isRoom
+    if wasQuiet {
+      quietRun += 1
+      soundRun = 0
+      if quietRun >= Self.minSeparateVoiceGapFrames { hadQuietGapSinceSpeaker = true }
+    } else {
+      soundRun += 1
+      if soundRun > Self.click || quietRun == 0 {
+        if quietRun > 0 { pausesEnded += 1 }
+        quietRun = 0
+        clausePauseTriggered = false
+        finalOpportunityTriggered = false
+        endRequested = false
+      }
+    }
+    // Only sustained sound (longer than a key click) updates the speaker's peak level.
+    let recentPeak = recent.suffix(3).reduce(0, +) / Float(min(3, recent.count))
+    if soundRun > Self.click || voice <= -89 {
+      voice = max(voice - 0.02, recentPeak)
+    } else {
+      voice -= 0.02
+    }
+    let isSpeakerLoud = loudness >= voice - 8 && (recent.count < 15 || loudness > floor + 4)
+    if isSpeakerLoud {
+      speakerRun += 1
+      if speakerRun > Self.click {
+        framesSinceSpeaker = 0
+        hadQuietGapSinceSpeaker = false
+        quieterVoiceResumedAfterGap = false
+        lastSpeakerSampleCount = speech.count
+      } else {
+        framesSinceSpeaker += 1
+      }
+    } else {
+      speakerRun = 0
+      framesSinceSpeaker += 1
+      if hadQuietGapSinceSpeaker && !wasQuiet && soundRun > Self.click {
+        quieterVoiceResumedAfterGap = true
+      }
+    }
+    // Short speech has no quiet moment in it, so it is compared with the room before it.
+    let roomLevel = knowsRoom ? min(floor, noise) : floor
+    if loudness > roomLevel + 8 { voicedFrames += 1 }
+    // Something steady that never stood out is a fan, not a person. It must not hold the phrase open.
+    steadyRun = voice - floor < 6 ? steadyRun + 1 : 0
+    if steadyRun >= (knowsRoom ? Self.steadyInKnownRoom : Self.steady), !mustEnd {
+      noise = min(-25, sorted[sorted.count / 2])
+      return drop()
     }
 
     let isLong = speech.count >= Self.longest * Self.frame
     let requestedStopEnd = endRequested && quietRun > 0
-    let shouldEnd = requestedStopEnd || quietRun >= effectiveEndQuietFrames || isLong
+    let shouldEnd = mustEnd || requestedStopEnd || quietRun >= effectiveEndQuietFrames || isLong
     if shouldEnd {
-      let phrase = speech
-      let wasSpeech = loudTotal >= 10
-      // What stayed loud for 30 s is the room, not a person.
-      if isLong { noise = min(-25, loudness) }
+      let speakerEndedLongAgo =
+        Double(framesSinceSpeaker) * Self.frameDurationSeconds > Self.speakerMemorySeconds
+      // Only trim trailing audio when a quieter voice actually resumed after a real room-level gap.
+      // Never trim a soft ending followed by plain silence or a fading sentence.
+      let phrase: [Float]
+      if speakerEndedLongAgo, quieterVoiceResumedAfterGap, lastSpeakerSampleCount > 0 {
+        phrase = Array(speech.prefix(min(speech.count, lastSpeakerSampleCount + Self.speakerTailSamples)))
+      } else {
+        phrase = speech
+      }
+      // Sensitive-only bursts never go to Whisper (they only fed LiveWords for low-volume "stop").
+      let wasSpeech = !startedSensitively && (loudTotal >= 10 || normalLoudTotal >= 10)
+      lastPhraseLoudnessDB = wasSpeech ? Self.speakerLoudness(of: phrase) : -90
+      lastPhraseVoicedSeconds = wasSpeech ? voicedSeconds : 0
+      lastPhraseAboveRoomDB = wasSpeech ? max(0, lastPhraseLoudnessDB - roomLevel) : 0
+      // What stayed loud for 30 s is the room, not a person. Only learn the room from actual
+      // quiet between words so a short uninterrupted phrase never raises `noise` to voice level.
+      if isLong {
+        noise = min(-25, loudness)
+      } else if quietRun > 0, floor <= voice - 10 {
+        noise = min(-25, max(noise, floor + 2))
+      }
+      forgetVoice()
       isSpeaking = false
       speech = []
       loudRun = 0
@@ -433,8 +696,28 @@ public struct SpeechSegmenter: Sendable {
     return []
   }
 
+  private mutating func drop() -> [Event] {
+    isSpeaking = false
+    // Whoever begins to speak right now is not cut off.
+    before = stride(from: max(0, speech.count - Self.runUp * Self.frame), to: speech.count, by: Self.frame)
+      .map { Array(speech[$0..<min($0 + Self.frame, speech.count)]) }
+    speech = []
+    loudRun = 0
+    loudTotal = 0
+    quietRun = 0
+    forgetVoice()
+    utteranceID = nil
+    partialRevision = 0
+    samplesSinceLastPartial = 0
+    clausePauseTriggered = false
+    finalOpportunityTriggered = false
+    endRequested = false
+    speakingFrames = 0
+    return [.dropped]
+  }
+
   private mutating func maybeEmitPartial() -> SpeechPartialAudio? {
-    guard partialConfig.enabled, isSpeaking, let utteranceID else { return nil }
+    guard partialConfig.enabled, isSpeaking, !startedSensitively, let utteranceID else { return nil }
     // Require enough real loud frames so room hum doesn't trigger partial decodes.
     guard loudTotal >= 8 else { return nil }
     let minSpeechSamples = Int((partialConfig.minSpeechSeconds * Double(Self.sampleRate)).rounded())
@@ -709,11 +992,53 @@ public enum SpokenRequest: Equatable, Sendable {
     ].contains(said)
   }
 
-  public static func isTakenBack(_ text: String) -> Bool {
-    let words = text.lowercased().split { !$0.isLetter }.joined(separator: " ")
-    return ["cancel", "cancel that", "never mind", "nevermind", "forget it"].contains {
-      words == $0 || words.hasSuffix(" " + $0)
+  /// The "stop" said right after `before`, when `text` is all of it written down again:
+  /// "Compare train tickets. Stop." after "Compare train tickets" gives "Stop".
+  public static func stopSaid(in text: String, after before: String) -> String? {
+    let words = { (text: Substring) in
+      text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
+    let kept = words(before[...])
+    guard !kept.isEmpty else { return nil }
+    let sentences = text.split { ".!?…\n".contains($0) }
+    var said: [String] = []
+    for sentence in sentences {
+      if said == kept {
+        let next = sentence.trimmingCharacters(in: .whitespaces)
+        // Only by itself: "I told him to forget it" and "never forget it" are part of the request.
+        let company: Set<String> = [
+          "no", "nope", "wait", "hey", "ok", "okay", "um", "uh", "oh", "please", "well", "so", "just",
+          "actually",
+        ]
+        let core = words(sentence).filter { !company.contains($0) }.joined(separator: " ")
+        let isTakeBack = ["cancel", "cancel that", "never mind", "nevermind", "forget it"].contains(core)
+        return isStopCommand(next) || isTakeBack ? next : nil
+      }
+      said += words(sentence)
+      guard said.count <= kept.count else { return nil }
+    }
+    return nil
+  }
+
+  public static func isTakenBack(_ text: String) -> Bool {
+    let words = text.lowercased().split { !$0.isLetter }.map(String.init)
+    guard !words.isEmpty else { return false }
+    let phrase = words.joined(separator: " ")
+    // Unambiguous take-backs may follow a partial request ("Open Brave. Never mind.").
+    // "Never forget it" and "don't cancel that" say the opposite. When in doubt it is called off:
+    // "send it to… never mind".
+    for takeBack in ["cancel that", "never mind", "nevermind", "forget it"] {
+      if phrase == takeBack { return true }
+      guard phrase.hasSuffix(" " + takeBack) else { continue }
+      let before = words.dropLast(takeBack.split(separator: " ").count).last ?? ""
+      if !["never", "not", "t", "dont"].contains(before) { return true }
+    }
+    // Bare "cancel" counts only standalone or after brief fillers ("wait cancel", "no cancel"),
+    // never at the end of an arbitrary sentence ("...then I told him to cancel").
+    let fillers: Set<String> = [
+      "no", "nope", "wait", "hey", "ok", "okay", "um", "uh", "oh", "please", "well", "so", "just",
+    ]
+    return words.last == "cancel" && words.dropLast().allSatisfy { fillers.contains($0) }
   }
 }
 
@@ -1078,6 +1403,9 @@ public enum SpeechClauseSafetyClassifier {
       if !isFinal {
         return .incomplete(reason: "Waiting for possible continuation.")
       }
+      if isCompleteIndirectQuestion(tokens: tokens) {
+        return .safe
+      }
       if let last = tokens.last, hardDanglingEndings.contains(last) {
         return .incomplete(reason: "Phrase ended on an incomplete word '\(last)'.")
       }
@@ -1085,6 +1413,18 @@ public enum SpeechClauseSafetyClassifier {
     case .complete:
       return .safe
     }
+  }
+
+  private static let indirectQuestionWords: Set<String> = [
+    "what", "who", "where", "when", "why", "how", "which",
+  ]
+
+  /// Recognizes complete embedded wh-questions ending in a copula ("tell me what 7 times 9 is").
+  private static func isCompleteIndirectQuestion(tokens: [String]) -> Bool {
+    guard let last = tokens.last, ["is", "are", "was", "were"].contains(last),
+      let whIndex = tokens.dropLast().lastIndex(where: { indirectQuestionWords.contains($0) })
+    else { return false }
+    return tokens.count - 1 - whIndex >= 2
   }
 
   static func unresolvedCorrectionEnding(in tokens: [String]) -> String? {
@@ -2443,6 +2783,8 @@ public struct SpeechJoinedAudioBuffer: Sendable {
   public private(set) var text: String = ""
   /// True once old audio was dropped to respect `maxSamples`.
   public private(set) var isTruncated = false
+  /// How loud the user was in the loudest part kept here.
+  public private(set) var loudnessDB: Float?
 
   public init(maxSamples: Int = SpeechJoinedAudioBuffer.defaultMaxSamples) {
     self.maxSamples = max(1, maxSamples)
@@ -2450,6 +2792,12 @@ public struct SpeechJoinedAudioBuffer: Sendable {
 
   public var durationSeconds: Double {
     Double(samples.count) / Double(SpeechSegmenter.sampleRate)
+  }
+
+  /// Non-mutating preview of `samples` with `audio` appended, respecting `maxSamples`.
+  public func previewAudio(_ audio: [Float]) -> [Float] {
+    var copy = self
+    return copy.appendAudio(audio)
   }
 
   /// Appends audio while keeping the newest `maxSamples`; returns the bounded rolling buffer.
@@ -2479,9 +2827,19 @@ public struct SpeechJoinedAudioBuffer: Sendable {
     text = transcript.keptText
   }
 
+  /// Keeps a part of the request: its audio, the text of everything so far, and how loud it was.
+  public mutating func keep(
+    _ audio: [Float], _ transcript: SpeechTranscriptReconciliation.JoinedTranscript, loudnessDB: Float?
+  ) {
+    appendAudio(audio)
+    record(transcript)
+    if let loudnessDB { self.loudnessDB = max(self.loudnessDB ?? loudnessDB, loudnessDB) }
+  }
+
   public mutating func reset() {
     samples = []
     text = ""
     isTruncated = false
+    loudnessDB = nil
   }
 }

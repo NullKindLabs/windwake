@@ -13,6 +13,8 @@ import Speech
     let text: String
     /// How far into the phrase the words reach.
     let heardSeconds: Double
+    /// Lowest per-word confidence reported by macOS (`transcriptionConfidence`), or nil if absent.
+    var minConfidence: Double? = nil
     /// The phrase is over and nothing more will come.
     let isLast: Bool
   }
@@ -36,6 +38,8 @@ import Speech
   var hasWords: Bool { current?.hasWords == true }
   /// The next phrase can be followed from its first word.
   var isReady: Bool { spare != nil }
+  /// Primary ISO language code of the active/warm live recognizer (e.g. `"en"`).
+  var languageCode: String? { current?.languageCode ?? spare?.languageCode }
 
   /// Gets the next phrase's recognizer ready, so that its first word is not late.
   func warm() {
@@ -101,6 +105,7 @@ import Speech
   // MARK: One phrase
 
   @MainActor private final class Session {
+    let languageCode: String
     private let analyzer: SpeechAnalyzer
     private let ears: Ears
     private let input: AsyncStream<AnalyzerInput>.Continuation
@@ -110,14 +115,18 @@ import Speech
     private var fed: Int64 = 0
     private var final = ""
     private var finalEnd = 0.0
+    private var finalMinConfidence: Double?
+    private var finalHasWords = false
     private var reader: Task<Void, Never>?
     private var isSettling = false
     private var isOver = false
 
     private init(
+      languageCode: String,
       analyzer: SpeechAnalyzer, ears: Ears,
       input: AsyncStream<AnalyzerInput>.Continuation, format: AVAudioFormat
     ) {
+      self.languageCode = languageCode
       self.analyzer = analyzer
       self.ears = ears
       self.input = input
@@ -137,18 +146,19 @@ import Speech
         }
       }
 
-      func read(_ take: @MainActor (_ text: String, _ end: CMTime, _ isFinal: Bool) -> Bool) async throws
-      {
+      func read(
+        _ take: @MainActor (_ text: AttributedString, _ end: CMTime, _ isFinal: Bool) -> Bool
+      ) async throws {
         switch self {
         case .dictation(let module):
           for try await result in module.results {
-            guard await take(String(result.text.characters), result.range.end, result.isFinal) else {
+            guard await take(result.text, result.range.end, result.isFinal) else {
               return
             }
           }
         case .transcription(let module):
           for try await result in module.results {
-            guard await take(String(result.text.characters), result.range.end, result.isFinal) else {
+            guard await take(result.text, result.range.end, result.isFinal) else {
               return
             }
           }
@@ -170,7 +180,8 @@ import Speech
             (.dictation(
               DictationTranscriber(
                 locale: known, contentHints: [.shortForm], transcriptionOptions: [],
-                reportingOptions: [.volatileResults, .frequentFinalization], attributeOptions: [])),
+                reportingOptions: [.volatileResults, .frequentFinalization],
+                attributeOptions: [.transcriptionConfidence])),
               known))
           break
         }
@@ -183,7 +194,8 @@ import Speech
             (.transcription(
               SpeechTranscriber(
                 locale: known, transcriptionOptions: [],
-                reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])), known))
+                reportingOptions: [.volatileResults, .fastResults],
+                attributeOptions: [.transcriptionConfidence])), known))
           break
         }
         return result
@@ -191,17 +203,19 @@ import Speech
     }
 
     /// One that is on this Mac already, else the first one, which macOS then fetches once from Apple.
-    private static func pick() async throws -> Ears? {
+    private static func pick() async throws -> (ears: Ears, locale: Locale)? {
       let all = await Ears.all()
       for (ears, locale) in all {
         // Only a reserved language counts as installed.
         if await !AssetInventory.reservedLocales.contains(where: { $0.identifier == locale.identifier }) {
           _ = try? await AssetInventory.reserve(locale: locale)
         }
-        if await AssetInventory.status(forModules: [ears.module]) == .installed { return ears }
+        if await AssetInventory.status(forModules: [ears.module]) == .installed {
+          return (ears, locale)
+        }
       }
-      guard let first = all.first?.ears,
-        let request = try await AssetInventory.assetInstallationRequest(supporting: [first.module])
+      guard let first = all.first,
+        let request = try await AssetInventory.assetInstallationRequest(supporting: [first.ears.module])
       else { return nil }
       try await request.downloadAndInstall()
       return first
@@ -209,21 +223,22 @@ import Speech
 
     static func make(vocabulary: [String]) async -> Session? {
       do {
-        guard let ears = try await pick(),
-          let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [ears.module]),
+        guard let picked = try await pick(),
+          let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [picked.ears.module]),
           format.sampleRate == Double(SpeechSegmenter.sampleRate), format.channelCount == 1,
           format.commonFormat == .pcmFormatInt16
         else { return nil }
         let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
         let analyzer = SpeechAnalyzer(
-          modules: [ears.module],
+          modules: [picked.ears.module],
           options: .init(priority: .userInitiated, modelRetention: .lingering))
         let context = AnalysisContext()
         context.contextualStrings[.general] = vocabulary
         try await analyzer.setContext(context)
         try await analyzer.prepareToAnalyze(in: format)
         try await analyzer.start(inputSequence: stream)
-        return Session(analyzer: analyzer, ears: ears, input: input, format: format)
+        let code = picked.locale.language.languageCode?.identifier.lowercased() ?? "en"
+        return Session(languageCode: code, analyzer: analyzer, ears: picked.ears, input: input, format: format)
       } catch {
         return nil
       }
@@ -239,24 +254,63 @@ import Speech
           return true
         }
         guard let self, !Task.isCancelled else { return }
-        tell(Update(utteranceID: id, text: self.final, heardSeconds: self.finalEnd, isLast: true))
+        tell(
+          Update(
+            utteranceID: id, text: self.final, heardSeconds: self.finalEnd,
+            minConfidence: self.finalMinConfidence, isLast: true))
       }
     }
 
+    /// Lowest per-word confidence across all alphanumeric runs. Returns `nil` if ANY word is
+    /// missing a confidence value so callers never treat unmeasured words as confident.
+    private static func lowestConfidence(in attributed: AttributedString) -> Double? {
+      var lowest: Double?
+      var sawWord = false
+      for run in attributed.runs {
+        let slice = attributed[run.range]
+        guard slice.characters.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+        sawWord = true
+        guard let value = run[AttributeScopes.SpeechAttributes.ConfidenceAttribute.self],
+          value.isFinite
+        else {
+          return nil
+        }
+        lowest = lowest.map { min($0, value) } ?? value
+      }
+      return sawWord ? lowest : nil
+    }
+
     private func take(
-      _ text: String, end: CMTime, isFinal: Bool, id: UUID, tell: @MainActor (Update) -> Void
+      _ attributed: AttributedString, end: CMTime, isFinal: Bool, id: UUID,
+      tell: @MainActor (Update) -> Void
     ) {
+      let text = String(attributed.characters)
       let seconds = end.isNumeric ? end.seconds : finalEnd
+      let pieceHasWords = text.contains(where: { $0.isLetter || $0.isNumber })
+      let pieceConfidence = Self.lowestConfidence(in: attributed)
+      // Once any non-empty piece has no confidence value, the whole transcript is unknown (nil);
+      // it must never inherit confidence from an earlier or later piece.
+      let wholeConfidence: Double? = {
+        guard pieceHasWords else { return finalMinConfidence }
+        guard finalHasWords else { return pieceConfidence }
+        guard let a = finalMinConfidence, let b = pieceConfidence else { return nil }
+        return min(a, b)
+      }()
       // A final piece replaces what was guessed for it; the next guess comes after it.
       let isApart = final.isEmpty || final.last?.isWhitespace == true || text.first?.isWhitespace == true
       let whole = final + (isApart ? "" : " ") + text
       if isFinal {
         final = whole
         finalEnd = max(finalEnd, seconds)
+        finalMinConfidence = wholeConfidence
+        finalHasWords = finalHasWords || pieceHasWords
       }
       guard whole.contains(where: \.isLetter) else { return }
       hasWords = true
-      tell(Update(utteranceID: id, text: whole, heardSeconds: seconds, isLast: false))
+      tell(
+        Update(
+          utteranceID: id, text: whole, heardSeconds: seconds,
+          minConfidence: wholeConfidence, isLast: false))
     }
 
     func feed(_ samples: [Float]) {

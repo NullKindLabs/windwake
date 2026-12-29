@@ -48,6 +48,8 @@ public struct SpokenNames: Sendable {
   let browsers: [String: String]
   let places: [String: KnownPlace]
   let sites: SiteBook
+  /// What names begin with, for those of more than one word.
+  let beginnings: Set<String>
 
   public init(
     apps: [String], browsers: Set<String> = [], sites: SiteBook = SiteBook(), region: String? = nil
@@ -69,6 +71,12 @@ public struct SpokenNames: Sendable {
     for place in KnownPlace.all(region: region) { for name in place.spoken { places[name] = place } }
     self.places = places
     self.sites = sites
+    var beginnings: Set<String> = []
+    for name in Array(self.apps.keys) + Array(places.keys) {
+      let words = name.split(separator: " ")
+      for count in 1..<max(1, words.count) { beginnings.insert(words.prefix(count).joined(separator: " ")) }
+    }
+    self.beginnings = beginnings
   }
 
   /// Words for a speech recognizer to expect.
@@ -113,6 +121,14 @@ public struct SpokenSteps: Equatable, Sendable {
     public let step: SpokenStep
     /// The words after it belong to something else, so it cannot change any more.
     public let isClosed: Bool
+    /// The whole name of an app was said, and no other name goes on from there: "open Brave Browser".
+    public let isCertain: Bool
+    /// Another known name begins with these words: "Visual Studio", "Google".
+    public let mayGrow: Bool
+
+    init(step: SpokenStep, isClosed: Bool, isCertain: Bool = false, mayGrow: Bool = false) {
+      (self.step, self.isClosed, self.isCertain, self.mayGrow) = (step, isClosed, isCertain, mayGrow)
+    }
   }
   public private(set) var items: [Item] = []
   /// Everything from the first part that is no such step.
@@ -124,7 +140,7 @@ public struct SpokenSteps: Equatable, Sendable {
   public private(set) var scene: SpokenScene
 
   public init(_ text: String, names: SpokenNames, scene: SpokenScene = SpokenScene()) {
-    self.init(Self.tokens(text), names: names, scene: scene, lastWasOpen: false)
+    self.init(Self.strippingEchoFragment(Self.tokens(text)), names: names, scene: scene, lastWasOpen: false)
   }
 
   private init(_ words: [Token], names: SpokenNames, scene: SpokenScene, lastWasOpen: Bool) {
@@ -159,6 +175,27 @@ public struct SpokenSteps: Equatable, Sendable {
     return steps.items.isEmpty || steps.rest != nil || steps.isOpenEnded ? nil : steps
   }
 
+  /// Steps that appeared before a revision marker ("no", "actually") so a live update that later
+  /// drops the correction word cannot resurrect and execute them.
+  public static func beforeRevision(
+    _ text: String, names: SpokenNames, scene: SpokenScene = SpokenScene()
+  ) -> [SpokenStep] {
+    let words = tokens(text)
+    var collected: [SpokenStep] = []
+    var start = 0
+    while let mark = firstRevision(in: Array(words[start...])) {
+      guard !mark.isRefusal else { return collected }
+      let prefix = Array(words[start..<(start + mark.start)])
+      if !prefix.isEmpty {
+        collected.append(
+          contentsOf: SpokenSteps(prefix, names: names, scene: scene, lastWasOpen: start > 0)
+            .items.map(\.step))
+      }
+      start += mark.end
+    }
+    return collected
+  }
+
   /// The items of a finished sentence that were not done yet. Each thing done counts once, so what
   /// is asked for twice is done twice.
   public static func remaining(_ items: [Item], done: [SpokenStep]) -> [SpokenStep] {
@@ -172,6 +209,144 @@ public struct SpokenSteps: Equatable, Sendable {
       }
     }
     return result
+  }
+
+  /// Outcome when comparing a late final transcript against local steps already executed.
+  public enum LateFinalOutcome: Equatable, Sendable {
+    /// Same command or likely mishearing of what already ran: do nothing.
+    case ignore
+    /// Executed prefix plus genuine new work: run only the remaining steps/rest.
+    case continueWith(remaining: [SpokenStep], rest: String?)
+    /// Different target than what already ran: do NOT run automatically, ask with "Do it".
+    case confirmConflict(newText: String, prompt: String)
+  }
+
+  /// Compares a late final transcript with local steps already executed in the same utterance,
+  /// matching ordered steps from the executed prefix first.
+  public static func compareLateFinal(
+    turnWasClear: Bool,
+    turnIsWhole: Bool,
+    done: [SpokenStep],
+    finalSteps: SpokenSteps,
+    finalText: String
+  ) -> LateFinalOutcome {
+    guard !done.isEmpty else {
+      return .continueWith(remaining: finalSteps.items.map(\.step), rest: finalSteps.rest)
+    }
+    let finalOnly = finalSteps.items.map(\.step)
+    var prefix = 0
+    while prefix < done.count, prefix < finalOnly.count, done[prefix].isSame(as: finalOnly[prefix]) {
+      prefix += 1
+    }
+    // Executed prefix matched in full: ignore if exact same, otherwise run only the continuation
+    // (even when the live turn had been marked clear and whole).
+    if prefix == done.count {
+      let restSteps = Array(finalOnly[prefix...])
+      if restSteps.isEmpty && finalSteps.rest == nil && !finalSteps.isOpenEnded {
+        return .ignore
+      }
+      return .continueWith(remaining: restSteps, rest: finalSteps.rest)
+    }
+    // First conflicting step holds for confirmation, even when there is a rest or a shared later step.
+    if prefix < finalOnly.count {
+      let didText = done.dropFirst(prefix).map(shortDescription).joined(separator: ", ")
+      let meantText = finalOnly.dropFirst(prefix).map(shortDescription).joined(separator: ", ")
+      return .confirmConflict(
+        newText: finalText,
+        prompt: "Opened \(didText). Did you mean \(meantText)?"
+      )
+    }
+    // Fewer parsed steps than executed: ignore ONLY a genuine mishearing of the same short
+    // command (never swallow a final that carries real extra work such as "and tell me..." or
+    // "delete all files").
+    if prefix == 0 && finalOnly.isEmpty && finalSteps.rest != nil && !finalSteps.isOpenEnded {
+      if isLikelyMishearing(finalText, of: done)
+        || (turnWasClear && turnIsWhole && isSameShortCommandMishearing(finalText, of: done))
+      {
+        return .ignore
+      }
+    }
+    if turnWasClear && turnIsWhole && !finalSteps.isOpenEnded && isLikelyMishearing(finalText, of: done) {
+      return .ignore
+    }
+    if finalSteps.rest != nil {
+      return .continueWith(remaining: [], rest: finalSteps.rest)
+    }
+    return .ignore
+  }
+
+  /// True when a non-parsed final text is the same short opening command with a misheard target
+  /// (e.g. "Open nose" / "Open North" for `open("Notes")`), with no continuation clause.
+  private static func isSameShortCommandMishearing(_ finalText: String, of done: [SpokenStep]) -> Bool {
+    guard done.count == 1, case .open = done[0] else { return false }
+    let words = finalText.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    guard words.count >= 2, words.count <= 4,
+      ["open", "launch", "start"].contains(words[0])
+    else { return false }
+    let extras: Set<String> = [
+      "and", "then", "also", "check", "tell", "find", "search", "send", "delete", "remove",
+      "create", "write", "draft", "run", "close", "quit", "go", "visit",
+    ]
+    return !words.dropFirst().contains(where: { extras.contains($0) })
+  }
+
+  private static func shortDescription(_ step: SpokenStep) -> String {
+    switch step {
+    case .open(let app): return app
+    case .visit(let name, _, _): return name
+    case .search(let query, let place, _, _):
+      return place.map { "\($0) search for \(query)" } ?? "search for \(query)"
+    }
+  }
+
+  /// Drops a trailing noise fragment that is a strict prefix of the word right before it
+  /// (for example "Open Brave Browser bro"), while keeping short real words such as "no".
+  static func strippingEchoFragment(_ words: [Token]) -> [Token] {
+    guard words.count >= 2 else { return words }
+    let last = words[words.count - 1].key
+    let prev = words[words.count - 2].key
+    let keep: Set<String> = ["no", "on", "in", "to", "or", "is", "it", "at", "by", "of", "up", "go", "me", "my", "we", "us", "an", "as", "do"]
+    guard last.count >= 2, last.count < prev.count, prev.hasPrefix(last), !keep.contains(last)
+    else { return words }
+    return Array(words.dropLast())
+  }
+
+  /// True when `finalText` looks like a mishearing of the already-done local steps rather than a
+  /// new request (no continuation connector, similar length, shared verb/word likeness).
+  static func isLikelyMishearing(_ finalText: String, of done: [SpokenStep]) -> Bool {
+    let words = tokens(finalText).map(\.key)
+    guard !words.isEmpty else { return true }
+    let connectors: Set<String> = ["and", "then", "also", "plus", "next"]
+    if words.contains(where: connectors.contains) { return false }
+    let doneWords: [String] = done.flatMap { step -> [String] in
+      switch step {
+      case .open(let app): return ["open"] + SpokenNames.key(app).split(separator: " ").map(String.init)
+      case .visit(let name, _, _): return ["go", "to"] + SpokenNames.key(name).split(separator: " ").map(String.init)
+      case .search(let query, _, _, _): return ["search"] + AgentPolicy.words(query)
+      }
+    }
+    guard !doneWords.isEmpty, words.count <= doneWords.count + 1 else { return false }
+    let verbMatches: Bool = {
+      let openVerbs: Set<String> = ["open", "launch", "start", "switch"]
+      let goVerbs: Set<String> = ["go", "open", "visit", "navigate"]
+      let searchVerbs: Set<String> = ["search", "find", "google", "look"]
+      guard let first = done.first, let w = words.first else { return false }
+      switch first {
+      case .open: return openVerbs.contains(w)
+      case .visit: return goVerbs.contains(w)
+      case .search: return searchVerbs.contains(w)
+      }
+    }()
+    guard verbMatches else { return false }
+    let nameDone = doneWords.dropFirst()
+    let nameFinal = words.dropFirst()
+    if !nameDone.isEmpty, !nameFinal.isEmpty {
+      let shared = nameDone.filter { target in
+        nameFinal.contains { SiteBook.likeness(target, $0) >= 0.7 }
+      }.count
+      if Double(shared) / Double(nameDone.count) >= 0.5 { return true }
+    }
+    return SiteBook.likeness(words.joined(separator: " "), doneWords.joined(separator: " ")) >= 0.65
   }
 
   // MARK: Words
@@ -199,7 +374,7 @@ public struct SpokenSteps: Equatable, Sendable {
     words.map(\.raw).joined(separator: " ")
   }
 
-  private static func firstRevision(in words: [Token]) -> (end: Int, isRefusal: Bool)? {
+  private static func firstRevision(in words: [Token]) -> (start: Int, end: Int, isRefusal: Bool)? {
     let single: Set<String> = [
       "no", "nope", "wait", "actually", "instead", "sorry", "rather", "oops",
     ]
@@ -211,10 +386,12 @@ public struct SpokenSteps: Equatable, Sendable {
       ["forget", "it"], ["hold", "on"],
     ]
     for (index, word) in words.enumerated() {
-      if refusals.contains(word.key) { return (index + 1, true) }
-      if single.contains(word.key) { return (index + 1, false) }
+      if refusals.contains(word.key) { return (index, index + 1, true) }
+      if single.contains(word.key) { return (index, index + 1, false) }
       for phrase in phrases where words[index...].prefix(phrase.count).map(\.key) == phrase {
-        return (index + phrase.count, phrase == ["forget", "it"] || phrase == ["forget", "that"])
+        return (
+          index, index + phrase.count, phrase == ["forget", "it"] || phrase == ["forget", "that"]
+        )
       }
     }
     return nil
@@ -387,7 +564,14 @@ private struct Reader {
       }
       guard let step else { continue }
       guard isBoundary(end) else { continue }
-      return add(step, end: end)
+      let key = SpokenNames.key(name)
+      let mayGrow = names.beginnings.contains(key)
+      let isOpenStep: Bool
+      if case .open = step { isOpenStep = true } else { isOpenStep = false }
+      // One word is often the start of something else: "open Notes from yesterday".
+      // `isCertain` is strictly only for `.open` steps, never for site visits or searches.
+      let isWhole = isOpenStep && length > 1 && asApp.map(SpokenNames.key) == key && !mayGrow
+      return add(step, end: end, isCertain: isWhole && !isBare, mayGrow: mayGrow)
     }
     guard !isBare else { return false }
     // The user's own sites: "my CI dashboard".
@@ -402,8 +586,11 @@ private struct Reader {
     return add(.visit(name: site.title, url: site.url, browser: scene.browser), end: end)
   }
 
-  private mutating func add(_ step: SpokenStep, end: Int) -> Bool {
-    items.append(.init(step: step, isClosed: end < words.count))
+  private mutating func add(
+    _ step: SpokenStep, end: Int, isCertain: Bool = false, mayGrow: Bool = false
+  ) -> Bool {
+    items.append(
+      .init(step: step, isClosed: end < words.count, isCertain: isCertain, mayGrow: mayGrow))
     lastWasOpen = true
     switch step {
     case .open(let app):

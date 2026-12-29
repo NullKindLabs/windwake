@@ -5,6 +5,9 @@ import SwiftUI
   static func main() {
     // What a coding agent starts is no app: no window, no keychain and next to no memory.
     if CommandLine.arguments.dropFirst().first == "--mcp" { AgentBridge.run() }
+    #if DEBUG
+      if HomeSmoke.isUnseen { return HomeSmoke.runUnseen() }
+    #endif
     Openfall.main()
   }
 }
@@ -30,6 +33,7 @@ struct Openfall: App {
             await WebSmoke.runIfAsked()
             await EarlySmoke.runIfAsked()
             await DoorSmoke.runIfAsked()
+            await VoiceOrderSmoke.runIfAsked()
             await LiveSmoke.runIfAsked()
             AgentPointer.savePictureIfAsked()
             Marks.savePictureIfAsked()
