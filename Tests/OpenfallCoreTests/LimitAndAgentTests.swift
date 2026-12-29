@@ -106,13 +106,23 @@ private final class LimitedBrain: AgentBrain, @unchecked Sendable {
     spending.setLimit(0.01, plansCount: false)
     spending.begin(with: nil) { _ in }
     let one = selection("gpt-6-sol")
+    // Counted and not timed: a busy machine may sleep longer than it was asked to.
+    actor Order {
+      var steps: [String] = []
+      func add(_ step: String) { steps.append(step) }
+    }
+    let order = Order()
     let first = Task { try await spending.metered(one, sent: 400) { @Sendable () async throws -> (Int, TokenUse?) in
-      try await Task.sleep(for: .milliseconds(80)); return (1, TokenUse(input: 1, output: 0)) } }
-    try await Task.sleep(for: .milliseconds(20))
+      await order.add("first sent")
+      try await Task.sleep(for: .milliseconds(80))
+      await order.add("first done")
+      return (1, TokenUse(input: 1, output: 0)) } }
+    while await order.steps.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
     // Whether there is enough for the second is known once the first is done.
-    let began = ContinuousClock.now
-    _ = try await spending.metered(one, sent: 400) { @Sendable in (2, TokenUse(input: 1, output: 0)) }
-    expect(ContinuousClock.now - began >= .milliseconds(40), "the second waits for the first")
+    _ = try await spending.metered(one, sent: 400) { @Sendable () async throws -> (Int, TokenUse?) in
+      await order.add("second sent"); return (2, TokenUse(input: 1, output: 0)) }
+    let steps = await order.steps
+    expect(steps == ["first sent", "first done", "second sent"], "the second waits for the first")
     _ = try await first.value
     // One that alone is more than what is left is not sent.
     spending.setLimit(0.001, plansCount: false)
