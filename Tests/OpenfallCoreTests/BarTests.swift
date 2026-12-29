@@ -82,6 +82,8 @@ struct BarTests {
     expect(SpokenRequest.isTakenBack("Open Brave. Never mind."))
     expect(!SpokenRequest.isTakenBack("Cancel my subscription"))
     expect(SpokenRequest.isTakenBack("Send it to, never mind"))
+    expect(SpokenRequest.isTakenBack("Search for AT&T. Never mind."))
+    expect(SpokenRequest.isTakenBack("I can't. Forget it."))
     expect(!SpokenRequest.isTakenBack("Translate this into French. Never forget it."))
     expect(!SpokenRequest.isTakenBack("Close the tab but don't cancel that"))
   }

@@ -1026,12 +1026,13 @@ public enum SpokenRequest: Equatable, Sendable {
     let phrase = words.joined(separator: " ")
     // Unambiguous take-backs may follow a partial request ("Open Brave. Never mind.").
     // "Never forget it" and "don't cancel that" say the opposite. When in doubt it is called off:
-    // "send it to… never mind".
-    for takeBack in ["cancel that", "never mind", "nevermind", "forget it"] {
-      if phrase == takeBack { return true }
-      guard phrase.hasSuffix(" " + takeBack) else { continue }
-      let before = words.dropLast(takeBack.split(separator: " ").count).last ?? ""
-      if !["never", "not", "t", "dont"].contains(before) { return true }
+    // "send it to… never mind", "search for AT&T. Forget it."
+    let opposite = /(^|\s)(never|not|\w+n['’]t|dont|cant|wont|didnt)\s+(forget it|cancel that)\W*$/
+    if text.lowercased().contains(opposite) { return false }
+    if ["cancel that", "never mind", "nevermind", "forget it"].contains(where: {
+      phrase == $0 || phrase.hasSuffix(" " + $0)
+    }) {
+      return true
     }
     // Bare "cancel" counts only standalone or after brief fillers ("wait cancel", "no cancel"),
     // never at the end of an arbitrary sentence ("...then I told him to cancel").
