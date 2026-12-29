@@ -659,7 +659,6 @@ import Foundation
       "voiceDirectiveHostState",
       "snapshot?.pendingConfirmationID != nil",
       "snapshot?.pendingQuestionID != nil",
-      "snapshot?.pendingVisualConsentID != nil",
       "isPaused: snapshot?.isPaused == true",
       "executeLocalVoiceControl(",
       "pauseAgent",

@@ -124,6 +124,13 @@ for label, text in (("scripts/build-app.sh", build_app), ("scripts/build-dmg.sh"
         fail(f"{label}: missing preserved CFBundleIdentifier app.openfall.desktop")
     if "NSScreenCaptureUsageDescription" not in text:
         fail(f"{label}: must declare/verify NSScreenCaptureUsageDescription for opt-in ScreenCaptureKit modes")
+    for usage_key in (
+        "NSRemindersFullAccessUsageDescription",
+        "NSCalendarsFullAccessUsageDescription",
+        "NSAppleEventsUsageDescription",
+    ):
+        if usage_key not in text:
+            fail(f"{label}: must declare/verify {usage_key} for direct macOS tools")
 
 if "Openfall Local Signing" not in build_app:
     fail("scripts/build-app.sh: missing preserved local signing identity 'Openfall Local Signing'")

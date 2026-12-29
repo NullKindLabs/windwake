@@ -1,5 +1,45 @@
 import Foundation
 
+/// Expected arrival state checked before a planned step following a later `open`/`url`/`search` may act.
+public struct StepExpectation: Equatable, Sendable {
+  public let app: String?
+  public let host: String?
+  public let control: String?
+
+  public init(app: String? = nil, host: String? = nil, control: String? = nil) {
+    let clean: (String?) -> String? = { raw in
+      let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return trimmed.isEmpty ? nil : trimmed
+    }
+    self.app = clean(app)
+    self.host = clean(host)
+    self.control = clean(control)
+  }
+
+  /// A control alone says nothing about where the task has arrived.
+  public var isEmpty: Bool { app == nil && host == nil }
+
+  func matchesArrival(on screen: ScreenState) -> Bool {
+    if let app, screen.app.lowercased() != app.lowercased() {
+      return false
+    }
+    if let host {
+      // The address itself; a title can say anything.
+      let wanted = host.lowercased()
+      guard let here = screen.host?.lowercased(), here == wanted || here.hasSuffix("." + wanted) || here == "www." + wanted
+      else { return false }
+    }
+    if let control {
+      let found = screen.named(control, kind: nil, forTyping: false, isLoose: false)
+      if case .one = found {
+        return true
+      }
+      return screen.line(named: control) != nil
+    }
+    return true
+  }
+}
+
 /// A step for something that is not on screen yet, such as an entry of a menu that the step before
 /// it opens. It goes by name, and is looked up when its turn comes.
 public struct LaterStep: Equatable, Sendable {
@@ -12,10 +52,18 @@ public struct LaterStep: Equatable, Sendable {
   public let name: String
   /// Only settles which one is meant when several have the name.
   public let kind: ScreenControl.Kind?
-  public init(_ act: Act, name: String, kind: ScreenControl.Kind? = nil) {
+  /// Optional arrival check required when this step follows a later `open`/`url`/`search`.
+  public let expect: StepExpectation?
+  public init(
+    _ act: Act,
+    name: String,
+    kind: ScreenControl.Kind? = nil,
+    expect: StepExpectation? = nil
+  ) {
     self.act = act
     self.name = name
     self.kind = kind
+    self.expect = expect
   }
   var summary: String {
     let name = "“\(ScreenState.clean(name, 60))”"
@@ -101,7 +149,11 @@ enum PlanAhead {
   static func resolve(_ planned: PlannedStep, on screen: ScreenState, isTaught: Bool = false) -> Found {
     let isSeen = isTaught || screen.hasSameControls(as: planned.shown)
     switch planned.item {
-    case .later(let step): return find(step, on: screen, isSeen: isSeen, isTaught: isTaught)
+    case .later(let step):
+      if let expect = step.expect, !expect.matchesArrival(on: screen) {
+        return .missing
+      }
+      return find(step, on: screen, isSeen: isSeen, isTaught: isTaught)
     case .now(let step):
       if isSeen { return .step(step) }
       return carry(step, from: planned.shown, to: screen)
@@ -263,9 +315,9 @@ enum PlanAhead {
     let hasTrouble = new.contains { texts[$0].plain.count < 40 && !troubles.isDisjoint(with: texts[$0].plain) }
     guard !hasTrouble else { return false }
     let sends = AgentPolicy.wantsToSend(in: goal)
-    let title = Told(now.window)
+    let title = Told(now.window), oldTitle = Told(before.window)
     // "Inbox (13)" after "Inbox (12)" is the same page.
-    let isNewTitle = title.withoutNumbers != Told(before.window).withoutNumbers
+    let isNewTitle = title.withoutNumbers != oldTitle.withoutNumbers
     let shown = now.lines.indices.filter { index in
       if now.hidden.contains(index) || now.browserLines.contains(index) && !new.contains(index) { return false }
       guard case .control(let control) = now.lines[index] else { return true }
@@ -281,7 +333,8 @@ enum PlanAhead {
       var spots: [[Int: Bool]] = []
       var isNew = false
       for piece in pieces {
-        if isNewTitle, title.tells(piece) {
+        // "Page 2" after "Page 1" is one when the number was expected.
+        if isNewTitle || !sends && piece.hasNumber && !oldTitle.tells(piece), title.tells(piece) {
           isNew = true
           continue
         }

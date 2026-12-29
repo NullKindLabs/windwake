@@ -38,6 +38,8 @@ public struct Approvals: Equatable, Sendable {
   public var serious: Bool
   /// What the user has allowed for good, or for the running task.
   public var standing: Set<StandingApproval>
+  /// Nobody looks at the page: read, search and follow links. Whatever does more is left to the screen.
+  public var onlyReads = false
   public init(
     everyday: Bool = false, serious: Bool = true, standing: Set<StandingApproval> = []
   ) {
@@ -179,7 +181,21 @@ extension AgentPolicy {
   /// `judge`, with the questions the user switched off left out. What is off limits stays so.
   public static func decide(
     _ step: AgentStep, on screen: ScreenState, goal: String, granted: Set<String>,
-    known: [KnownSite] = [], approvals: Approvals, elsewhere: [String] = [], carried: Int = 0
+    known: [KnownSite] = [], approvals: Approvals, elsewhere: [String] = [], carried: Int = 0, said: [String] = []
+  ) -> Verdict {
+    let verdict = decided(
+      step, on: screen, goal: goal, granted: granted, known: known, approvals: approvals, elsewhere: elsewhere, carried: carried)
+    if case .refuse = verdict { return verdict }
+    // Typing into an app that is not part of the task yet has its own question first.
+    if case .type = step, case .confirm = verdict { return verdict }
+    if let text = searched(step, on: screen), ([goal] + said).contains(where: { JobPlanValidator.givesAway(text, in: $0) }) {
+      return .confirm("This search has words in it that you said beside a password or a code.")
+    }
+    return verdict
+  }
+  private static func decided(
+    _ step: AgentStep, on screen: ScreenState, goal: String, granted: Set<String>,
+    known: [KnownSite], approvals: Approvals, elsewhere: [String], carried: Int
   ) -> Verdict {
     guard !approvals.everyday else {
       return judge(step, on: screen, goal: goal, granted: granted, known: known)
@@ -187,6 +203,7 @@ extension AgentPolicy {
     let verdict = judge(
       step, on: screen, goal: goal, granted: granted.union([screen.app]), known: known)
     if case .refuse = verdict { return verdict }
+    if approvals.onlyReads, doesMore(step, on: screen) { return .confirm("This is not done out of sight.") }
     switch step {
     case .url(let url):
       // Text from a page could leave the Mac inside an address, so nobody asks: it is not opened.
@@ -208,6 +225,19 @@ extension AgentPolicy {
       return .confirm(serious.reason)
     }
     return .allow
+  }
+
+  /// What a step hands to a search engine or puts into an address.
+  static func searched(_ step: AgentStep, on screen: ScreenState) -> String? {
+    switch step {
+    case .search(let query): query
+    case .url(let url):
+      [url.path(percentEncoded: false), url.query(percentEncoded: false) ?? ""].joined(separator: " ")
+        .replacing(/[+\-_\/=&]/, with: " ")
+    // Many suggest something at every letter, so it does not matter whether Return follows.
+    case .type(let id, let text, _): screen.control(id).flatMap { $0.isSearch || $0.isAddressBar || words($0.label).contains("search") ? text : nil }
+    default: nil
+    }
   }
 
   private static let everyday: Set<String> = [
@@ -360,6 +390,84 @@ extension AgentPolicy {
       goal: goal)
     // "Submit" beside a search field only searches; paying there is paying.
     return field.isSearch && found?.kind != .paying ? nil : found
+  }
+
+  private static func doesMore(_ step: AgentStep, on screen: ScreenState) -> Bool {
+    // The notice that stands before many pages may be answered; nobody is signed in there.
+    // It is the notice when what stands around the button speaks of it, not a link at the end of the page.
+    func isNotice(_ label: String, _ id: Int?) -> Bool {
+      let cookies = /\b(cookies?|consent|datenschutz\w*|kekse|galletas)\b/.ignoresCase()
+      if label.contains(cookies) { return true }
+      return screen.lines.indices.contains { index in
+        guard case .control(let control) = screen.lines[index], id.map({ $0 == control.id }) ?? (control.label == label) else { return false }
+        return screen.lines[max(0, index - 5)..<min(screen.lines.count, index + 6)].contains {
+          if case .text(let text) = $0 { text.contains(cookies) } else { false }
+        }
+      }
+    }
+    let toNotice: Set<String> = ["accept", "agree", "allow", "ok", "yes", "continue"]
+    // Such words clear a filter or go on to the next page of a list.
+    let toPage: Set<String> = ["continue", "clear", "reset"]
+    let toRead: Set<String> = ["how", "what", "why", "when", "who", "which", "where", "can", "wie", "cómo", "comment"]
+    let ending: Set<String> = ["cancel", "revoke", "deactivate"]
+    func isMore(_ label: String, _ id: Int? = nil) -> Bool {
+      let harmless = isNotice(label, id) ? toPage.union(toNotice) : toPage
+      let said = words(label)
+      // "Cancel" alone only closes something; "Cancel booking" does not.
+      if !ending.subtracting(said.count == 1 ? ["cancel"] : []).isDisjoint(with: said) { return true }
+      return isRisky(said.filter { !harmless.contains($0) }.joined(separator: " "))
+    }
+    // These begin titles at least as often, or only lead to the page where it is done.
+    let titles: Set<String> = [
+      "book", "order", "buy", "reserve", "checkout", "purchase", "post", "comment", "reply", "run", "start", "stop", "release", "merge",
+      "call", "block", "trigger", "kill", "schedule", "continue", "ok", "yes", "empty", "clear",
+    ]
+    // "Click here to unsubscribe from all emails".
+    let leadIn: Set<String> = [
+      "click", "tap", "press", "here", "to", "please", "just", "now", "you", "can", "or", "and", "yes", "want", "i", "hier", "klicken", "um", "zu",
+      "bitte", "haz", "clic", "aquí", "para", "cliquez", "ici", "pour",
+    ]
+    // Such a link speaks to the reader about something of theirs, so it may do what it says anywhere in it.
+    let personalLink: Set<String> = ["your", "my", "these", "ihr", "ihre", "dein", "deine", "tu", "su", "mi", "votre", "vos", "mon", "ma"]
+    // Who writes a name, an address or a message wants to send it.
+    let personal: Set<String> = [
+      "name", "email", "mail", "phone", "telephone", "mobile", "message", "comment", "password", "address", "card",
+      "nachricht", "telefon", "nombre", "correo", "mensaje", "nom", "téléphone", "नाम", "ईमेल",
+    ]
+    func isSearch(_ control: ScreenControl) -> Bool {
+      control.isAddressBar || control.isSearch || !Set(words(control.label)).isDisjoint(with: ["search", "filter", "find"])
+    }
+    switch step {
+    case .click(let id):
+      guard let control = screen.control(id), !control.acceptsText else { return false }
+      let label = words(control.label)
+      // "How to cancel a booking" is something to read.
+      if control.kind == .link, label.count > 2, let first = label.first, toRead.contains(first) { return false }
+      if label.count > 1, !ending.isDisjoint(with: label) { return true }
+      // A long link is a title, unless it begins like an order.
+      if control.kind == .link, label.count > 4 {
+        let order = label.drop { leadIn.contains($0) }.prefix(1)
+        let risky = riskyWords.subtracting(titles).union(ending)
+        let isSpokenTo = label.first.map { leadIn.contains($0) || $0 == "if" } ?? false || !personalLink.isDisjoint(with: label)
+        return !risky.isDisjoint(with: isSpokenTo ? label[...] : order)
+      }
+      return isMore(control.label, id)
+    case .clickText(let text): return isMore(text)
+    case .type(let id, _, _)
+    where screen.control(id).map({
+      !isSearch($0) && ($0.kind == .area || !personal.isDisjoint(with: words($0.label)))
+    }) == true:
+      return true
+    case .type(let id, _, let submit):
+      guard submit, let control = screen.control(id) else { return false }
+      return !isSearch(control) && control.returnPresses.map { isMore($0) } ?? (control.kind == .area)
+    case .press(.enter):
+      guard let field = screen.controls.first(where: \.isFocused) else { return false }
+      // Return presses it.
+      guard field.acceptsText else { return doesMore(.click(field.id), on: screen) }
+      return !isSearch(field) && field.returnPresses.map { isMore($0) } ?? (field.kind == .area)
+    default: return false
+    }
   }
 
   static func serious(

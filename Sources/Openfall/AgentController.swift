@@ -13,6 +13,14 @@ import SwiftUI
   @ObservationIgnored private var returning: TakeoverReturn?
   @ObservationIgnored private var waitingForQuiet: Task<Void, Never>?
   @ObservationIgnored private var fromBar = false
+  /// The jobs of the request, when it may hold several.
+  private(set) var chain: ChainRun?
+  /// When the user last clicked, scrolled or typed, other than for Windwake itself.
+  @ObservationIgnored private var lastInput = -Double.infinity
+  /// The splits of one run of Windwake share their long instructions in the provider's cache.
+  @ObservationIgnored private let splitSession = UUID()
+  /// How a task that began while the user spoke becomes a chain once all of it was said.
+  @ObservationIgnored private var beginChain: ((_ goal: String, _ sites: SiteBook) -> ChainRun?)?
   /// The app that was in front when the task began, whether or not the task may use it.
   @ObservationIgnored private var startApp: NSRunningApplication?
   /// The app the user means by "the window" now.
@@ -46,12 +54,9 @@ import SwiftUI
     loop.captureHook = capture
     world.pointer = .shared
     loop.onChange = { [weak self] in self?.changed($0) }
-    loop.onSessionChange = { [weak self] in self?.onSessionChange?($0) }
-    capture.onConsentDismissed = { [weak self] requestID in
-      _ = self?.loop.resolveVisualConsent(id: requestID, approved: false)
-    }
-    capture.onConsentResolved = { [weak self] requestID, approved in
-      _ = self?.loop.resolveVisualConsent(id: requestID, approved: approved)
+    loop.onSessionChange = { [weak self] in
+      self?.chain?.updateHolding()
+      self?.onSessionChange?($0)
     }
     world.onIdleGuide = { [weak self] in self?.stop("I stopped, because nothing happened for five minutes.") }
     world.onStatus = { [weak self] status in
@@ -101,7 +106,8 @@ import SwiftUI
     goal: String, target: String, selection: ModelSelection,
     credentialProvider: @escaping @Sendable () async throws -> ProviderCredential,
     fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook(),
-    isHearing: Bool = false, already: [String] = [], taught: [TaughtStep] = []
+    isHearing: Bool = false, already: [String] = [], taught: [TaughtStep] = [],
+    wordsLeft: ((String) -> String?)? = nil
   ) -> String? {
     guard AXIsProcessTrusted() else {
       _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -125,24 +131,79 @@ import SwiftUI
       with: target, allowed: named.contains(target),
       tabs: goal.lowercased().contains(/\b(tabs?|bookmarks?)\b/),
       browser: browser.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) })
+    let isFast = UserDefaults.standard.bool(forKey: "chatGPTFast")
+    let brain = ProviderBrain(selection: selection, isFast: isFast, credentialProvider: credentialProvider)
+    beginChain = nil
+    if fromBar, taught.isEmpty {
+      beginChain = { [weak self] goal, sites in
+        self?.makeChain(
+          goal, already: already, left: already.isEmpty ? goal : wordsLeft?(goal), front: usesTarget ? target : nil,
+          brain: brain, selection: selection, isFast: isFast, credentialProvider: credentialProvider, sites: sites)
+      }
+    }
+    let chain = isHearing ? nil : beginChain?(goal, sites)
     loop.start(
       goal: goal, granted: named,
-      brain: ProviderBrain(
-        selection: selection, isFast: UserDefaults.standard.bool(forKey: "chatGPTFast"),
-        credentialProvider: credentialProvider),
+      brain: brain,
       // Other sites only distract once the right one is open.
       // What the bar already opened is not opened again.
       sites: match.best.map { [$0] } ?? match.close, opening: already.isEmpty ? match.best : nil,
-      isHearing: isHearing, already: already, taught: taught)
+      isHearing: isHearing, already: already, taught: taught, isHeld: chain != nil)
+    self.chain = chain
     capture.beginTask(
       taskID: loop.activeTaskID,
       targetAppName: usesTarget || named.contains(target) ? target : named.first,
       allowedApps: Set(named)
     )
     watchUser()
+    chain?.start()
     // A request from the bar is followed in the bar.
     if !fromBar { float() }
     return nil
+  }
+
+  /// nil when the request is only one thing, or when it is not clear what was done of it.
+  private func makeChain(
+    _ goal: String, already: [String], left: String?, front: String?, brain: ProviderBrain, selection: ModelSelection,
+    isFast: Bool, credentialProvider: @escaping @Sendable () async throws -> ProviderCredential, sites: SiteBook
+  ) -> ChainRun? {
+    guard let left, let done = ChainRun.done(in: goal, left: left), ChainRun.mayBe(goal, done: done) else { return nil }
+    let apps = Array(Desktop.apps.keys)
+    func context(_ job: Job, _ said: String) -> ScreenJobContext {
+      let match = sites.match(job.goal)
+      var granted = AgentPolicy.appsNamed(in: said, installed: apps)
+      if let front, !AgentPolicy.isBlocked(app: front) { granted.append(front) }
+      return ScreenJobContext(granted: granted, sites: match.best.map { [$0] } ?? match.close, opening: match.best)
+    }
+    return ChainRun(
+      ChainRun.Request(text: goal, done: done, already: already, installedApps: apps), loop: loop,
+      tools: ChainRun.Tools(
+        splitter: ProviderBrain(
+          selection: selection, sessionID: splitSession, isFast: isFast, credentialProvider: credentialProvider),
+        isStreaming: selection.model.transport == .responses,
+        brain: brain,
+        search: LiveWebSearchClient(
+          selection: { selection }, credential: { try? await credentialProvider() }, isFast: { isFast }),
+        approvals: { [weak self] in self?.loop.approvals() ?? .all }, context: context,
+        prepare: { [weak self] in self?.prepare($0) },
+        quiet: { [weak self] in ProcessInfo.processInfo.systemUptime - (self?.lastInput ?? 0) }))
+  }
+
+  /// Gives the screen to one job of a chain: it begins in the app it names, or else in the one in front.
+  private func prepare(_ part: ChainPart) {
+    let named = AgentPolicy.appsNamed(in: part.goal, installed: Array(Desktop.apps.keys)).filter(part.granted.contains)
+    let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier.flatMap { id in
+      Desktop.apps.first { $0.value.caseInsensitiveCompare(id) == .orderedSame }?.key
+    }
+    let target = named.first { Desktop.running($0) != nil } ?? front ?? ""
+    let browser = named.lazy.compactMap { Desktop.apps[$0] }.first(where: ScreenReader.isBrowser) ?? part.opening?.browser
+    world.begin(
+      with: target, allowed: part.granted.contains(target),
+      tabs: part.goal.lowercased().contains(/\b(tabs?|bookmarks?)\b/),
+      browser: browser.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) })
+    capture.beginTask(
+      taskID: part.taskID, targetAppName: part.granted.contains(target) ? target : named.first,
+      allowedApps: Set(part.granted))
   }
 
   /// Starts a task whose steps another program of this Mac gives. It is followed in the bar, too.
@@ -155,6 +216,7 @@ import SwiftUI
     startApp = nil
     activeSelection = nil
     origin = nil
+    beginChain = nil
     // Pictures of the screen are for the provider that the user chose, and for nobody else.
     loop.captureHook = nil
     world.begin(with: "", allowed: false)
@@ -195,6 +257,16 @@ import SwiftUI
   /// More of a request that is still being said, for the task that began with its first words.
   func hear(_ goal: String, isComplete: Bool, isCorrected: Bool, sites: SiteBook) -> Bool {
     let match = sites.match(goal)
+    // All of it is known now, and it may be more than one thing. What was heard wrongly is for the
+    // task itself to put right.
+    let chain = isComplete && !isCorrected && loop.isHearing ? beginChain?(goal, sites) : nil
+    if chain != nil { loop.holdActions() }
+    defer {
+      if let chain {
+        self.chain = chain
+        chain.start()
+      }
+    }
     return loop.hear(
       goal, isComplete: isComplete, isCorrected: isCorrected,
       granted: AgentPolicy.appsNamed(in: goal, installed: Array(Desktop.apps.keys)),
@@ -211,10 +283,13 @@ import SwiftUI
     // The pointer alone is only on its way to the card.
     if !isOwn, input == .click || input == .scroll(isMomentum: false) || input == .key(isEscape: false) {
       loop.noteUserInput()
+      lastInput = time
     }
     if !isOwn { returning?.note(input, at: time) }
     // The user is asked to use the Mac then.
     if loop.isShowing { return }
+    // Between two jobs of a chain nothing is taken away from anybody; the next one waits for quiet.
+    if loop.isInChain, !loop.isPartRunning { return }
     guard takeover.register(input, isOwn: isOwn, at: time) else { return }
     if loop.yieldToUser() { goOnWhenQuiet(after: input, at: time) }
   }
@@ -302,6 +377,15 @@ import SwiftUI
     source: AgentInputSource = .typed,
     requireCompleteClause: Bool? = nil
   ) -> AgentCommandResult {
+    if let chain, loop.state.isActive,
+      let clean = loop.clean(text, source: source, requireCompleteClause: requireCompleteClause),
+      chain.hear(clean, id: id, isCorrection: kind == .correction)
+    {
+      if loop.isPaused { resume() }
+      return .accepted(directiveID: id, revision: 0, interruptedPlanning: false)
+    }
+    // The last job is over and only the report is missing: this is the next request.
+    if loop.isInChain, !loop.isPartRunning { return .ignoredInactive }
     let named = AgentPolicy.appsNamed(in: text, installed: Array(Desktop.apps.keys))
     let result = loop.steer(
       text,
@@ -348,12 +432,6 @@ import SwiftUI
     loop.answer(id: id, text: text)
   }
 
-  /// Resolves the active visual consent prompt at most once when `id` matches (or omits `id`).
-  @discardableResult
-  func resolveVisualConsent(id: UUID? = nil, approved: Bool) -> Bool {
-    loop.resolveVisualConsent(id: id, approved: approved)
-  }
-
   /// Stops the active task and revokes visual consent for the disconnected account.
   func stopIfUsing(account: ProviderAccountRef, reason: String) {
     capture.revokeConsent(for: account)
@@ -364,6 +442,7 @@ import SwiftUI
   }
 
   private func changed(_ state: AgentLoop.State) {
+    if state.isActive { chain?.loopChanged(state) } else { chain?.loopEnded() }
     switch state {
     case .confirming, .asking: isWaitingForUser = true
     default:
@@ -402,6 +481,9 @@ import SwiftUI
     }
     capture.emergencyStop(reason: "Task ended.")
     loop.captureHook = capture
+    // They hold the lanes, the list of sites and the way to the credentials.
+    chain = nil
+    beginChain = nil
     world.end()
     activeSelection = nil
     if let monitor { NSEvent.removeMonitor(monitor) }

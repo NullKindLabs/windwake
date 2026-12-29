@@ -214,9 +214,41 @@ enum KeyStore {
     providers.onSelectionChange = { [weak self] selection in
       self?.agent.handleProviderSelectionChange(to: selection)
     }
+    providers.onKeyChanged = { [weak self] _ in
+      guard let self else { return }
+      capture.resetVisualPermissionForKeyChange()
+      // A running task still holds the old key.
+      if agent.activeAccount?.provider.isOpenCode == true { agent.stop("The API key changed.") }
+    }
     providers.start()
     capture.currentSelection = { [weak self] in self?.providers.activeSelection }
-    capture.onConsentSheetRequested = { AppDelegate.show() }
+    capture.personKeyForAccount = { [weak self] account in
+      if account.provider == .chatGPT,
+        let profile = self?.providers.chatGPTProfiles.first(where: { $0.accountRef == account })
+      {
+        return VisualPersonIdentity.hash(
+          provider: .chatGPT,
+          accountID: account.accountID,
+          chatGPTAccountID: profile.chatGPTAccountID,
+          email: profile.email,
+          issuer: profile.issuer,
+          subject: profile.subject
+        )
+      }
+      return account.visualPersonHash()
+    }
+    capture.migrateLegacyAlwaysShareOnce(
+      activeAccount: providers.hasActiveCredential ? providers.activeAccount : nil
+    )
+    capture.onPermissionOfferChange = { [weak self] offer in
+      self?.bar.visualPermissionOfferText = offer.map { "Let \($0.providerName) see your screen?" }
+    }
+    bar.answerVisualPermission = { [weak self] approved in
+      _ = self?.capture.answerVisualPermissionOffer(approved)
+    }
+    bar.dismissVisualPermissionOffer = { [weak self] in
+      self?.capture.dismissVisualPermissionOffer()
+    }
     Task {
       await speech.refresh()
       bar.syncVoiceReadiness()
@@ -229,6 +261,7 @@ enum KeyStore {
     watchPermissions()
     visited.refresh()
     bar.task = agent.loop
+    bar.jobs = { [agent] in agent.chain?.jobs ?? [] }
     AgentPointer.shared.onTarget = { [weak self] in self?.bar.makeRoom(for: $0) }
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
     agent.loop.onStandingApproval = { [weak self] in self?.approvals.standing.insert($0) }
@@ -382,11 +415,6 @@ enum KeyStore {
     bar.openMicrophoneSettings = { [weak self] in
       self?.allowMicrophone()
     }
-    bar.openVisualConsent = { [weak self] in
-      guard let self, self.capture.pendingPreviewFrame != nil else { return }
-      self.capture.showsConsentSheet = true
-      AppDelegate.show()
-    }
     bar.onRetry = { [weak self] request in
       guard let self else { return }
       if !self.bar.isOpen, self.bar.panel != nil {
@@ -532,7 +560,8 @@ enum KeyStore {
       // What was opened for this request a moment ago is what the rest of it is about.
       usesTarget: front != nil && (BarRoute.meansFrontApp(request) || !already.isEmpty || isAboutFrontApp),
       sites: visited.book,
-      isHearing: isHearing, already: already, taught: kept.taught(request) ?? [])
+      isHearing: isHearing, already: already, taught: kept.taught(request) ?? [],
+      wordsLeft: { [bar] in bar.wordsLeft(of: $0) })
     if problem == nil {
       lastRunOrigin = origin
       record(request, .running, "", origin: origin)
@@ -658,7 +687,7 @@ enum KeyStore {
   /// pending approval, question, or visual-consent prompt.
   private var voiceDirectiveHostState: VoiceDirectiveHostState {
     let snapshot = agent.sessionSnapshot
-    let visual = bar.isVisualConsentPending || snapshot.pendingVisualConsentID != nil
+    let visual = bar.isVisualConsentPending
     return VoiceDirectiveHostState(
       isTaskActive: agent.loop.state.isActive || snapshot.phase.isActive,
       isPaused: agent.isPaused || snapshot.isPaused,
@@ -709,8 +738,16 @@ enum KeyStore {
       ?? activity.indices.first
     else { return }
     activity[index].performanceSummary = feedback.compactSummary
-    activity[index].performanceDetail = feedback.detailLine
+    activity[index].performanceDetail = detailedPerformanceLine(
+      feedback.detailLine, request: activity[index].request)
   }
+  private func detailedPerformanceLine(_ base: String, request: String) -> String {
+    guard !agent.loop.requestRecords.isEmpty, request == agent.loop.goal else { return base }
+    let summary = agent.loop.timingSummary
+    guard !summary.isEmpty, !base.contains(summary) else { return base }
+    return base.isEmpty ? summary : "\(base) · \(summary)"
+  }
+
   func runAgain(_ request: String) {
     if !bar.isOpen { bar.open(docked: true, listens: false) }
     bar.typed(request)
@@ -729,7 +766,8 @@ enum KeyStore {
     guard let index = activity.firstIndex(where: { $0.outcome == .running }) else { return }
     if let perf = bar.performance {
       activity[index].performanceSummary = perf.compactSummary
-      activity[index].performanceDetail = perf.detailLine
+      activity[index].performanceDetail = detailedPerformanceLine(
+        perf.detailLine, request: activity[index].request)
     }
     switch state {
     case .finished(let text):

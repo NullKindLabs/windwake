@@ -27,6 +27,9 @@ import WebKit
   private var patience: Duration?
   private var mark = 0
   private var failure: String?
+  private var isClosed = false
+  /// The site whose words were last read, or nil when no page showed any.
+  private(set) var hostRead: String?
 
   init(isPersistent: Bool = true) {
     let configuration = WKWebViewConfiguration()
@@ -64,6 +67,7 @@ import WebKit
   }
 
   func close() {
+    isClosed = true
     backstage?.close()
     backstage = nil
     view.stopLoading()
@@ -93,7 +97,7 @@ import WebKit
     let more: Bool
   }
 
-  private struct Stuck: LocalizedError { var errorDescription: String? { "The page does not answer any more." } }
+  private struct Stuck: LocalizedError, MayHaveHappened { var errorDescription: String? { "The page does not answer any more." } }
   private final class Once { var isDone = false }
   /// Its answer as text. A page that hangs never gives one, so this does not wait for it forever.
   private struct Answer: @unchecked Sendable { let value: Any? }
@@ -188,6 +192,9 @@ import WebKit
       app: Self.name, window: page.title, isBrowser: true, lines: lines,
       inView: seen.first.map { $0..<(seen.last! + 1) }, hidden: hidden, isPartial: page.more, browserLines: bars)
     last = state
+    if !page.lines.isEmpty, let url = URL(string: page.url), ["http", "https"].contains(url.scheme?.lowercased()) {
+      hostRead = url.host()
+    }
     return state
   }
 
@@ -207,6 +214,9 @@ import WebKit
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
     outcome = nil
     let state = view.url == nil ? nil : try? await script("return __windwake.state()") as? [String: Any]
+    // The task may have ended while the page answered.
+    try Task.checkCancellation()
+    guard !isClosed else { throw CancellationError() }
     mark = state?["changes"] as? Int ?? 0
     func name(_ id: Int) throws -> String {
       guard screen == last, let control = screen.control(id), id > 0 else {

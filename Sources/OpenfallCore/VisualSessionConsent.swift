@@ -571,3 +571,181 @@ public struct VisualSharingDescriptor: Equatable, Sendable {
     )
   }
 }
+
+/// Non-blocking offer asking whether a provider may receive sampled still frames.
+/// Holds no image data; answers apply only while the active account still matches `account`.
+public struct VisualPermissionOffer: Equatable, Sendable {
+  public let personHash: String
+  public let providerName: String
+  public let account: ProviderAccountRef
+  public let selection: ModelSelection
+
+  public init(
+    personHash: String,
+    providerName: String,
+    account: ProviderAccountRef,
+    selection: ModelSelection
+  ) {
+    self.personHash = personHash
+    self.providerName = providerName
+    self.account = account
+    self.selection = selection
+  }
+}
+
+/// Outcome of deciding whether capture work may run for the current turn before touching ScreenCaptureKit.
+public enum VisualPermissionDecision: Equatable, Sendable {
+  case mayCapture
+  case localReplayOnly
+  case skipCapture(offer: VisualPermissionOffer?)
+}
+
+/// Pure, testable state machine for per-person hashed screen-sharing permission, one-time migration,
+/// and non-blocking undecided offers. Stores only SHA-256 digests mapped to `"yes"` / `"no"`.
+public struct VisualPermissionState: Equatable, Sendable {
+  public private(set) var choices: [String: VisualPermissionChoice]
+  public private(set) var pendingOffer: VisualPermissionOffer?
+  public private(set) var dismissedHashes: Set<String>
+
+  public init(
+    stored: [String: String] = [:],
+    pendingOffer: VisualPermissionOffer? = nil,
+    dismissedHashes: Set<String> = []
+  ) {
+    var parsed: [String: VisualPermissionChoice] = [:]
+    for (hash, value) in stored {
+      guard !hash.isEmpty, let choice = VisualPermissionChoice(rawValue: value), choice != .undecided else {
+        continue
+      }
+      parsed[hash] = choice
+    }
+    self.choices = parsed
+    self.pendingOffer = pendingOffer
+    self.dismissedHashes = dismissedHashes
+  }
+
+  public var rawDictionary: [String: String] {
+    choices.compactMapValues { $0 == .undecided ? nil : $0.rawValue }
+  }
+
+  public func choice(for personHash: String?) -> VisualPermissionChoice {
+    guard let personHash, !personHash.isEmpty else { return .undecided }
+    return choices[personHash] ?? .undecided
+  }
+
+  public mutating func set(_ choice: VisualPermissionChoice, for personHash: String?) {
+    guard let personHash, !personHash.isEmpty else { return }
+    if choice == .undecided {
+      choices.removeValue(forKey: personHash)
+    } else {
+      choices[personHash] = choice
+    }
+    if pendingOffer?.personHash == personHash {
+      pendingOffer = nil
+    }
+    dismissedHashes.remove(personHash)
+  }
+
+  /// "Revoke now": clears any lasting `.yes` choice back to `.undecided` (never writes `.no`).
+  public mutating func revokeToUndecided(for personHash: String?) {
+    set(.undecided, for: personHash)
+  }
+
+  /// One-time migration from a legacy `profileKey`. Always returns whether a `.yes` entry was stored;
+  /// the caller must remove the legacy key unconditionally afterwards.
+  @discardableResult
+  public mutating func migrateLegacy(
+    legacyProfileKey: String?,
+    activeAccount: ProviderAccountRef?,
+    activePersonHash: String?
+  ) -> Bool {
+    guard let legacyProfileKey, !legacyProfileKey.isEmpty,
+      let activeAccount, activeAccount.profileKey == legacyProfileKey,
+      let activePersonHash, !activePersonHash.isEmpty
+    else { return false }
+    if choices[activePersonHash] == nil || choices[activePersonHash] == .undecided {
+      choices[activePersonHash] = .yes
+      return true
+    }
+    return false
+  }
+
+  /// Resets identity-less key providers (such as OpenCode Go/Console) back to `.undecided`
+  /// when their saved key is forgotten or replaced.
+  public mutating func reset(personHashes: [String]) {
+    for hash in personHashes {
+      choices.removeValue(forKey: hash)
+      dismissedHashes.remove(hash)
+      if pendingOffer?.personHash == hash {
+        pendingOffer = nil
+      }
+    }
+  }
+
+  /// Decides whether screen capture work may begin BEFORE any window resolution or Live stream start.
+  public mutating func evaluateCapture(
+    selection: ModelSelection?,
+    personHash: String?,
+    hasExplicitGrant: Bool,
+    localReplayOn: Bool
+  ) -> VisualPermissionDecision {
+    let current = choice(for: personHash)
+    // A stored "no" wins over everything.
+    if current == .no {
+      return localReplayOn ? .localReplayOnly : .skipCapture(offer: nil)
+    }
+    if hasExplicitGrant || current == .yes {
+      return .mayCapture
+    }
+    if current == .undecided, let selection, let personHash, !personHash.isEmpty,
+      !dismissedHashes.contains(personHash)
+    {
+      if pendingOffer?.personHash != personHash {
+        pendingOffer = VisualPermissionOffer(
+          personHash: personHash,
+          providerName: selection.provider.shortName,
+          account: selection.account,
+          selection: selection
+        )
+      }
+    }
+    if localReplayOn {
+      return .localReplayOnly
+    }
+    return .skipCapture(offer: current == .undecided ? pendingOffer : nil)
+  }
+
+  /// Applies the answer to the open offer only if `currentAccount` still matches the offer's account.
+  @discardableResult
+  public mutating func answerOffer(
+    _ approved: Bool,
+    currentAccount: ProviderAccountRef?,
+    currentPersonHash: String?
+  ) -> Bool {
+    guard let offer = pendingOffer else { return false }
+    pendingOffer = nil
+    guard let currentAccount, currentAccount == offer.account,
+      let currentPersonHash, currentPersonHash == offer.personHash
+    else { return false }
+    set(approved ? .yes : .no, for: currentPersonHash)
+    return true
+  }
+
+  /// Dismisses the open offer for the rest of this app run without changing `.undecided`.
+  public mutating func dismissOffer() {
+    guard let offer = pendingOffer else { return }
+    dismissedHashes.insert(offer.personHash)
+    pendingOffer = nil
+  }
+
+  /// Clears the open offer (e.g. on sign-out or account switch). Keeps saved person choices intact.
+  public mutating func clearOffer(for account: ProviderAccountRef? = nil) {
+    if let account {
+      if pendingOffer?.account == account {
+        pendingOffer = nil
+      }
+    } else {
+      pendingOffer = nil
+    }
+  }
+}

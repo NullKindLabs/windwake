@@ -81,6 +81,22 @@ public struct ProviderBrain: VisualAgentBrain {
     visualFrame: AuthorizedVisualFrame,
     onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
   ) async throws -> (String, tokens: Int) {
+    try await reply(
+      system: system,
+      user: user,
+      visualFrame: visualFrame,
+      canSendImage: nil,
+      onStage: onStage
+    )
+  }
+
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame,
+    canSendImage: (@Sendable () -> Bool)?,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
     try Task.checkCancellation()
     guard visualFrame.account == selection.account,
       visualFrame.provider == selection.provider,
@@ -96,6 +112,19 @@ public struct ProviderBrain: VisualAgentBrain {
     try Task.checkCancellation()
     await onStage(.awaitingProvider)
     try Task.checkCancellation()
+    if let canSendImage, !canSendImage() {
+      return try await ProviderInference.complete(
+        system: system,
+        user: user,
+        credential: credential,
+        selection: selection,
+        sessionID: sessionID,
+        effort: effort,
+        isFast: isFast,
+        isLong: isLong,
+        transport: transport
+      )
+    }
     return try await ProviderInference.complete(
       system: system,
       user: user,
@@ -104,6 +133,8 @@ public struct ProviderBrain: VisualAgentBrain {
       selection: selection,
       sessionID: sessionID,
       effort: effort,
+      isFast: isFast,
+      canSendImage: canSendImage,
       transport: transport
     )
   }
@@ -203,6 +234,7 @@ public enum AgentPrompt {
     - "id" is for what is in SCREEN now. "name" instead of "id", for click, type and show, is for what only appears after an earlier step, such as an entry of a menu or list, a suggestion, or a field of the page being opened. Give the words you expect on it; the step waits until it is there. If it never comes, the rest is skipped and you see the new screen.
     - "open", "search" and "url" may only come first, and steps on the page they open can follow by "name":
     {"steps":[{"do":"url","text":"https://example.com"},{"do":"type","name":"Search","text":"blue lamp","submit":true}]}
+    A later "open", "url" or "search" may follow if the next step uses "name" with "expect":{"app":"...","host":"..."} (it checks arrival before acting). Never follow it with anything risky or an answer.
     - "type" puts the cursor into the field by itself: never click the field before it. "submit":true is quicker than pressing enter after it.
     - Look one page ahead at most. Whatever sends, pays, books, deletes, saves or agrees must be on the SCREEN you see now; never give it by "name".
     - Do not guess wildly: stop the list where you cannot say what will be there.
@@ -297,6 +329,10 @@ public enum AgentPrompt {
     }
   }
 
+  struct Expect: Decodable {
+    let app, host, control: String?
+  }
+
   struct Reply: Decodable {
     let `do`: String
     let app, text, key, direction, note, name, kind, at, every, then, menu: String?
@@ -304,6 +340,7 @@ public enum AgentPrompt {
     let `in`: Double?
     let submit, double, remind, wait: Bool?
     let finish: Finish?
+    let expect: Expect?
   }
 
   /// Strict: anything outside the listed steps is an error the model gets to correct.
@@ -333,19 +370,37 @@ public enum AgentPrompt {
     let notes = batch.steps.compactMap(note) + (batch.note.map { [String($0.prefix(600))] } ?? [])
     let items = try batch.steps.map(item)
     var together = [items[0]]
-    let hasLeft: Bool = if case .now(let step) = items[0] { step.goesAway } else { false }
+    var hasLeft: Bool = if case .now(let step) = items[0] { step.goesAway } else { false }
     let leads: Bool = if case .now(let step) = items[0] { step.canFollow || hasLeft } else { true }
     if leads {
-      for next in items.dropFirst() {
+      var index = 1
+      while index < items.count {
+        let next = items[index]
         // Numbers belong to the screen the model has seen, not to the one it goes to.
         if case .now(.answer) = next, together.allSatisfy(\.pointsOut) {
           together.append(next)
           break
         }
-        if case .now(let step) = next, !step.canFollow || (hasLeft && step.target != nil) { break }
+        if case .now(let step) = next {
+          if step.goesAway {
+            // A later navigation stays only when the step right after it checks arrival via `expect`.
+            guard index + 1 < items.count,
+              case .later(let after) = items[index + 1],
+              after.expect != nil,
+              !together.contains(where: \.isShow)
+            else { break }
+            together.append(next)
+            together.append(items[index + 1])
+            hasLeft = true
+            index += 2
+            continue
+          }
+          if !step.canFollow || (hasLeft && step.target != nil) { break }
+        }
         // Whoever is shown something does the rest as well.
         if together.contains(where: \.isShow), !next.isShow { break }
         together.append(next)
+        index += 1
       }
     }
     let ending = batch.finish ?? batch.steps.last?.finish
@@ -367,12 +422,18 @@ public enum AgentPrompt {
     else { return .now(try step(reply)) }
     guard name.count <= 200 else { throw Problem("\"name\" is too long.") }
     let kind = reply.kind.flatMap { ScreenControl.Kind(rawValue: $0) }
-    if reply.do == "click" { return .later(LaterStep(reply.double == true ? .open : .click, name: name, kind: kind)) }
+    let expect = reply.expect.flatMap { raw -> StepExpectation? in
+      let parsed = StepExpectation(app: raw.app, host: raw.host, control: raw.control)
+      return parsed.isEmpty ? nil : parsed
+    }
+    if reply.do == "click" {
+      return .later(LaterStep(reply.double == true ? .open : .click, name: name, kind: kind, expect: expect))
+    }
     if reply.do == "show" {
-      return .later(LaterStep(.show(text: try shown(reply), waits: reply.wait ?? true), name: name, kind: kind))
+      return .later(LaterStep(.show(text: try shown(reply), waits: reply.wait ?? true), name: name, kind: kind, expect: expect))
     }
     let text = try typed(reply)
-    return .later(LaterStep(.type(text: text, submit: reply.submit ?? false), name: name, kind: kind))
+    return .later(LaterStep(.type(text: text, submit: reply.submit ?? false), name: name, kind: kind, expect: expect))
   }
 
   private static func path(_ menu: String) throws -> [String] {
@@ -476,6 +537,174 @@ public enum AgentPrompt {
   }
 }
 
+/// Privacy-safe reason why a queued planned step was dropped before running.
+public enum AgentDropReason: String, Equatable, Sendable {
+  case missing
+  case pageChanged = "page changed"
+  case requestChanged = "request changed"
+  case appMissing = "app missing"
+  case unavailable
+}
+
+/// Why a model request was sent during the current task. Holds no screen or request text.
+public enum AgentRequestReason: Equatable, Sendable {
+  case firstLook
+  case planUsedUp
+  case plannedStepDropped(AgentDropReason)
+  case stepFailed
+  case stepChangedNothing
+  case finishNotSeen
+  case correction
+  case moreWords
+  case answerNeedsReading
+  case visualConsent
+  case invalidReply
+  /// Finding the jobs in one long request.
+  case split
+  /// Done beside the screen.
+  case lookup, page
+
+  public var label: String {
+    switch self {
+    case .firstLook: "first look"
+    case .split: "split"
+    case .lookup: "lookup"
+    case .page: "page"
+    case .planUsedUp: "plan used up"
+    case .plannedStepDropped(let why): "dropped (\(why.rawValue))"
+    case .stepFailed: "step failed"
+    case .stepChangedNothing: "changed nothing"
+    case .finishNotSeen: "finish not seen"
+    case .correction: "correction"
+    case .moreWords: "more words"
+    case .answerNeedsReading: "answer needs reading"
+    case .visualConsent: "visual consent"
+    case .invalidReply: "invalid reply"
+    }
+  }
+}
+
+/// Outcome of a model request that actually left the Mac.
+public enum AgentRequestEnding: String, Equatable, Sendable {
+  case answered
+  case stale
+  case failed
+  case interrupted
+}
+
+/// Timing record for one model request, kept in memory for the current task only.
+public struct AgentRequestRecord: Equatable, Sendable {
+  public let reason: AgentRequestReason
+  public let ending: AgentRequestEnding
+  public let hadPicture: Bool
+  public let pictureWaitSeconds: Double?
+  public let firstTextSeconds: Double?
+  public let totalSeconds: Double
+  public let tokens: Int
+
+  public init(
+    reason: AgentRequestReason,
+    ending: AgentRequestEnding = .answered,
+    hadPicture: Bool,
+    pictureWaitSeconds: Double?,
+    firstTextSeconds: Double?,
+    totalSeconds: Double,
+    tokens: Int
+  ) {
+    self.reason = reason
+    self.ending = ending
+    self.hadPicture = hadPicture
+    self.pictureWaitSeconds = pictureWaitSeconds
+    self.firstTextSeconds = firstTextSeconds
+    self.totalSeconds = totalSeconds
+    self.tokens = tokens
+  }
+}
+
+/// Acting and re-observing durations for one executed step.
+public struct AgentStepTiming: Equatable, Sendable {
+  public let actSeconds: Double
+  public let lookSeconds: Double
+
+  public init(actSeconds: Double, lookSeconds: Double) {
+    self.actSeconds = actSeconds
+    self.lookSeconds = lookSeconds
+  }
+}
+
+/// Tracks whether a brain call actually passed credential loading and began sending,
+/// whether an image actually reached transport, and guarantees one stopwatch record per attempt.
+private final class RequestSendFlag: Sendable {
+  private let lock = NSLock()
+  nonisolated(unsafe) private var sawLoading = false
+  nonisolated(unsafe) private var sawAwaiting = false
+  nonisolated(unsafe) private var enteredReply = false
+  nonisolated(unsafe) private var sawImageSent: Bool?
+  nonisolated(unsafe) private var didRecord = false
+
+  func markEntered() { lock.withLock { enteredReply = true } }
+  func markStage(_ stage: AgentInferenceStage) {
+    lock.withLock {
+      switch stage {
+      case .loadingCredentials: sawLoading = true
+      case .awaitingProvider: sawAwaiting = true
+      }
+    }
+  }
+  func markImageSent(_ sent: Bool) {
+    lock.withLock {
+      if sent {
+        sawImageSent = true
+      } else if sawImageSent == nil {
+        sawImageSent = false
+      }
+    }
+  }
+  func claimRecord() -> Bool {
+    lock.withLock {
+      if didRecord { return false }
+      didRecord = true
+      return true
+    }
+  }
+  /// False when credentials failed before reaching the provider.
+  var didSend: Bool {
+    lock.withLock {
+      if sawAwaiting { return true }
+      if sawLoading { return false }
+      return enteredReply
+    }
+  }
+  /// Nil when the transport hook did not fire (e.g. scripted fake brain).
+  var imageActuallySent: Bool? {
+    lock.withLock { sawImageSent }
+  }
+}
+
+/// Captures elapsed time until the first streamed text delta arrives, without storing content.
+private final class FirstTextStamp: Sendable {
+  private let lock = NSLock()
+  private let clock: ContinuousClock
+  private let start: ContinuousClock.Instant
+  nonisolated(unsafe) private var recorded: Double?
+
+  init(clock: ContinuousClock, start: ContinuousClock.Instant) {
+    self.clock = clock
+    self.start = start
+  }
+
+  func mark() {
+    let elapsed = (clock.now - start) / .seconds(1)
+    lock.withLock {
+      if recorded == nil { recorded = elapsed }
+    }
+  }
+
+  var value: Double? {
+    lock.withLock { recorded }
+  }
+}
+
 /// Observe, decide, check, act, and look again, until the goal is reached or something stops it.
 @MainActor @Observable public final class AgentLoop {
   public enum State: Equatable, Sendable {
@@ -500,6 +729,15 @@ public enum AgentPrompt {
     public let id: Int
     public let text: String
     public var outcome: Outcome
+    /// Identifies which chain part emitted this step, or nil for non-chain runs.
+    public var partID: Int? = nil
+
+    public init(id: Int, text: String, outcome: Outcome, partID: Int? = nil) {
+      self.id = id
+      self.text = text
+      self.outcome = outcome
+      self.partID = partID
+    }
   }
 
   public private(set) var state = State.idle {
@@ -517,8 +755,6 @@ public enum AgentPrompt {
   /// Real bounded interactive session UUID (distinct from `activeTaskID`).
   /// Set when a session begins and cleared on every session end/cancel/reset path.
   public private(set) var activeSessionID: UUID?
-  /// Non-nil while waiting strictly for explicit UI/sheet visual consent resolution (never plain typed text).
-  public private(set) var pendingVisualConsentID: UUID?
   /// Non-nil while waiting for `respond(_:)` or `respond(id:approved:)`.
   public private(set) var pendingConfirmationID: UUID?
   /// Non-nil while waiting for `answer(_:)` or `answer(id:text:)` on a non-visual question.
@@ -560,6 +796,47 @@ public enum AgentPrompt {
   @ObservationIgnored public private(set) var firstActionTime: Double?
   /// One line for every wait, for the checks.
   @ObservationIgnored public private(set) var timings: [String] = []
+  /// Typed per-request stopwatch records for the current task (no screen or request content).
+  @ObservationIgnored public private(set) var requestRecords: [AgentRequestRecord] = []
+  /// Acting and looking durations per executed step for the current task.
+  @ObservationIgnored public private(set) var stepTimings: [AgentStepTiming] = []
+
+  /// One-line summary of why each request ran and where the task's time went.
+  public var timingSummary: String {
+    let totalModel = requestRecords.reduce(0.0) { $0 + $1.totalSeconds }
+    let totalAct = stepTimings.reduce(0.0) { $0 + $1.actSeconds }
+    let totalLook = stepTimings.reduce(0.0) { $0 + $1.lookSeconds }
+    var counts: [(AgentRequestReason, Int)] = []
+    for record in requestRecords {
+      if let idx = counts.firstIndex(where: { $0.0 == record.reason }) {
+        counts[idx].1 += 1
+      } else {
+        counts.append((record.reason, 1))
+      }
+    }
+    let reqWord = requestRecords.count == 1 ? "request" : "requests"
+    let reasonsPart = counts.map { "\($0.1) \($0.0.label)" }.joined(separator: ", ")
+    let wasted = requestRecords.filter { $0.ending != .answered }
+    var wastedPart = ""
+    if !wasted.isEmpty {
+      var wastedCounts: [(AgentRequestEnding, Int)] = []
+      for record in wasted {
+        if let idx = wastedCounts.firstIndex(where: { $0.0 == record.ending }) {
+          wastedCounts[idx].1 += 1
+        } else {
+          wastedCounts.append((record.ending, 1))
+        }
+      }
+      let details = wastedCounts.map { "\($0.1) \($0.0.rawValue)" }.joined(separator: ", ")
+      wastedPart = " (\(wasted.count) wasted: \(details))"
+    }
+    let head = reasonsPart.isEmpty
+      ? "\(requestRecords.count) \(reqWord)\(wastedPart)"
+      : "\(requestRecords.count) \(reqWord): \(reasonsPart)\(wastedPart)"
+    return String(
+      format: "%@; model %.1f s, act %.1f s, look %.1f s",
+      head, totalModel, totalAct, totalLook)
+  }
 
   /// The user has something to do before the task goes on: a ring on the screen says what.
   public private(set) var isShowing = false
@@ -607,6 +884,28 @@ public enum AgentPrompt {
   @ObservationIgnored public var keep: ((KeptOrder) throws -> String)?
   /// The whole text that would be sent with the step the user is asked about.
   public private(set) var approvalMessage: String?
+  /// True while the loop is executing parts inside `beginChain(goal:)` / `endChain(_:isDone:)`.
+  public private(set) var isInChain = false
+  /// Called once when a user stop, Esc, or replacement ends an active chain.
+  @ObservationIgnored public var onChainStopped: ((String) -> Void)?
+  @ObservationIgnored private var actionsHeld = false
+  @ObservationIgnored private var actionGateWaiters: [CheckedContinuation<Void, Never>] = []
+  @ObservationIgnored private var activePartID: Int?
+  @ObservationIgnored private var activePolicyWords: String?
+  @ObservationIgnored private var activePartResults: [Int: String] = [:]
+  @ObservationIgnored private var earlyLookupResults: [String] = []
+  @ObservationIgnored private var chainPartContinuation: CheckedContinuation<PartEnding, Never>?
+  @ObservationIgnored private var chainPartRunID: Int?
+  @ObservationIgnored private var activePartSideEffectUnverified = false
+  /// The part did something that must not be done twice, seen to work or not.
+  @ObservationIgnored public private(set) var partHadSideEffect = false
+  /// The part typed something. Many apps keep that without being told to.
+  @ObservationIgnored private var partHasTyped = false
+  /// Addresses this task has opened, so that no other part of the same request opens them again.
+  @ObservationIgnored public private(set) var openedAddresses: [URL] = []
+  /// Unique app/window/page places observed during the current task or chain part (no screen text).
+  public private(set) var observedPlaces: [String] = []
+
   /// Bounded-context budget applied on each `start(...)`.
   @ObservationIgnored public var contextBudget: AgentContextBudget = .default
 
@@ -632,9 +931,6 @@ public enum AgentPrompt {
     case .confirming(let step, let reason):
       return .confirming(id: pendingConfirmationID ?? activeTaskID, step: step, reason: reason)
     case .asking(let text):
-      if let visualID = pendingVisualConsentID {
-        return .asking(id: visualID, text: text, isVisualConsent: true)
-      }
       return .asking(id: pendingQuestionID ?? activeTaskID, text: text, isVisualConsent: false)
     case .finished(let answer):
       return .finished(answer)
@@ -656,7 +952,6 @@ public enum AgentPrompt {
       planGeneration: planGeneration,
       pendingConfirmationID: pendingConfirmationID,
       pendingQuestionID: pendingQuestionID,
-      pendingVisualConsentID: pendingVisualConsentID,
       queuedDirectiveCount: pendingDirectives.count,
       appliedDirectiveCount: directives.count,
       appliedDirectiveIDs: directives.map(\.id),
@@ -764,7 +1059,7 @@ public enum AgentPrompt {
   @ObservationIgnored private var queuedDirectives: [(directive: AgentDirective, grantedApps: [String])] = []
   @ObservationIgnored private var needsImmediateReplan = false
   @ObservationIgnored private var needsReobserve = false
-  @ObservationIgnored private var isPerformingAction = false
+  @ObservationIgnored private(set) var isPerformingAction = false
   @ObservationIgnored private var activeActionRun: Int?
   @ObservationIgnored private var activePlan: ActivePlan?
   @ObservationIgnored private var visualPreparationRun: Int?
@@ -776,7 +1071,7 @@ public enum AgentPrompt {
   @ObservationIgnored private var activeSessionIsExplicit = false
   @ObservationIgnored private var confirmation: (id: UUID, continuation: CheckedContinuation<ConfirmationOutcome, Never>)?
   @ObservationIgnored private var question: (id: UUID, continuation: CheckedContinuation<QuestionOutcome, Never>)?
-  @ObservationIgnored private var visualConsent: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
+  @ObservationIgnored private var activeAttempt: ActiveAttempt?
   @ObservationIgnored private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
   @ObservationIgnored private var hearingWaiters: [CheckedContinuation<Void, Never>] = []
   /// Counts how often the goal grew while it was being said.
@@ -790,6 +1085,21 @@ public enum AgentPrompt {
     case replied(raw: String, tokens: Int)
     case failed(any Error)
     case interrupted
+  }
+
+  private struct ActiveAttempt {
+    let runID: Int
+    let sendFlag: RequestSendFlag
+    let reason: AgentRequestReason
+    let hadPictureFallback: Bool
+    let pictureWait: Double?
+    let firstTextStamp: FirstTextStamp
+    let clock: ContinuousClock
+    let start: ContinuousClock.Instant
+    func elapsed() -> Double {
+      let d = clock.now - start
+      return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
   }
 
   private struct ActivePlan {
@@ -808,6 +1118,7 @@ public enum AgentPrompt {
 
   private enum QuestionOutcome: Sendable {
     case answered(String)
+    case unanswered
     case superseded(AgentDirective)
     case cancelled
   }
@@ -855,11 +1166,21 @@ public enum AgentPrompt {
   public func start(
     goal: String, granted: [String], brain: any AgentBrain, sites: [KnownSite] = [],
     opening: KnownSite? = nil, isHearing: Bool = false, already: [String] = [],
-    taught: [TaughtStep] = [], from program: String? = nil, isKnownProgram: Bool = false, mayBrowse: Bool = false
+    taught: [TaughtStep] = [], from program: String? = nil, isKnownProgram: Bool = false, mayBrowse: Bool = false,
+    isHeld: Bool = false
   ) {
-    if state.isActive {
+    if isInChain {
+      endChainForStop("Replaced by a new task.")
+    } else if state.isActive {
       stopTask("Replaced by a new task.", endSession: false)
     }
+    actionsHeld = isHeld
+    openedAddresses = []
+    wakeActionGate()
+    activePartID = nil
+    activePolicyWords = nil
+    activePartResults = [:]
+    earlyLookupResults = []
     if let existing = activeSessionID, !activeSessionIsExplicit, !state.isActive {
       endSession(id: existing, reason: "Previous task ended.")
     }
@@ -913,7 +1234,6 @@ public enum AgentPrompt {
     pausedDirectiveResetPending = false
     pendingConfirmationID = nil
     pendingQuestionID = nil
-    pendingVisualConsentID = nil
     discardedPlanCount = 0
     skippedDuplicateCount = 0
     baseGoal = context.baseGoal
@@ -927,6 +1247,8 @@ public enum AgentPrompt {
     planningTime = 0
     firstActionTime = nil
     timings = []
+    requestRecords = []
+    stepTimings = []
     state = .thinking
     task = Task { [weak self] in
       await self?.run(
@@ -1141,8 +1463,8 @@ public enum AgentPrompt {
           pendingConfirmationID = nil
           supersededConfirmation = waiting.continuation
         }
-        // Supersede an obsolete non-visual question (never a visual consent prompt).
-        if visualConsent == nil, let waiting = question {
+        // Supersede an obsolete question.
+        if let waiting = question {
           question = nil
           pendingQuestionID = nil
           supersededQuestion = waiting.continuation
@@ -1153,7 +1475,7 @@ public enum AgentPrompt {
 
       // If not waiting on a preserved prompt or mid-action, reflect the directive in context
       // immediately while still ensuring the loop drains and re-plans before acting.
-      let waitingForPrompt = confirmation != nil || question != nil || visualConsent != nil
+      let waitingForPrompt = confirmation != nil || question != nil
       if !waitingForPrompt && !isPerformingAction && isPaused {
         applyQueuedDirectivesForPausedView()
       } else {
@@ -1263,13 +1585,308 @@ public enum AgentPrompt {
     }
   }
 
-  private func stopTask(_ reason: String, endSession shouldEndSession: Bool) {
+  func resetForChainStart(goal: String, keepsCounts: Bool = false) {
+    if activeSessionID == nil {
+      let id = UUID()
+      activeSessionID = id
+      activeSessionIsExplicit = false
+      captureHook?.beginVisualSession(id: id)
+    }
+    actionsHeld = false
+    wakeActionGate()
+    isInChain = true
+    isForeign = false
+    foreignName = ""
+    activePartID = nil
+    activePolicyWords = nil
+    activePartResults = [:]
+    earlyLookupResults = []
+    taskApprovals = []
+    typingAllowed = []
+    approvalOffer = nil
+    taught = []
+    actionDedup.reset()
+    context.reset(baseGoal: goal, budget: contextBudget)
+    baseGoal = context.baseGoal
+    effectiveGoal = context.effectiveGoal
+    self.goal = context.baseGoal
+    log = []
+    // What the request has cost so far still counts.
+    if !keepsCounts {
+      thinkTime = 0
+      actTime = 0
+      planningTime = 0
+      firstActionTime = nil
+      timings = []
+      requestRecords = []
+      stepTimings = []
+    }
+    // Whoever paused while the jobs were being found still means it.
+    if !keepsCounts {
+      isPaused = false
+      pausedReason = nil
+      endUserControl()
+    }
+    needsImmediateReplan = false
+    needsReobserve = false
+    state = .thinking
+    notifySessionChange()
+  }
+
+  func executeChainPart(_ part: ChainPart, brain: any AgentBrain) async -> PartEnding {
+    guard !Task.isCancelled, chainPartContinuation == nil, chainPartRunID == nil else { return .stopped }
+    runID += 1
+    let run = runID
+    chainPartRunID = run
+    let taskID = part.taskID
+    let allowed = Set(part.granted.filter { !AgentPolicy.isBlocked(app: $0) })
+    activeTaskID = taskID
+    activeGranted = allowed
+    activePartID = part.id
+    activePolicyWords = part.words
+    activePartResults = part.results
+    activePartSideEffectUnverified = false
+    partHadSideEffect = false
+    partHasTyped = false
+    observedPlaces = []
+    earlyLookupResults = []
+    activeSites = part.sites
+    context.reset(baseGoal: part.goal, budget: contextBudget)
+    for done in part.already {
+      context.appendHistory("Already done before you began: \(ScreenState.clean(done, 120))")
+    }
+    goalRevision = 0
+    isHearing = false
+    isShowing = false
+    isGuiding = false
+    hasLeftGuide = false
+    needsImmediateReplan = false
+    needsReobserve = false
+    queuedDirectives = []
+    directives = []
+    pendingDirectives = []
+    contextStats = context.stats(pendingDirectiveCount: 0)
+    state = .thinking
+    return await withTaskCancellationHandler {
+      guard !Task.isCancelled, isInChain, run == runID else {
+        if chainPartRunID == run { chainPartRunID = nil }
+        return .stopped
+      }
+      return await withCheckedContinuation { continuation in
+        guard !Task.isCancelled, isInChain, run == runID else {
+          if chainPartRunID == run { chainPartRunID = nil }
+          continuation.resume(returning: .stopped)
+          return
+        }
+        chainPartRunID = run
+        chainPartContinuation = continuation
+        task = Task { [weak self] in
+          guard let self else { return }
+          if self.isPaused {
+            guard await self.waitIfPaused(run: run) else {
+              self.completeChainPart(run: run, ending: .stopped)
+              return
+            }
+          }
+          await self.run(
+            goal: part.goal, granted: allowed, brain: brain, run: run, taskID: taskID,
+            opening: part.opening, isChainPart: true)
+        }
+      }
+    } onCancel: { [weak self] in
+      Task { @MainActor [weak self] in
+        self?.cancelChainPart(run: run)
+      }
+    }
+  }
+
+  private func cancelChainPart(run: Int) {
+    guard isInChain, chainPartRunID == run, run == runID else { return }
+    let ending: PartEnding =
+      // Also when the step was seen to work: what comes instead has to know of it.
+      activePartSideEffectUnverified || partHadSideEffect || partHasTyped
+      ? .unsure("It was stopped on the way.")
+      : .stopped
+    chainPartRunID = nil
+    let continuation = chainPartContinuation
+    chainPartContinuation = nil
+    activePartSideEffectUnverified = false
+    runID += 1
+    interruptActivePlan(countAsDiscarded: false)
+    task?.cancel()
+    task = nil
+    activePartID = nil
+    activePolicyWords = nil
+    activePartResults = [:]
+    release()
+    state = .thinking
+    continuation?.resume(returning: ending)
+  }
+
+  private func completeChainPart(run: Int, ending: PartEnding) {
+    guard run == runID, let continuation = chainPartContinuation else { return }
+    chainPartRunID = nil
+    chainPartContinuation = nil
+    activePartSideEffectUnverified = false
+    activePartID = nil
+    activePolicyWords = nil
+    activePartResults = [:]
+    continuation.resume(returning: ending)
+  }
+
+  func finishChain(_ summary: String, isDone: Bool) {
+    runID += 1
+    interruptActivePlan(countAsDiscarded: false)
+    task?.cancel()
+    task = nil
+    actionsHeld = false
+    wakeActionGate()
+    activePartID = nil
+    activePolicyWords = nil
+    activePartResults = [:]
+    earlyLookupResults = []
+    chainPartRunID = nil
+    if let continuation = chainPartContinuation {
+      chainPartContinuation = nil
+      activePartSideEffectUnverified = false
+      continuation.resume(returning: .stopped)
+    }
+    isInChain = false
+    isPaused = false
+    pausedReason = nil
+    endUserControl()
+    release()
+    state = isDone ? .finished(summary) : .stopped(summary)
+    if let current = activeSessionID, !activeSessionIsExplicit {
+      endSession(id: current, reason: summary)
+    }
+  }
+
+  private func endChainForStop(_ reason: String) {
+    let wasInChain = isInChain
+    finishChain(reason, isDone: false)
+    if wasInChain {
+      onChainStopped?(reason)
+    }
+  }
+
+  func setActionsHeld(_ held: Bool) {
+    actionsHeld = held
+    if !held { wakeActionGate() }
+  }
+
+  func abortHeldRunSilently() {
+    runID += 1
+    interruptActivePlan(countAsDiscarded: false)
+    task?.cancel()
+    task = nil
+    actionsHeld = false
+    wakeActionGate()
+    activePartResults = [:]
+    earlyLookupResults = []
+    activePolicyWords = nil
+    activePartID = nil
+    isPerformingAction = false
+    activeActionRun = nil
+    visualPreparationRun = nil
+    inferenceStage = nil
+    release()
+    state = .thinking
+    notifySessionChange()
+  }
+
+  var activePart: Bool { chainPartRunID != nil }
+  /// A question that no part asks, such as a detail that the split needs. nil when nobody answers.
+  func askInChain(_ text: String, within limit: Duration) async -> String? {
+    guard isInChain, chainPartRunID == nil, question == nil, confirmation == nil else { return nil }
+    let timer = promptTimer(limit)
+    defer { timer.cancel() }
+    guard case .answered(let answer) = await ask(text) else { return nil }
+    return answer
+  }
+
+  func confirmInChain(_ step: String, _ reason: String, within limit: Duration) async -> Bool {
+    guard isInChain, chainPartRunID == nil, question == nil, confirmation == nil else { return false }
+    let timer = promptTimer(limit)
+    defer { timer.cancel() }
+    guard case .approved = await confirm(step, reason) else { return false }
+    return true
+  }
+
+  private func promptTimer(_ limit: Duration) -> Task<Void, Never> {
+    Task { [weak self] in
+      try? await Task.sleep(for: limit)
+      guard !Task.isCancelled else { return }
+      self?.withdrawPrompt()
+    }
+  }
+
+  func withdrawPrompt() {
+    guard isInChain, chainPartRunID == nil, question != nil || confirmation != nil else { return }
+    state = .thinking
+    release()
+  }
+
+  func note(_ reason: AgentRequestReason, seconds: Double, tokens used: Int) {
+    tokens += used
+    requestRecords.append(
+      AgentRequestRecord(
+        reason: reason, hadPicture: false, pictureWaitSeconds: nil, firstTextSeconds: nil,
+        totalSeconds: seconds, tokens: used))
+  }
+
+  func noteDone(_ texts: [String]) {
+    for text in texts { context.appendHistory("Already done: \(ScreenState.clean(text, 120))") }
+  }
+
+  func setEarlyResults(_ texts: [String]) {
+    earlyLookupResults = texts
+  }
+
+  private func wakeActionGate() {
+    let waiters = actionGateWaiters
+    actionGateWaiters = []
+    for waiter in waiters { waiter.resume() }
+  }
+
+  private func waitIfActionsHeld(run: Int) async -> Bool {
+    while actionsHeld {
+      guard isCurrent(run) else { return false }
+      await withCheckedContinuation { continuation in
+        actionGateWaiters.append(continuation)
+      }
+    }
+    return isCurrent(run)
+  }
+
+  func stopTask(_ reason: String, endSession shouldEndSession: Bool) {
     guard state.isActive else { return }
+    // Record an interrupted stopwatch entry BEFORE mutating runID, activePlan, or state.
+    if let attempt = activeAttempt, attempt.runID == runID {
+      activeAttempt = nil
+      if attempt.sendFlag.didSend, attempt.sendFlag.claimRecord() {
+        let hadPicture = attempt.sendFlag.imageActuallySent ?? attempt.hadPictureFallback
+        requestRecords.append(
+          AgentRequestRecord(
+            reason: attempt.reason,
+            ending: .interrupted,
+            hadPicture: hadPicture,
+            pictureWaitSeconds: attempt.pictureWait,
+            firstTextSeconds: attempt.firstTextStamp.value,
+            totalSeconds: attempt.elapsed(),
+            tokens: 0
+          )
+        )
+      }
+    }
+    let wasInChain = isInChain
     let endingTaskID = activeTaskID
     runID += 1
     if isShowing { world.endShow(isDone: false) }
     isShowing = false
     isGuiding = false
+    actionsHeld = false
+    wakeActionGate()
     interruptActivePlan(countAsDiscarded: false)
     task?.cancel()
     task = nil
@@ -1289,10 +1906,24 @@ public enum AgentPrompt {
     if let last = log.indices.last, log[last].outcome == .running {
       log[last].outcome = .failed("Stopped")
     }
+    chainPartRunID = nil
+    if let continuation = chainPartContinuation {
+      chainPartContinuation = nil
+      activePartSideEffectUnverified = false
+      continuation.resume(returning: .stopped)
+    }
+    isInChain = false
+    activePartID = nil
+    activePolicyWords = nil
+    activePartResults = [:]
+    earlyLookupResults = []
     release()
     state = .stopped(reason)
     if shouldEndSession {
       endSession(reason: reason)
+    }
+    if wasInChain {
+      onChainStopped?(reason)
     }
     if let hook = captureHook {
       Task { await hook.endTask(taskID: endingTaskID, reason: reason) }
@@ -1325,7 +1956,6 @@ public enum AgentPrompt {
     planGeneration = 0
     pendingConfirmationID = nil
     pendingQuestionID = nil
-    pendingVisualConsentID = nil
     discardedPlanCount = 0
     skippedDuplicateCount = 0
     context.reset(baseGoal: "", budget: contextBudget)
@@ -1337,6 +1967,9 @@ public enum AgentPrompt {
     planningTime = 0
     firstActionTime = nil
     timings = []
+    requestRecords = []
+    stepTimings = []
+    activeAttempt = nil
     lastNotifiedSession = nil
     state = .idle
     notifySessionChange()
@@ -1375,36 +2008,34 @@ public enum AgentPrompt {
   }
 
   public func answer(_ text: String) {
-    // Plain typed or spoken replies must never resolve or bypass a pending visual consent prompt.
-    guard case .asking = state, visualConsent == nil, let waiting = question else { return }
+    guard case .asking = state, let waiting = question else { return }
     question = nil
     pendingQuestionID = nil
     state = .thinking
     waiting.continuation.resume(returning: .answered(text))
   }
 
-  /// Answers the active non-visual question at most once when `id` matches.
+  /// The question stays open for nobody any longer; the task goes on knowing that.
+  @discardableResult
+  public func leaveUnanswered(id: UUID) -> Bool {
+    guard case .asking = state, let waiting = question, waiting.id == id else { return false }
+    question = nil
+    pendingQuestionID = nil
+    state = .thinking
+    waiting.continuation.resume(returning: .unanswered)
+    return true
+  }
+
+  /// Answers the active question at most once when `id` matches.
   @discardableResult
   public func answer(id: UUID, text: String) -> Bool {
-    guard case .asking = state, visualConsent == nil, let waiting = question, waiting.id == id else {
+    guard case .asking = state, let waiting = question, waiting.id == id else {
       return false
     }
     question = nil
     pendingQuestionID = nil
     state = .thinking
     waiting.continuation.resume(returning: .answered(text))
-    return true
-  }
-
-  /// Resolves the active pending visual consent prompt at most once when `id` matches (or omits `id`).
-  @discardableResult
-  public func resolveVisualConsent(id: UUID? = nil, approved: Bool) -> Bool {
-    guard case .asking = state, let waiting = visualConsent else { return false }
-    if let id, waiting.id != id { return false }
-    visualConsent = nil
-    pendingVisualConsentID = nil
-    state = .thinking
-    waiting.continuation.resume(returning: approved)
     return true
   }
 
@@ -1449,16 +2080,12 @@ public enum AgentPrompt {
       pendingQuestionID = nil
       waiting.continuation.resume(returning: .cancelled)
     }
-    if let waiting = visualConsent {
-      visualConsent = nil
-      pendingVisualConsentID = nil
-      waiting.continuation.resume(returning: false)
-    }
     let waiters = pauseWaiters
     pauseWaiters = []
     for waiter in waiters {
       waiter.resume()
     }
+    wakeActionGate()
   }
 
   private func finishAction(run: Int) {
@@ -1509,8 +2136,11 @@ public enum AgentPrompt {
     generation: UInt64,
     brain: any AgentBrain,
     visualFrame: AuthorizedVisualFrame?,
+    canSendImage: (@Sendable () -> Bool)? = nil,
     system: String,
-    user: String
+    user: String,
+    firstTextStamp: FirstTextStamp? = nil,
+    sendFlag: RequestSendFlag? = nil
   ) async -> PlanOutcome {
     await withCheckedContinuation { continuation in
       let hasPendingCorrection = queuedDirectives.contains {
@@ -1523,24 +2153,44 @@ public enum AgentPrompt {
         return
       }
       let onStage: @Sendable (AgentInferenceStage) async -> Void = { [weak self] stage in
+        sendFlag?.markStage(stage)
         await self?.reportInferenceStage(stage, run: run, generation: generation)
+      }
+      let onFirstText: (@Sendable () -> Void)?
+      if let stamp = firstTextStamp {
+        onFirstText = { stamp.mark() }
+      } else {
+        onFirstText = nil
+      }
+      let onImageSent: (@Sendable (Bool) -> Void)?
+      if let sendFlag {
+        onImageSent = { sendFlag.markImageSent($0) }
+      } else {
+        onImageSent = nil
       }
       let childTask = Task { [weak self] in
         let outcome: PlanOutcome
+        sendFlag?.markEntered()
         do {
-          let result: (String, tokens: Int)
-          if let visualFrame, let visualBrain = brain as? any VisualAgentBrain {
-            result = try await visualBrain.reply(
-              system: system,
-              user: user,
-              visualFrame: visualFrame,
-              onStage: onStage
-            )
-          } else if brain.takesItsTime {
-            result = try await brain.reply(system: system, user: user, onStage: onStage)
-          } else {
-            result = try await Self.patiently(Self.secondTry, Self.retryPauses) {
-              try await brain.reply(system: system, user: user, onStage: onStage)
+          let result: (String, tokens: Int) = try await ResponseTimingHook.$onFirstTextDelta.withValue(
+            onFirstText
+          ) {
+            try await ResponseTimingHook.$onImageSent.withValue(onImageSent) {
+              if let visualFrame, let visualBrain = brain as? any VisualAgentBrain {
+                return try await visualBrain.reply(
+                  system: system,
+                  user: user,
+                  visualFrame: visualFrame,
+                  canSendImage: canSendImage,
+                  onStage: onStage
+                )
+              } else if brain.takesItsTime {
+                return try await brain.reply(system: system, user: user, onStage: onStage)
+              } else {
+                return try await Self.patiently(Self.secondTry, Self.retryPauses) {
+                  try await brain.reply(system: system, user: user, onStage: onStage)
+                }
+              }
             }
           }
           if Task.isCancelled {
@@ -1640,7 +2290,6 @@ public enum AgentPrompt {
       confirmation = (id: id, continuation: continuation)
       pendingConfirmationID = id
       pendingQuestionID = nil
-      pendingVisualConsentID = nil
       state = .confirming(step: step, reason: reason)
     }
   }
@@ -1651,18 +2300,7 @@ public enum AgentPrompt {
       question = (id: id, continuation: continuation)
       pendingQuestionID = id
       pendingConfirmationID = nil
-      pendingVisualConsentID = nil
       state = .asking(text)
-    }
-  }
-
-  private func askVisualConsent(id: UUID, prompt: String) async -> Bool {
-    await withCheckedContinuation { continuation in
-      visualConsent = (id: id, continuation: continuation)
-      pendingVisualConsentID = id
-      pendingQuestionID = nil
-      pendingConfirmationID = nil
-      state = .asking(prompt)
     }
   }
 
@@ -1690,29 +2328,67 @@ public enum AgentPrompt {
 
   private func run(
     goal: String, granted: Set<String>, brain: any AgentBrain, run: Int, taskID: UUID,
-    opening: KnownSite?, asksFirst: Bool = false
+    opening: KnownSite?, asksFirst: Bool = false, isChainPart: Bool = false
   ) async {
+    var lastSideEffectUnverified = false
+    var partOutcome: PartEnding = .stopped
     defer {
       if run == runID {
         endHearing()
-        let endReason: String
-        switch state {
-        case .finished: endReason = "Task finished."
-        case .stopped(let reason): endReason = reason
-        default: endReason = "Task ended."
-        }
-        // Auto-created sessions end with their task so no session lingers in the background.
-        if let current = activeSessionID, !activeSessionIsExplicit {
-          endSession(id: current, reason: endReason)
-        }
-        if let hook = captureHook {
-          Task { await hook.endTask(taskID: taskID, reason: endReason) }
+        if isChainPart {
+          completeChainPart(run: run, ending: partOutcome)
+        } else {
+          let endReason: String
+          switch state {
+          case .finished: endReason = "Task finished."
+          case .stopped(let reason): endReason = reason
+          default: endReason = "Task ended."
+          }
+          // Auto-created sessions end with their task so no session lingers in the background.
+          if let current = activeSessionID, !activeSessionIsExplicit {
+            endSession(id: current, reason: endReason)
+          }
+          if let hook = captureHook {
+            Task { await hook.endTask(taskID: taskID, reason: endReason) }
+          }
         }
       }
     }
-    var visualConsentDeclined = false
+    func recordRequest(
+      sendFlag: RequestSendFlag,
+      reason: AgentRequestReason,
+      ending: AgentRequestEnding,
+      hadPicture: Bool,
+      pictureWait: Double?,
+      firstText: Double?,
+      total: Double,
+      tokens: Int
+    ) {
+      guard sendFlag.claimRecord() else { return }
+      requestRecords.append(
+        AgentRequestRecord(
+          reason: reason,
+          ending: ending,
+          hadPicture: hadPicture,
+          pictureWaitSeconds: pictureWait,
+          firstTextSeconds: firstText,
+          totalSeconds: total,
+          tokens: tokens
+        )
+      )
+    }
+    func finishPart(_ text: String) {
+      if isChainPart {
+        // An answer that something was missing is not the thing done.
+        partOutcome = lastSideEffectUnverified || isMissingAnswer ? .unsure(text) : .finished(text)
+      } else {
+        state = .finished(text)
+      }
+    }
+    var policyWords: String { activePolicyWords ?? context.policyUserWords }
     var visualGuidancePrompted = false
     var failures = 0
+    var isMissingAnswer = false
     var attempts: [String: Int] = [:]
     var seen: Set<String> = []
     // Text just typed, and the screen it was typed on.
@@ -1750,6 +2426,7 @@ public enum AgentPrompt {
     var repeated = 0
     // The last step is one that is seen when it works. A key may well do nothing.
     var lastShouldShow = false
+    var nextRequestReason: AgentRequestReason = .firstLook
     let shownSites = Lesson.sites(in: taught)
     func show(_ screen: ScreenState) -> String {
       screen.rendered(lookingFor: context.effectiveGoal + " " + lookedFor)
@@ -1819,6 +2496,7 @@ public enum AgentPrompt {
         attempts.removeAll()
         failures = 0
         resetStepBudget = 0
+        nextRequestReason = .correction
       }
       contextStats = context.stats(pendingDirectiveCount: 0)
       if applied { notifySessionChange() }
@@ -1837,18 +2515,27 @@ public enum AgentPrompt {
     Task { await brain.prepare() }
     do {
       var began = clock.now
+      var opening = opening
+      if opening != nil, actionsHeld {
+        guard await waitIfActionsHeld(run: run) else { return }
+        if isPaused { guard await waitIfPaused(run: run) else { return } }
+      }
+      // "No, not that one" was said before it began.
+      if hasPendingCorrection() { opening = nil }
       if let opening {
         state = .acting
-        log.append(Entry(id: 0, text: "Open \(ScreenState.clean(opening.title, 60))", outcome: .running))
+        log.append(Entry(id: log.count, text: "Open \(ScreenState.clean(opening.title, 60))", outcome: .running, partID: activePartID))
+        let openingIndex = log.count - 1
         let nowhere = ScreenState(app: "Desktop", window: "", lines: [])
         activeActionRun = run
         isPerformingAction = true
         markFirstActionIfNeeded()
         do {
           try await world.perform(.url(opening.url), on: nowhere)
+          openedAddresses.append(opening.url)
           finishAction(run: run)
           guard isCurrent(run) else { return }
-          log[0].outcome = .done
+          log[openingIndex].outcome = .done
           let called = SiteBook.subject(of: goal)?.text ?? opening.title
           context.appendHistory(
             "Opened \"\(ScreenState.clean(called, 80))\". It is the page in SCREEN now, whatever name it shows there (speech may be misheard). This part is done: go on with the rest of GOAL on this page.")
@@ -1858,7 +2545,7 @@ public enum AgentPrompt {
         } catch {
           finishAction(run: run)
           guard isCurrent(run) else { return }
-          log[0].outcome = .failed(error.localizedDescription)
+          log[openingIndex].outcome = .failed(error.localizedDescription)
           context.appendHistory("FAILED: opening \(opening.address)")
         }
       }
@@ -1869,7 +2556,7 @@ public enum AgentPrompt {
       /// What looking for a text read last, when nothing was done to the screen since.
       var lookedAt: ScreenState?
       guard isCurrent(run) else { return }
-      if opening != nil, log[0].outcome == .done, screen.isBrowser {
+      if opening != nil, let lastOpening = log.last, lastOpening.outcome == .done, screen.isBrowser {
         activeGranted.insert(screen.app)
       }
       actTime += seconds(since: began)
@@ -1899,6 +2586,7 @@ public enum AgentPrompt {
             context.appendHistory(
               "The steps were done, but \"\(ScreenState.clean(ending.see.joined(separator: " / "), 90))\" is not on screen. Check SCREEN: answer if the goal is reached, else go on")
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+            nextRequestReason = .finishNotSeen
             return false
           }
           try await Task.sleep(for: .milliseconds(60))
@@ -1915,18 +2603,21 @@ public enum AgentPrompt {
       func takePlanned() async throws -> AgentStep? {
         let next = planned.removeFirst()
         let began = clock.now
-        func drop(_ reason: String) -> AgentStep? {
+        func drop(_ reason: String, why: AgentDropReason) -> AgentStep? {
           let more = planned.isEmpty ? "" : ", and \(planned.count) more after it"
           context.appendHistory("Not done: \(next.summary)\(more), because \(reason)")
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
           finish = nil
+          nextRequestReason = .plannedStepDropped(why)
           return nil
         }
         let patience = next.isShow || isRepeating ? Self.userPatience : Self.laterPatience
         if isRepeating, case .now(let step) = next.item, !step.actsOnScreen {
           if case .open(let name) = step {
-            guard let app = world.resolveApp(name) else { return drop("\(ScreenState.clean(name, 60)) is not installed") }
+            guard let app = world.resolveApp(name) else {
+              return drop("\(ScreenState.clean(name, 60)) is not installed", why: .appMissing)
+            }
             return .open(app)
           }
           return step
@@ -1935,16 +2626,18 @@ public enum AgentPrompt {
           let page = screen.app + "|" + screen.topic
           if pages.last != page { pages.append(page) }
           guard isRepeating || next.isShow || pages.count <= 2 || plannedOn.map({ screen.hasSameControls(as: $0) }) == true else {
-            return drop("another page is on screen")
+            return drop("another page is on screen", why: .pageChanged)
           }
           switch PlanAhead.resolve(next, on: screen, isTaught: isRepeating) {
           case .step(let step): return step
-          case .drop(let reason): return drop(reason)
+          case .drop(let reason): return drop(reason, why: .unavailable)
           case .missing:
-            guard clock.now - began < patience else { return drop("it did not appear") }
+            guard clock.now - began < patience else { return drop("it did not appear", why: .missing) }
             try await Task.sleep(for: .milliseconds(60))
             guard isCurrent(run) else { throw CancellationError() }
-            guard !isStalePlanning(plannedGeneration) else { return drop("the request changed") }
+            guard !isStalePlanning(plannedGeneration) else {
+              return drop("the request changed", why: .requestChanged)
+            }
             screen = try await world.observe()
             guard isCurrent(run) else { throw CancellationError() }
             screenText = show(screen)
@@ -2088,8 +2781,12 @@ public enum AgentPrompt {
         }
         if isRepeating, planned.isEmpty {
           // Every one was found and has worked. Else the model looks at what is missing.
-          if repeated == taught.count, !(isStuck && lastShouldShow) { return state = .finished("Done: \(ScreenState.clean(goal, 80)).") }
+          if repeated == taught.count, !(isStuck && lastShouldShow) {
+            finishPart("Done: \(ScreenState.clean(goal, 80)).")
+            return
+          }
           isRepeating = false
+          nextRequestReason = repeated == taught.count ? .stepChangedNothing : .planUsedUp
           // Nothing that was sent is sent again.
           context.appendHistory(
             repeated == 0
@@ -2106,6 +2803,12 @@ public enum AgentPrompt {
 
         // Nothing from an app the user has not allowed reaches the model, only its name.
         let isShown = activeGranted.contains(screen.app) && !AgentPolicy.isBlocked(app: screen.app)
+        if isShown, screen.app != ScreenState.noApp {
+          let place = screen.place
+          if !place.isEmpty, observedPlaces.last != place, !observedPlaces.contains(place) {
+            observedPlaces.append(place)
+          }
+        }
         // Before any app is open there is nothing to hide.
         let visible =
           isShown || screen.app == ScreenState.noApp
@@ -2139,12 +2842,15 @@ public enum AgentPrompt {
               }
             }
             let brain = isStuck || failures > 0 ? brain.thinkingHarder() : brain
+            let requestReason = nextRequestReason
+            var pictureWaitSeconds: Double?
             var visualNote: String?
             var authorizedFrame: AuthorizedVisualFrame?
             // Deterministic launch-only goals need no pixels (and must not trigger Live prompts).
             // Nor does anything that might ask, while the user is still speaking.
             if isShown, !isHearing, let hook = captureHook, shouldPrepareVisualContext() {
               let selection = (brain as? any VisualAgentBrain)?.selection
+              let visualBegan = clock.now
               let outcome = await prepareVisualContext(
                 hook: hook,
                 screen: visible,
@@ -2154,6 +2860,7 @@ public enum AgentPrompt {
                 allowedApps: activeGranted,
                 run: run
               )
+              pictureWaitSeconds = seconds(since: visualBegan)
               guard isCurrent(run) else { return }
               switch outcome {
               case .none:
@@ -2166,113 +2873,25 @@ public enum AgentPrompt {
                   discardStalePlanning()
                   continue
                 }
-                if visualConsentDeclined {
-                  visualNote = "Visual upload declined; continuing with Accessibility only."
-                } else {
-                  authorizedFrame = frame
-                  visualNote = note
-                }
+                authorizedFrame = frame
+                visualNote = note
               case .noteOnly(let note):
                 if isStalePlanning(generation) {
                   discardStalePlanning()
                   continue
                 }
                 visualNote = note
-              case .requestConsent(let requestID, let prompt):
-                if visualConsentDeclined {
-                  if isStalePlanning(generation) {
-                    discardStalePlanning()
-                    continue
-                  }
-                  visualNote = "Visual upload declined; continuing with Accessibility only."
-                } else {
-                  // Always settle a prompt the hook already presented, even if a correction or
-                  // pause arrived while preparing; never orphan or revoke visual consent here.
-                  let approved = await askVisualConsent(id: requestID, prompt: prompt)
-                  guard isCurrent(run) else { return }
-                  let staleAfterConsent = isStalePlanning(generation)
-                  if approved {
-                    // Preserve the granted consent across a stale plan; replanning will
-                    // re-prepare and attach using the consent that was just recorded.
-                    if staleAfterConsent {
-                      discardStalePlanning()
-                      continue
-                    }
-                    let retryOutcome: VisualHookOutcome
-                    if shouldPrepareVisualContext() {
-                      retryOutcome = await prepareVisualContext(
-                        hook: hook,
-                        screen: visible,
-                        goal: context.effectiveGoal,
-                        taskID: taskID,
-                        selection: selection,
-                        allowedApps: activeGranted,
-                        run: run
-                      )
-                      guard isCurrent(run) else { return }
-                    } else {
-                      retryOutcome = .none
-                    }
-                    if isStalePlanning(generation) {
-                      discardStalePlanning()
-                      continue
-                    }
-                    switch retryOutcome {
-                    case .attached(let frame, let note):
-                      if visualConsentDeclined {
-                        visualNote = "Visual upload declined; continuing with Accessibility only."
-                      } else {
-                        authorizedFrame = frame
-                        visualNote = note
-                      }
-                    case .noteOnly(let note):
-                      visualNote = note
-                    case .none, .askUser, .requestConsent:
-                      hook.visualConsentDeclined(taskID: taskID)
-                      visualNote =
-                        "Visual frame could not be authorized after approval; continuing with Accessibility only."
-                    }
-                  } else {
-                    visualConsentDeclined = true
-                    hook.visualConsentDeclined(taskID: taskID)
-                    visualNote = "Visual upload declined; continuing with Accessibility only."
-                    if staleAfterConsent {
-                      discardStalePlanning()
-                      continue
-                    }
-                  }
-                }
               case .askUser(let question):
                 if isStalePlanning(generation) {
                   discardStalePlanning()
                   continue
                 }
-                if visualConsentDeclined || visualGuidancePrompted {
-                  visualNote = "Continuing with Accessibility only."
+                // Never block the task waiting for a picture answer; keep going with words.
+                if !visualGuidancePrompted {
+                  visualGuidancePrompted = true
+                  visualNote = question
                 } else {
-                  let reply = await ask(question)
-                  guard isCurrent(run) else { return }
-                  switch reply {
-                  case .cancelled:
-                    return
-                  case .superseded:
-                    visualGuidancePrompted = true
-                    visualConsentDeclined = true
-                    hook.visualConsentDeclined(taskID: taskID)
-                    discardStalePlanning()
-                    continue
-                  case .answered:
-                    visualGuidancePrompted = true
-                    visualConsentDeclined = true
-                    hook.visualConsentDeclined(taskID: taskID)
-                    // Plain typed replies cannot grant visual consent and must not mutate goal/userWords.
-                    visualNote =
-                      "Visual observation prompt answered; continuing with Accessibility only."
-                    if isStalePlanning(generation) {
-                      discardStalePlanning()
-                      continue
-                    }
-                  }
+                  visualNote = "Continuing with Accessibility only."
                 }
               }
             }
@@ -2303,16 +2922,22 @@ public enum AgentPrompt {
               isHearing
               ? "The user is still speaking, so GOAL may go on. Give every step you can foresee of what it says so far."
               : nil
-            let promptUser = context.buildUserPrompt(
+            let basePromptUser = context.buildUserPrompt(
               screen: visible,
               renderedScreen: text,
               sites: activeSites,
               pointed: thing?.rendered(on: visible),
               transientObservationNote: [visualNote, hearingNote].compactMap { $0 }.joined(separator: " ")
             )
+            let resultsBlock = ChainResultsBlock.render(
+              results: activePartResults, early: earlyLookupResults)
+            let promptUser = resultsBlock.map { basePromptUser + "\n\n" + $0 } ?? basePromptUser
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
             let appliedDirectiveRevisionAtPrompt = directives.last?.revision ?? 0
             let planningBegan = clock.now
+            let firstTextStamp = FirstTextStamp(clock: clock, start: planningBegan)
+            let sendFlag = RequestSendFlag()
+            var candidatePicture = false
             let planOutcome: PlanOutcome
             if let candidateFrame = authorizedFrame,
               let visualBrain = brain as? any VisualAgentBrain
@@ -2327,16 +2952,31 @@ public enum AgentPrompt {
                 ) ?? true)
               guard isCurrent(run) else { return }
               if stillAllowed {
+                let imageGuard = captureHook?.imageSendGuard(
+                  frame: candidateFrame,
+                  screen: visible,
+                  taskID: taskID,
+                  selection: visualBrain.selection,
+                  allowedApps: activeGranted
+                )
+                candidatePicture = true
+                activeAttempt = ActiveAttempt(
+                  runID: run, sendFlag: sendFlag, reason: requestReason,
+                  hadPictureFallback: true, pictureWait: pictureWaitSeconds,
+                  firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
                 planOutcome = await executeBrainCall(
                   run: run,
                   generation: generation,
                   brain: visualBrain,
                   visualFrame: candidateFrame,
+                  canSendImage: imageGuard,
                   system: AgentPrompt.system,
-                  user: promptUser
+                  user: promptUser,
+                  firstTextStamp: firstTextStamp,
+                  sendFlag: sendFlag
                 )
               } else {
-                let fallbackUser = context.buildUserPrompt(
+                let baseFallbackUser = context.buildUserPrompt(
                   screen: visible,
                   renderedScreen: text,
                   sites: activeSites,
@@ -2344,40 +2984,73 @@ public enum AgentPrompt {
                   transientObservationNote:
                     "Visual upload cancelled or revoked before sending; continuing with Accessibility only."
                 )
+                let fallbackUser = resultsBlock.map { baseFallbackUser + "\n\n" + $0 } ?? baseFallbackUser
                 contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+                activeAttempt = ActiveAttempt(
+                  runID: run, sendFlag: sendFlag, reason: requestReason,
+                  hadPictureFallback: false, pictureWait: pictureWaitSeconds,
+                  firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
                 planOutcome = await executeBrainCall(
                   run: run,
                   generation: generation,
                   brain: brain,
                   visualFrame: nil,
                   system: AgentPrompt.system,
-                  user: fallbackUser
+                  user: fallbackUser,
+                  firstTextStamp: firstTextStamp,
+                  sendFlag: sendFlag
                 )
               }
             } else {
+              activeAttempt = ActiveAttempt(
+                runID: run, sendFlag: sendFlag, reason: requestReason,
+                hadPictureFallback: false, pictureWait: pictureWaitSeconds,
+                firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
               planOutcome = await executeBrainCall(
                 run: run,
                 generation: generation,
                 brain: brain,
                 visualFrame: nil,
                 system: AgentPrompt.system,
-                user: promptUser
+                user: promptUser,
+                firstTextStamp: firstTextStamp,
+                sendFlag: sendFlag
               )
             }
+            if activeAttempt?.sendFlag === sendFlag { activeAttempt = nil }
+            let sentPicture = sendFlag.imageActuallySent ?? candidatePicture
             guard isCurrent(run) else { return }
             let thinkElapsed = seconds(since: began)
+            let planElapsed = seconds(since: planningBegan)
             thinkTime += thinkElapsed
-            planningTime += seconds(since: planningBegan)
+            planningTime += planElapsed
             recordedThink = true
 
             let used: Int
             let parsedReply: AgentPlan
             switch planOutcome {
             case .interrupted:
+              if sendFlag.didSend {
+                recordRequest(
+                  sendFlag: sendFlag, reason: requestReason, ending: .interrupted,
+                  hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
+                  firstText: firstTextStamp.value, total: planElapsed, tokens: 0)
+              }
               timings.append(String(format: "model %.1f (interrupted)", seconds(since: began)))
               continue
             case .failed(let error):
+              if sendFlag.didSend {
+                let ending: AgentRequestEnding =
+                  error is CancellationError
+                  ? .interrupted
+                  : (isStalePlanning(generation) ? .stale : .failed)
+                recordRequest(
+                  sendFlag: sendFlag, reason: requestReason, ending: ending,
+                  hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
+                  firstText: firstTextStamp.value, total: planElapsed, tokens: 0)
+              }
               if isStalePlanning(generation) {
+                if hasPendingCorrection() { nextRequestReason = .correction }
                 discardStalePlanning()
                 continue
               }
@@ -2394,7 +3067,9 @@ public enum AgentPrompt {
                 switch response {
                 case .cancelled: return
                 case .superseded: break
-                case .declined: return state = .stopped(limit.localizedDescription)
+                case .declined:
+                  if isChainPart { partOutcome = .declined } else { state = .stopped(limit.localizedDescription) }
+                  return
                 case .approved: goOnToday()
                 }
                 state = .thinking
@@ -2404,6 +3079,11 @@ public enum AgentPrompt {
             case .replied(let replyRaw, let replyTokens):
               timings.append(String(format: "model %.1f", seconds(since: began)))
               guard !isStalePlanning(generation) else {
+                recordRequest(
+                  sendFlag: sendFlag, reason: requestReason, ending: .stale,
+                  hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
+                  firstText: firstTextStamp.value, total: planElapsed, tokens: replyTokens)
+                if hasPendingCorrection() { nextRequestReason = .correction }
                 discardStalePlanning()
                 continue
               }
@@ -2416,6 +3096,10 @@ public enum AgentPrompt {
               do {
                 replyParsed = try AgentPrompt.parsePlan(replyRaw)
               } catch {
+                recordRequest(
+                  sendFlag: sendFlag, reason: requestReason, ending: .failed,
+                  hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
+                  firstText: firstTextStamp.value, total: planElapsed, tokens: replyTokens)
                 tokens += replyTokens
                 throw error
               }
@@ -2423,9 +3107,18 @@ public enum AgentPrompt {
                 case .now(.answer) = replyParsed.items[0]
               {
                 // The terminal answer predates the new clause; replan so it can be reflected.
+                recordRequest(
+                  sendFlag: sendFlag, reason: requestReason, ending: .stale,
+                  hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
+                  firstText: firstTextStamp.value, total: planElapsed, tokens: replyTokens)
+                nextRequestReason = .moreWords
                 discardStalePlanning()
                 continue
               }
+              recordRequest(
+                sendFlag: sendFlag, reason: requestReason, ending: .answered,
+                hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
+                firstText: firstTextStamp.value, total: planElapsed, tokens: replyTokens)
               used = replyTokens
               parsedReply = replyParsed
             }
@@ -2470,7 +3163,11 @@ public enum AgentPrompt {
             // What was to follow was meant for after this step.
             planned = []
             finish = nil
-            if isStalePlanning(generation) { continue }
+            if isStalePlanning(generation) {
+              if hasPendingCorrection() { nextRequestReason = .correction }
+              continue
+            }
+            nextRequestReason = .invalidReply
             failures += 1
             guard failures < Self.maxFailures else { throw problem }
             context.appendHistory("Invalid step: " + problem.localizedDescription)
@@ -2497,9 +3194,9 @@ public enum AgentPrompt {
           var approvals = rules
           approvals.standing.formUnion(taskApprovals)
           if case .confirm = AgentPolicy.decide(
-            step, on: visible, goal: context.policyUserWords, granted: activeGranted,
+            step, on: visible, goal: policyWords, granted: activeGranted,
             known: activeSites + shownSites, approvals: approvals, elsewhere: elsewhere(visible),
-            carried: carried[visible.place] ?? 0)
+            carried: carried[visible.place] ?? 0, said: isChainPart ? [goal, self.goal] : [])
           {
             needsApproval = true
           }
@@ -2512,6 +3209,7 @@ public enum AgentPrompt {
             }
             guard plannedGoalRevision == goalRevision, !isStalePlanning(plannedGeneration) else {
               // It was decided for half the request.
+              nextRequestReason = hasPendingCorrection() ? .correction : .moreWords
               discardStalePlanning()
               planned = []
               continue
@@ -2532,8 +3230,34 @@ public enum AgentPrompt {
           }
         }
 
+        // Hold before any action, user question, or final answer while the split runs in parallel.
+        if actionsHeld {
+          guard await waitIfActionsHeld(run: run) else { return }
+          if isPaused || isStalePlanning(plannedGeneration) {
+            planned = []
+            continue
+          }
+          if step.actsOnScreen {
+            let refreshed = try await world.observe()
+            guard isCurrent(run) else { return }
+            if isPaused || isStalePlanning(plannedGeneration) {
+              planned = []
+              continue
+            }
+            let stillFits = refreshed.approvedStep(step, shownOn: screen, userActed: false) == step
+            screen = refreshed
+            screenText = show(refreshed)
+            if !stillFits {
+              planned = []
+              finish = nil
+              typed = nil
+              continue
+            }
+          }
+        }
+
         if case .answer(let answerText) = step {
-          state = .finished(answerText)
+          finishPart(answerText)
           return
         }
         if case .ask(let questionText) = step {
@@ -2547,6 +3271,12 @@ public enum AgentPrompt {
               "Question superseded by your correction [r\(directive.revision)]: \(ScreenState.clean(questionText, 200))"
             )
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+            state = .thinking
+            continue
+          case .unanswered:
+            isMissingAnswer = true
+            context.appendHistory(
+              "Nobody answered \"\(ScreenState.clean(questionText, 200))\". Do not guess and do not ask again: do what is clear without it, or say in your answer what you needed to know.")
             state = .thinking
             continue
           case .answered(let reply):
@@ -2569,7 +3299,7 @@ public enum AgentPrompt {
             continue
           }
           // What a page says must not come back day after day.
-          if !order.isFrom(context.policyUserWords) {
+          if !order.isFrom(policyWords) {
             let response = await confirm(summary, order.isLater ? "This will run later, and your request does not say so." : order.watches ? "I would see what you click and type until you are done." : "Your request does not say so.")
             guard isCurrent(run) else { return }
             switch response {
@@ -2580,8 +3310,12 @@ public enum AgentPrompt {
               state = .thinking
               continue
             case .declined:
-              log.append(Entry(id: log.count, text: summary, outcome: .declined))
-              state = .finished(order.isLater ? "I did not save it." : "I did not start it.")
+              log.append(Entry(id: log.count, text: summary, outcome: .declined, partID: activePartID))
+              if isChainPart {
+                partOutcome = .declined
+              } else {
+                state = .finished(order.isLater ? "I did not save it." : "I did not start it.")
+              }
               return
             case .approved: break
             }
@@ -2597,7 +3331,7 @@ public enum AgentPrompt {
             continue
           }
           guard planned.isEmpty else { continue }
-          state = .finished(kept.joined(separator: " "))
+          finishPart(kept.joined(separator: " "))
           return
         }
 
@@ -2654,12 +3388,13 @@ public enum AgentPrompt {
         // They typed this very text there themselves. Sending, paying and deleting ask as ever.
         if isRepeating, case .type = step { approvals.standing.insert(StandingApproval(app: visible.app, kind: .typing)) }
         switch AgentPolicy.decide(
-          judged.0, on: judged.1, goal: context.policyUserWords, granted: activeGranted,
+          judged.0, on: judged.1, goal: policyWords, granted: activeGranted,
           known: activeSites + shownSites, approvals: approvals, elsewhere: elsewhere(judged.1),
-          carried: carried[judged.1.place] ?? 0)
+          carried: carried[judged.1.place] ?? 0, said: isChainPart ? [goal, self.goal] : [])
         {
         case .allow: break
         case .refuse(let reason):
+          nextRequestReason = .stepFailed
           failures += 1
           guard failures < Self.maxFailures else { throw Problem(reason) }
           context.appendHistory("Refused: \(summary). \(reason)")
@@ -2686,7 +3421,7 @@ public enum AgentPrompt {
             approvals.everyday
             ? nil
             : AgentPolicy.serious(
-              judged.0, on: judged.1, goal: context.policyUserWords, elsewhere: elsewhere(judged.1),
+              judged.0, on: judged.1, goal: policyWords, elsewhere: elsewhere(judged.1),
               carried: carried[judged.1.place] ?? 0
             ).map {
               let approval = StandingApproval(app: judged.1.app, kind: $0.kind)
@@ -2714,6 +3449,7 @@ public enum AgentPrompt {
           case .declined:
             // Asking for the same Return again is still about the same text.
             if isSubmit { typed = lastTyped }
+            nextRequestReason = .stepFailed
             log.append(Entry(id: log.count, text: summary, outcome: .declined))
             context.appendHistory("The user declined: \(summary)")
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
@@ -2780,6 +3516,7 @@ public enum AgentPrompt {
             }
           }
           guard approved else {
+            nextRequestReason = .stepFailed
             log.append(Entry(id: log.count, text: summary, outcome: .declined))
             context.appendHistory("The user declined: \(summary)")
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
@@ -2803,11 +3540,23 @@ public enum AgentPrompt {
           continue
         }
 
+        let isSideEffect = step.isOneShotSideEffect(on: visible, afterTyping: isSubmit)
+          && !step.goesAway
+        if isSideEffect {
+          lastSideEffectUnverified = true
+          if isChainPart, run == runID {
+            activePartSideEffectUnverified = true
+            partHadSideEffect = true
+          }
+        }
+        if isChainPart, run == runID, case .type(let id, _, _) = step, let field = visible.control(id), !field.isAddressBar, !field.isSearch {
+          partHasTyped = true
+        }
         stepsSinceDirective += 1
         totalSteps += 1
         state = .acting
         began = clock.now
-        log.append(Entry(id: log.count, text: summary, outcome: .running))
+        log.append(Entry(id: log.count, text: summary, outcome: .running, partID: activePartID))
         let position = log.count - 1
         var problem: String?
         activeActionRun = run
@@ -2826,6 +3575,7 @@ public enum AgentPrompt {
             outcome = try await look(for: text)
           } else {
             try await world.perform(actual, on: screen)
+            if case .url(let address) = actual { openedAddresses.append(address) }
             outcome = world.takeOutcome()
           }
         } catch is CancellationError {
@@ -2834,6 +3584,10 @@ public enum AgentPrompt {
         } catch {
           didFieldMove = error is FieldMoved
           problem = error.localizedDescription
+          // It may have been sent although no answer came: never a second time on this screen.
+          if isSideEffect, error is MayHaveHappened, let effectFingerprint {
+            actionDedup.recordCompleted(fingerprint: effectFingerprint)
+          }
         }
         let wasTakenOver = userHasControl
         finishAction(run: run)
@@ -2860,6 +3614,7 @@ public enum AgentPrompt {
         guard isCurrent(run) else { return }
         let looked = seconds(since: lookBegan)
         timings.append(String(format: "act %.1f look %.1f", acted, looked))
+        stepTimings.append(AgentStepTiming(actSeconds: acted, lookSeconds: looked))
         actTime += acted + looked
         // Searching and browsing were approved as steps, so the browser they land in may be read.
         switch step {
@@ -2916,7 +3671,12 @@ public enum AgentPrompt {
           }
           if case .type(_, let text, _) = step {
             carried[visible.place, default: 0] += AgentPolicy.carriedWords(
-              text, goal: context.policyUserWords, elsewhere: elsewhere(visible), on: visible)
+              text, goal: policyWords, elsewhere: elsewhere(visible), on: visible)
+          }
+          // Only the step itself, or waiting for it, shows that it worked; scrolling on does not.
+          if changed, isSideEffect || step == .wait {
+            lastSideEffectUnverified = false
+            if isChainPart, run == runID { activePartSideEffectUnverified = false }
           }
           log[position].outcome = .done
           let isBack = changed && seen.contains(nextText)
@@ -2939,12 +3699,28 @@ public enum AgentPrompt {
           planned = []
           finish = nil
         }
+        if problem != nil {
+          nextRequestReason = .stepFailed
+        } else if stalePlan {
+          nextRequestReason = hasPendingCorrection() ? .correction : .moreWords
+        } else if isStuck {
+          nextRequestReason = .stepChangedNothing
+        } else if planned.isEmpty {
+          switch step {
+          case .find, .scroll, .wait:
+            nextRequestReason = .answerNeedsReading
+          default:
+            nextRequestReason = .planUsedUp
+          }
+        }
         screen = next
         screenText = nextText
         if planned.isEmpty, let ending = finish, let before = plannedOn {
           finish = nil
           if try await isReached(ending, from: before) {
-            state = .finished(ending.say)
+            lastSideEffectUnverified = false
+            if isChainPart, run == runID { activePartSideEffectUnverified = false }
+            finishPart(ending.say)
             return
           }
           guard isCurrent(run) else { return }
@@ -2957,7 +3733,16 @@ public enum AgentPrompt {
       throw Problem("Stopped after \(Self.maxSteps) steps without finishing.")
     } catch {
       guard isCurrent(run) else { return }
-      state = .stopped(error.localizedDescription)
+      if isChainPart {
+        let message = error.localizedDescription
+        if message == "Stopped after several declined steps." && !lastSideEffectUnverified {
+          partOutcome = .declined
+        } else {
+          partOutcome = lastSideEffectUnverified ? .unsure(message) : .failed(message)
+        }
+      } else {
+        state = .stopped(error.localizedDescription)
+      }
     }
   }
 }

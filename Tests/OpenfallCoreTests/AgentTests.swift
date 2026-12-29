@@ -67,7 +67,9 @@ actor AgentScriptedBrain: AgentBrain {
   var mailDeletedCount = 0
   var performed: [AgentStep] = []
   var failingStep: AgentStep?
-  var failure: Problem?
+  var failure: (any Error)?
+  /// Also those that failed.
+  var attempted: [AgentStep] = []
   var performDelay: Duration?
   var ignoresCancellationForPerformDelay = false
 
@@ -165,6 +167,7 @@ actor AgentScriptedBrain: AgentBrain {
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    attempted.append(step)
     if let performDelay {
       if ignoresCancellationForPerformDelay {
         await Task.detached {
@@ -1718,7 +1721,6 @@ struct AgentTests {
     expect(!stopLoop.isPaused && stopLoop.pausedReason == nil)
     expect(stopLoop.pendingQuestionID == nil)
     expect(stopLoop.pendingConfirmationID == nil)
-    expect(stopLoop.pendingVisualConsentID == nil)
     expect(!stopLoop.answer(id: stopQuestionID, text: "Too late"))
     expect(!stopLoop.resume())
     try await Task.sleep(for: .milliseconds(25))
@@ -1791,121 +1793,24 @@ struct AgentTests {
   }
 
   func visualConsentSurvivesCorrectionPauseAndDecline() async throws {
-    let requestID = UUID()
+    // Picture permission questions never block AgentLoop; `.askUser` becomes a quiet note and continues.
     let world = AgentTestWorld()
     let brain = AgentScriptedBrain(replies: [
-      try json(["do": "answer", "text": "After consent."]),
+      try json(["do": "answer", "text": "Continued without blocking."]),
     ])
     let hook = AgentFakeVisualHook([
-      .requestConsent(id: requestID, prompt: "Allow sending this frame?"),
-      .noteOnly("Approved frame attached."),
+      .askUser("Allow sending this frame?"),
     ])
     let loop = AgentLoop(world: world)
     loop.captureHook = hook
     loop.start(goal: "Check the chart", granted: ["Brave Browser"], brain: brain)
-    try await waitUntil("visual consent requested") {
-      loop.pendingVisualConsentID == requestID
+    try await waitForState(loop, "finished without blocking") {
+      $0 == .finished("Continued without blocking.")
     }
-    let initial = loop.sessionSnapshot
-    expect(
-      initial.phase
-        == .asking(id: requestID, text: "Allow sending this frame?", isVisualConsent: true))
-    loop.answer("approved")
-    expect(loop.pendingVisualConsentID == requestID)
-    let result = loop.correct("Actually summarize the chart briefly.", source: .typed)
-    guard case .accepted(_, let revision, let interrupted) = result else {
-      expect(false)
-      return
-    }
-    expect(revision == 1 && !interrupted)
-    let afterCorrection = loop.sessionSnapshot
-    expect(afterCorrection.pendingVisualConsentID == requestID)
-    expect(
-      afterCorrection.phase
-        == .asking(id: requestID, text: "Allow sending this frame?", isVisualConsent: true))
-    expect(hook.declinedTaskIDs.isEmpty)
-    expect(!loop.answer(id: requestID, text: "allow"))
-    expect(!loop.resolveVisualConsent(id: UUID(), approved: true))
-    expect(loop.resolveVisualConsent(id: requestID, approved: true))
-    expect(!loop.resolveVisualConsent(id: requestID, approved: false))
-    try await waitForState(loop, "finished after consent") {
-      $0 == .finished("After consent.")
-    }
-    expect(hook.declinedTaskIDs.isEmpty)
-    expect(hook.prepareCalls == 2)
+    expect(hook.prepareCalls == 1)
     let prompts = await brain.prompts
     expect(prompts.count == 1)
-    expect(prompts[0].contains("Actually summarize the chart briefly."))
-    expect(prompts[0].contains("USER UPDATES"))
-    expect(prompts[0].contains("Approved frame attached."))
-    expect(loop.sessionSnapshot.discardedPlanCount >= 1)
-    expect(loop.sessionSnapshot.appliedDirectiveCount == 1)
-
-    // Pausing preserves the visual prompt; approval is not acted on until resume.
-    let pausedID = UUID()
-    let pausedWorld = AgentTestWorld()
-    let pausedBrain = AgentScriptedBrain(replies: [
-      try json(["do": "answer", "text": "After pause."]),
-    ])
-    let pausedHook = AgentFakeVisualHook([
-      .requestConsent(id: pausedID, prompt: "Allow frame?"),
-      .noteOnly("Frame after pause."),
-    ])
-    let pausedLoop = AgentLoop(world: pausedWorld)
-    pausedLoop.captureHook = pausedHook
-    pausedLoop.start(goal: "Read chart", granted: ["Brave Browser"], brain: pausedBrain)
-    try await waitUntil("second visual prompt") {
-      pausedLoop.pendingVisualConsentID == pausedID
-    }
-    expect(pausedLoop.pause("Hold consent."))
-    let pausedSnapshot = pausedLoop.sessionSnapshot
-    expect(pausedSnapshot.phase == .paused(reason: "Hold consent.", waitingForUser: true))
-    expect(pausedSnapshot.pendingVisualConsentID == pausedID)
-    expect(pausedLoop.resolveVisualConsent(id: pausedID, approved: true))
-    expect(pausedLoop.sessionSnapshot.phase == .paused(reason: "Hold consent.", waitingForUser: false))
-    try await Task.sleep(for: .milliseconds(25))
-    expect((await pausedBrain.prompts).isEmpty)
-    expect(pausedLoop.resume())
-    try await waitForState(pausedLoop, "finished after paused consent") {
-      $0 == .finished("After pause.")
-    }
-    expect(pausedHook.declinedTaskIDs.isEmpty)
-    expect(pausedHook.prepareCalls == 2)
-    let pausedPrompts = await pausedBrain.prompts
-    expect(pausedPrompts.count == 1)
-    expect(pausedPrompts[0].contains("Frame after pause."))
-
-    // Declining after a correction records the decline once and keeps Accessibility fallback.
-    let declinedID = UUID()
-    let declinedWorld = AgentTestWorld()
-    let declinedBrain = AgentScriptedBrain(replies: [
-      try json(["do": "answer", "text": "Continued without images."]),
-    ])
-    let declinedHook = AgentFakeVisualHook([
-      .requestConsent(id: declinedID, prompt: "Allow preview?"),
-      .requestConsent(id: UUID(), prompt: "Should not re-prompt"),
-    ])
-    let declinedLoop = AgentLoop(world: declinedWorld)
-    declinedLoop.captureHook = declinedHook
-    declinedLoop.start(goal: "Summarize chart", granted: ["Brave Browser"], brain: declinedBrain)
-    try await waitUntil("decline prompt") {
-      declinedLoop.pendingVisualConsentID == declinedID
-    }
-    let taskID = declinedLoop.activeTaskID
-    guard case .accepted = declinedLoop.correct("Only use visible text.", source: .typed) else {
-      expect(false)
-      return
-    }
-    expect(declinedLoop.resolveVisualConsent(id: declinedID, approved: false))
-    try await waitForState(declinedLoop, "finished after decline") {
-      $0 == .finished("Continued without images.")
-    }
-    expect(declinedHook.declinedTaskIDs == [taskID])
-    let declinedPrompts = await declinedBrain.prompts
-    expect(declinedPrompts.count == 1)
-    expect(declinedPrompts[0].contains("Only use visible text."))
-    expect(declinedPrompts[0].contains("Visual upload declined"))
-    expect(!declinedPrompts[0].contains("Should not re-prompt"))
+    expect(prompts[0].contains("Allow sending this frame?"))
   }
 
   func sessionLifecycleIsExplicitBoundedAndNeverAutoGrants() async throws {
@@ -2131,12 +2036,11 @@ struct AgentTests {
       switch emitted.phase {
       case .confirming(let id, _, _):
         expect(emitted.pendingConfirmationID == id)
-      case .asking(let id, _, let isVisual):
-        expect(isVisual ? emitted.pendingVisualConsentID == id : emitted.pendingQuestionID == id)
+      case .asking(let id, _, _):
+        expect(emitted.pendingQuestionID == id)
       case .paused(let reason, let waiting):
         expect(emitted.isPaused && emitted.pausedReason == reason)
         let hasPrompt = emitted.pendingConfirmationID != nil || emitted.pendingQuestionID != nil
-          || emitted.pendingVisualConsentID != nil
         expect(waiting == hasPrompt)
       default:
         break
@@ -2221,7 +2125,6 @@ struct AgentTests {
     expect(cleared.appliedDirectiveCount == 0 && cleared.queuedDirectiveCount == 0)
     expect(cleared.discardedPlanCount == 0 && cleared.skippedDuplicateCount == 0)
     expect(cleared.pendingConfirmationID == nil && cleared.pendingQuestionID == nil)
-    expect(cleared.pendingVisualConsentID == nil)
     expect(cleared.grantedApps.isEmpty)
     expect(loop.goal == "" && loop.log.isEmpty && loop.directives.isEmpty)
   }
@@ -2722,7 +2625,7 @@ struct AgentTests {
       ],
       delay: .milliseconds(15))
     let hook = AgentFakeVisualHook([
-      .requestConsent(id: UUID(), prompt: "Allow Live frames?")
+      .askUser("Allow Live frames?")
     ])
     let loop = AgentLoop(world: world)
     loop.captureHook = hook
@@ -2733,7 +2636,6 @@ struct AgentTests {
       $0 == .finished("Opened all three.")
     }
     expect(hook.prepareCalls == 0)
-    expect(loop.pendingVisualConsentID == nil)
     expect(world.performed == [.open("Calculator"), .open("Notes"), .open("Safari")])
     let prompts = await brain.prompts
     expect(prompts.count == 4)
@@ -2766,29 +2668,22 @@ struct AgentTests {
   }
 
   func visualContextPreservedForVisualTasksFallbackConsentAndChangedGoals() async throws {
-    // A genuine visual task still prepares visual context and requires explicit consent.
-    let visualID = UUID()
+    // A genuine visual task still prepares visual context without blocking on picture consent.
     let visualWorld = AgentTestWorld(app: "Brave Browser", page: "article")
     let visualBrain = AgentScriptedBrain(replies: [
       try json(["do": "answer", "text": "Saw the chart."])
     ])
     let visualHook = AgentFakeVisualHook([
-      .requestConsent(id: visualID, prompt: "Allow sending this chart frame?"),
       .noteOnly("Approved chart frame attached."),
     ])
     let visualLoop = AgentLoop(world: visualWorld)
     visualLoop.captureHook = visualHook
     visualLoop.start(
       goal: "Look at this chart and summarize it", granted: ["Brave Browser"], brain: visualBrain)
-    try await waitUntil("visual consent for genuine visual task") {
-      visualLoop.pendingVisualConsentID == visualID
-    }
-    expect(visualHook.prepareCalls == 1)
-    expect(visualLoop.resolveVisualConsent(id: visualID, approved: true))
     try await waitForState(visualLoop, "visual task finished") {
       $0 == .finished("Saw the chart.")
     }
-    expect(visualHook.prepareCalls == 2)
+    expect(visualHook.prepareCalls == 1)
     expect(visualHook.declinedTaskIDs.isEmpty)
     let visualPrompts = await visualBrain.prompts
     expect(visualPrompts.count == 1)
@@ -2812,8 +2707,7 @@ struct AgentTests {
     expect(axPrompts[0].contains("Accessibility fallback: no image attached."))
 
     // A correction that changes a launch-only goal into a visual task enables visual preparation
-    // and explicit consent instead of reusing the launch-only skip decision.
-    let changeID = UUID()
+    // without blocking the task.
     let changeWorld = AgentTestWorld(app: "Finder")
     let changeBrain = AgentCancelAwareBrain(
       replies: [
@@ -2823,7 +2717,6 @@ struct AgentTests {
       ],
       delay: .milliseconds(150))
     let changeHook = AgentFakeVisualHook([
-      .requestConsent(id: changeID, prompt: "Allow chart image?"),
       .noteOnly("Visual context for changed goal."),
     ])
     let changeLoop = AgentLoop(world: changeWorld)
@@ -2841,15 +2734,10 @@ struct AgentTests {
       return
     }
     expect(interrupted)
-    try await waitUntil("visual consent after goal change") {
-      changeLoop.pendingVisualConsentID == changeID
-    }
-    expect(changeHook.prepareCalls == 1)
-    expect(changeLoop.resolveVisualConsent(id: changeID, approved: true))
     try await waitForState(changeLoop, "finished visual goal change") {
       $0 == .finished("Visual after goal change.")
     }
-    expect(changeHook.prepareCalls == 2)
+    expect(changeHook.prepareCalls == 1)
     expect(changeHook.declinedTaskIDs.isEmpty)
     expect(changeWorld.performed == [.open("Calculator")])
     expect(changeLoop.discardedPlanCount >= 1)
@@ -2857,7 +2745,6 @@ struct AgentTests {
     let lastPrompt = try require(changePrompts.last)
     expect(lastPrompt.contains("Actually look at this chart and describe it"))
     expect(lastPrompt.contains("Visual context for changed goal."))
-    expect(!lastPrompt.contains("Allow chart image?"))
   }
 
   func all() async throws {

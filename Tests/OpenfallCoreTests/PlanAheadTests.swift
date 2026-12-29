@@ -294,6 +294,14 @@ private actor Shaky {
       PlannedFinish(say: "x", see: "Order 7 | Open"), from: ScreenState(app: "A", window: "Home", lines: []),
       to: ScreenState(app: "A", window: "Orders", lines: rows), goal: "open order 7")
     expect(!other, "a new page is no excuse")
+    func titled(_ old: String, _ new: String, see: String, goal: String = "go to the next page") -> Bool {
+      PlanAhead.isReached(
+        PlannedFinish(say: "x", see: see), from: ScreenState(app: "A", window: old, lines: []), to: ScreenState(app: "A", window: new, lines: []),
+        goal: goal)
+    }
+    expect(titled("Page 1", "Page 2", see: "Page 2") && !titled("Page 1", "Page 2", see: "Page 3"))
+    expect(!titled("Inbox (12)", "Inbox (13)", see: "Inbox"), "that is new mail")
+    expect(!titled("Sent (12)", "Sent (13)", see: "Sent 13", goal: "send Sam a note"))
     let far7 = [ScreenLine.text("Order 7"), .text("Open")] + (1...9).map { .text("Row \($0)") }
     expect(!reached(far7 + [.text("Open today")], see: "Order 7 | Open", before: far7), "the news is elsewhere")
     expect(!reached([.text("Sent an hour ago"), .text("Sam")], see: "Sent", goal: "send Sam a note", before: [.text("Sent a minute ago"), .text("Sam")]))

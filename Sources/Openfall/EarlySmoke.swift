@@ -122,7 +122,8 @@
           try? await Task.sleep(for: .milliseconds(8))
         }
         guard ends else { return }
-        bar.followLive(.init(utteranceID: id, text: words, quietSeconds: 0.5, isLast: true))
+        // Searches go out only for words that were heard clearly.
+        bar.followLive(.init(utteranceID: id, text: words, quietSeconds: 0.5, isConfident: true, isLast: true))
         try? await Task.sleep(for: .milliseconds(60))
       }
 
@@ -181,8 +182,10 @@
       stage = Stage()
       await stage.hearLive("Open Safari and then go to Wikipedia")
       stage.end("Open Notes and then go to Wikipedia")
-      _ = await stage.wait { stage.routes.count == 3 }
-      check(stage.did == ["Safari", wiki, "Notes"], "puts right what was misheard", stage)
+      await stage.settle()
+      check(
+        stage.did == ["Safari", wiki] && stage.bar.message.contains("Did you mean Notes"),
+        "asks about what may have been misheard, and does not guess", stage)
       stage.close()
 
       stage = Stage()
@@ -237,13 +240,14 @@
       setvbuf(stdout, nil, _IOLBF, 0)
       let typed = AgentStep.type(id: 2, text: "Hi", submit: false)
       let whole = "Go to Teams and find the chat with Sam and then say hi to him"
+      var failures = 0
       func check(_ ok: Bool, _ what: String, _ stage: Stage) {
         guard !ok else { return print("ok", what) }
         print(
           "FAIL", what, "· early", stage.early, "· late", stage.late, "· did", stage.world.performed,
           "· state", stage.loop.state, "· goal", stage.loop.goal, "· text", stage.bar.text, "·",
           stage.bar.message)
-        exit(1)
+        failures += 1
       }
 
       // The first step runs while the user speaks, the writing only after the last word.
@@ -290,10 +294,11 @@
       stage.end(whole, uncertain: true)
       await stage.settle()
       check(
-        stage.loop.isHearing && !stage.world.performed.contains(typed) && stage.bar.text == whole,
-        "unclear words wait for Return", stage)
-      stage.bar.submit()
-      check(await stage.wait { stage.world.performed.contains(typed) }, "Return goes on", stage)
+        stage.loop.isHearing && !stage.world.performed.contains(typed)
+          && (stage.bar.text == whole || stage.bar.pendingReview?.words == whole),
+        "unclear words wait for a yes", stage)
+      stage.bar.confirmPendingReview()
+      check(await stage.wait { stage.world.performed.contains(typed) }, "a yes goes on", stage)
       stage.close()
 
       // A pause in the middle: the rest comes as a phrase of its own.
@@ -328,8 +333,8 @@
       stage.close()
 
       try? await steps(check)
-      print("PASS early speech")
-      exit(0)
+      print(failures == 0 ? "PASS early speech" : "FAIL early speech (\(failures))")
+      exit(failures == 0 ? 0 : 1)
     }
   }
 #endif

@@ -12,7 +12,6 @@ struct AgentCard: View {
   var onResume: (() -> Void)?
   var observationStatus: () -> String = { "" }
   var onRetry: (() -> Void)?
-  var onReviewVisualConsent: (() -> Void)?
   var origin: () -> TaskOrigin = { .unknown }
   var speechStatusLabel: (() -> String)?
   var onOpenAISettings: (() -> Void)?
@@ -109,6 +108,7 @@ struct AgentCard: View {
             .foregroundStyle(Look.falls)
             .fixedSize()
             .accessibilityHint("Shows or hides each recorded action for this task.")
+            .help(loop.requestRecords.isEmpty ? "" : loop.timingSummary)
           }
         }
       }
@@ -492,57 +492,35 @@ struct AgentCard: View {
   }
 
   @ViewBuilder private func question(_ text: String) -> some View {
-    if let consentID = loop.pendingVisualConsentID {
-      VStack(alignment: .leading, spacing: 10) {
-        long(text, Look.ours(14, .medium), limit: 120)
-        HStack(spacing: 8) {
-          Text("Typed replies cannot approve image upload")
-            .font(Look.ours(11))
-            .foregroundStyle(Look.quiet)
-            .lineLimit(1)
-          Spacer(minLength: 6)
-          if let onReviewVisualConsent {
-            Button("Review preview…", action: onReviewVisualConsent)
-              .buttonStyle(WordButton())
-          }
-          Button("Continue AX only") {
-            _ = loop.resolveVisualConsent(id: consentID, approved: false)
-          }
+    VStack(alignment: .leading, spacing: 10) {
+      long(text, Look.ours(14, .medium), limit: 120)
+      HStack(spacing: 8) {
+        TextField(
+          "Your answer", text: $reply,
+          prompt: Text(isListening() ? "Say or type your answer" : "Type your answer")
+            .foregroundStyle(Look.quiet))
+          .textFieldStyle(.plain)
+          .font(Look.yours(14, .regular))
+          .foregroundStyle(Look.ink)
+          .focused($isReplying)
+          .onSubmit(answer)
+          .padding(.horizontal, 13)
+          .frame(height: 32)
+          .background(Look.fill, in: Capsule())
+          .overlay { Capsule().strokeBorder(isReplying ? Look.falls : Look.line, lineWidth: isReplying ? 1.5 : 0.85) }
+          .onAppear { isReplying = true }
+          .accessibilityLabel("Answer to question")
+        Button("Answer", action: answer)
           .buttonStyle(WordButton(isMain: true))
-          .accessibilityHint("Declines sending the captured image and continues with Accessibility only.")
-        }
-      }
-    } else {
-      VStack(alignment: .leading, spacing: 10) {
-        long(text, Look.ours(14, .medium), limit: 120)
-        HStack(spacing: 8) {
-          TextField(
-            "Your answer", text: $reply,
-            prompt: Text(isListening() ? "Say or type your answer" : "Type your answer")
-              .foregroundStyle(Look.quiet))
-            .textFieldStyle(.plain)
-            .font(Look.yours(14, .regular))
-            .foregroundStyle(Look.ink)
-            .focused($isReplying)
-            .onSubmit(answer)
-            .padding(.horizontal, 13)
-            .frame(height: 32)
-            .background(Look.fill, in: Capsule())
-            .overlay { Capsule().strokeBorder(isReplying ? Look.falls : Look.line, lineWidth: isReplying ? 1.5 : 0.85) }
-            .onAppear { isReplying = true }
-            .accessibilityLabel("Answer to question")
-          Button("Answer", action: answer)
-            .buttonStyle(WordButton(isMain: true))
-            .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .testButton("Agent Reply")
-        }
+          .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          .testButton("Agent Reply")
       }
     }
   }
 
   private func answer() {
     let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, case .asking = loop.state, loop.pendingVisualConsentID == nil else { return }
+    guard !text.isEmpty, case .asking = loop.state else { return }
     reply = ""
     loop.answer(text)
   }

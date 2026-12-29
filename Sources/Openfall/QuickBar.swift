@@ -34,6 +34,8 @@ import SwiftUI
   private(set) var observedSessionSnapshot: AgentSessionSnapshot?
 
   /// Starts the agent for a request made over an app; returns why it cannot.
+  /// What the running or last request consists of, when that is several things.
+  @ObservationIgnored var jobs: () -> [JobLedgerEntry] = { [] }
   @ObservationIgnored var startAgent: ((_ goal: String, _ front: String?) -> String?)?
   @ObservationIgnored var stopAgent: (() -> Void)?
   @ObservationIgnored var isAgentActive: (() -> Bool)?
@@ -72,6 +74,12 @@ import SwiftUI
   @ObservationIgnored var onPerformance: ((PerformanceFeedback) -> Void)?
   /// Integration hook (v0.0.5 consent): optional concise summary of pending visual/permission consent.
   @ObservationIgnored var pendingConsentSummary: () -> String? = { nil }
+  /// Non-blocking offer asking whether the active provider may receive sampled still frames.
+  var visualPermissionOfferText: String?
+  /// Answers the non-blocking screen-permission offer without stopping the running task.
+  @ObservationIgnored var answerVisualPermission: ((Bool) -> Void)?
+  /// Hides the non-blocking offer for this app run without changing `.undecided`.
+  @ObservationIgnored var dismissVisualPermissionOffer: (() -> Void)?
   /// The user's own sites, for requests such as "open my CI dashboard".
   @ObservationIgnored var sites: () -> SiteBook = { SiteBook() }
   /// A request that needed no task, and what came of it.
@@ -97,7 +105,6 @@ import SwiftUI
   @ObservationIgnored var openSpeechSettings: (() -> Void)?
   @ObservationIgnored var openAccessibilitySettings: (() -> Void)?
   @ObservationIgnored var openMicrophoneSettings: (() -> Void)?
-  @ObservationIgnored var openVisualConsent: (() -> Void)?
   @ObservationIgnored var onRetry: ((String) -> Void)?
   /// Origin of the most recent local instant command completed directly in the bar.
   private(set) var lastLocalOutcomeOrigin: TaskOrigin = .localCommand
@@ -391,14 +398,12 @@ import SwiftUI
     return false
   }
 
-  var isVisualConsentPending: Bool {
-    task?.pendingVisualConsentID != nil
-  }
+  var isVisualConsentPending: Bool { false }
 
   /// Live host/prompt state used to gate spoken directives on both stable and final paths.
   private var voiceDirectiveHostState: VoiceDirectiveHostState {
     let snapshot = agentSessionSnapshot?()
-    let visual = isVisualConsentPending || snapshot?.pendingVisualConsentID != nil
+    let visual = isVisualConsentPending
     let confirming = isConfirming || snapshot?.pendingConfirmationID != nil
     let asking =
       snapshot?.pendingQuestionID != nil || (isAsking && !visual) || hasQuestion
@@ -1777,7 +1782,7 @@ import SwiftUI
     case .asking(let question):
       recordFirstFeedbackIfNeeded()
       busyNotice = ""
-      hasQuestion = (task?.pendingVisualConsentID == nil)
+      hasQuestion = true
       message = question
       if isDismissedWhileActive {
         isOpen = true
@@ -2083,6 +2088,11 @@ import SwiftUI
   }
 
   /// What the last phrase opened counts for the next one, as long as it is still in front.
+  /// What is left of a request after the opening that the bar does by itself.
+  func wordsLeft(of request: String) -> String? {
+    SpokenSteps(request, names: spokenNames, scene: SpokenScene(browser: scene?.value.browser)).rest
+  }
+
   private var sceneNow: SpokenScene {
     let front = isCheck ? nil : NSWorkspace.shared.frontmostApplication
     let name = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier

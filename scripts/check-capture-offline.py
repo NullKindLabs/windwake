@@ -113,7 +113,6 @@ def check_core_contracts() -> None:
         "case payloadTooLarge",
         "case unsupportedMIMEType",
         "case staleOrExpiredFrame",
-        "case requestConsent(id: UUID, prompt: String)",
         "func confirmUploadStillAllowed(",
         "func visualConsentDeclined(taskID: UUID)",
         "func endTask(taskID: UUID, reason: String) async",
@@ -169,11 +168,8 @@ def check_providers_and_loop_integration() -> None:
         "public struct ProviderBrain: VisualAgentBrain",
         "public var captureHook: (any VisualCaptureHook)?",
         "public private(set) var activeTaskID = UUID()",
-        "public private(set) var pendingVisualConsentID: UUID?",
-        "public func resolveVisualConsent(",
         "hook.prepareVisualContext(",
         "captureHook?.confirmUploadStillAllowed(",
-        "hook.visualConsentDeclined(taskID: taskID)",
         "hook.endTask(taskID:",
         "AgentPolicy.decide(",
         "Lets Windwake read",
@@ -250,7 +246,6 @@ def check_providers_and_loop_integration() -> None:
     for token in (
         "guard activeSessionID == id || consentMatchesSession else { return }",
         "func invalidateVisualConsentAfterProviderSelectionChange()",
-        "sessionID == nil || sessionID == activeID",
     ):
         if token not in capture_controller:
             fail(f"ScreenCaptureController.swift missing session lifecycle guard: {token}")
@@ -318,7 +313,6 @@ def check_native_service_and_ui() -> None:
     capture_ctrl = strip_comments(read("Sources/Openfall/ScreenCaptureController.swift"))
     for token in (
         "willTerminateNotification",
-        "approvedPendingFrame",
         "consentStore.revokeAll()",
         "consentStore.revokeTask(",
         "consentStore.revokeNonProviderConsent()",
@@ -346,7 +340,7 @@ def check_native_service_and_ui() -> None:
         fail("ScreenCaptureController.swift still uses unused local replay flag for stream gating")
 
     views = strip_comments(read("Sources/Openfall/ScreenCaptureViews.swift"))
-    for token in ("CaptureSettingsSection", "CaptureStatusPill", "VisualConsentSheet", "ScreenReplayView", "VideoPlayer(player: player)"):
+    for token in ("CaptureSettingsSection", "CaptureStatusPill", "LocalPreviewSheet", "ScreenReplayView", "VideoPlayer(player: player)"):
         if token not in views:
             fail(f"ScreenCaptureViews.swift missing view: {token}")
 
@@ -355,7 +349,7 @@ def check_native_service_and_ui() -> None:
         fail("SettingsPages.swift missing CaptureSettingsSection wiring")
 
     home = strip_comments(read("Sources/Openfall/HomeWindow.swift"))
-    for token in ("CaptureStatusPill(capture: model.capture)", "ScreenReplayView(capture: model.capture)", "VisualConsentSheet("):
+    for token in ("CaptureStatusPill(capture: model.capture)", "ScreenReplayView(capture: model.capture)", "LocalPreviewSheet("):
         if token not in home:
             fail(f"HomeWindow.swift missing wiring: {token}")
 

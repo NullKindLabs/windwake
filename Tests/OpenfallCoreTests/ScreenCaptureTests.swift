@@ -684,14 +684,14 @@ struct ScreenCaptureTests {
         hasScreenPermission: true, isSensitiveContext: false, isTargetExcluded: false,
         hasVisionModel: true, hasRemoteConsent: true)
         == .accessibilityOnly(reason: "Adaptive mode kept Accessibility because controls are readable."))
-    // Denied permission on canvas asks user with AX fallback.
-    if case .askUser(_, let fallback) = VisualAdaptationPolicy.decide(
+    // Denied permission on canvas never blocks; falls back to Accessibility with a quiet note.
+    if case .accessibilityOnly(let reason) = VisualAdaptationPolicy.decide(
       policy: adaptivePolicy, axIsInsufficient: true, goalRequestsVisual: false,
       hasScreenPermission: false, isSensitiveContext: false, isTargetExcluded: false,
       hasVisionModel: true, hasRemoteConsent: true)
     {
-      expect(fallback == true)
-    } else { fatalError("Expected askUser when canvas + permission denied") }
+      expect(reason.contains("Screen Recording") || reason.contains("Accessibility"))
+    } else { fatalError("Expected accessibilityOnly when canvas + permission denied") }
   }
 
   func agentLoopTearsDownAndKeepsActionPolicyWithVisualHook() async throws {
@@ -740,8 +740,7 @@ struct ScreenCaptureTests {
       lines: [.control(ScreenControl(id: 1, kind: .button, label: "Refresh"))]
     )
 
-    // 1. Decline resolves once, continues AX-only without re-prompting, and does not pollute goal.
-    let declineReqID = UUID()
+    // 1. Undecided/askUser never blocks the task; it continues AX-only with a quiet note.
     let declineWorld = FixtureWorld(screen)
     let declineBrain = RecordingVisualBrain(
       selection: model,
@@ -751,26 +750,12 @@ struct ScreenCaptureTests {
       ]
     )
     let declineHook = FakeCaptureHook(outcomes: [
-      .requestConsent(id: declineReqID, prompt: "Approve sending preview?"),
-      .requestConsent(id: UUID(), prompt: "Should not re-prompt"),
+      .askUser("Allow sending preview?"),
+      .askUser("Should not re-prompt"),
     ])
     let declineLoop = AgentLoop(world: declineWorld)
     declineLoop.captureHook = declineHook
     declineLoop.start(goal: "Summarize the chart", granted: ["Brave Browser"], brain: declineBrain)
-    for _ in 0..<200 {
-      if declineLoop.pendingVisualConsentID != nil { break }
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    expect(declineLoop.pendingVisualConsentID == declineReqID)
-    // Wrong request ID and plain typed replies cannot resolve or bypass consent.
-    expect(!declineLoop.resolveVisualConsent(id: UUID(), approved: true))
-    declineLoop.answer("approved")
-    declineLoop.answer("send once")
-    declineLoop.answer("allow")
-    expect(declineLoop.pendingVisualConsentID == declineReqID)
-    // Denying once resolves pending request; second call returns false.
-    expect(declineLoop.resolveVisualConsent(id: declineReqID, approved: false))
-    expect(!declineLoop.resolveVisualConsent(id: declineReqID, approved: true))
     for _ in 0..<200 {
       if !declineLoop.state.isActive { break }
       try await Task.sleep(for: .milliseconds(10))
@@ -778,15 +763,8 @@ struct ScreenCaptureTests {
     expect(declineLoop.state == .finished("Continued AX-only."))
     expect(await declineBrain.visualCalls == 0)
     expect(await declineBrain.textCalls == 2)
-    expect(declineHook.declinedTaskIDs == [declineLoop.activeTaskID])
-    for prompt in await declineBrain.prompts {
-      expect(!prompt.contains("Approve sending preview?"))
-      expect(!prompt.contains("User's answer"))
-      expect(!prompt.contains("approved"))
-    }
 
-    // 2. Approval retries once and attaches authorized frame; still fails closed if confirmUploadStillAllowed is false.
-    let approveReqID = UUID()
+    // 2. Authorized frame attaches directly; pre-upload revocation drops image and sends text-only turn.
     let consent = VisualConsentStore()
     let approveWorld = FixtureWorld(screen)
     let approveBrain = RecordingVisualBrain(
@@ -796,33 +774,22 @@ struct ScreenCaptureTests {
     let approveHook = FakeCaptureHook(outcome: .none)
     let approveLoop = AgentLoop(world: approveWorld)
     approveLoop.captureHook = approveHook
-    approveLoop.start(goal: "Check chart", granted: ["Brave Browser"], brain: approveBrain)
-    let approveTaskID = approveLoop.activeTaskID
+    let approveTaskID = UUID()
     let frame = sampleFrame(appName: "Brave Browser", taskID: approveTaskID)
     consent.grantOnce(frame: frame, selection: model, taskID: approveTaskID)
     guard case .success(let auth) = VisualUploadGate.authorize(
       frame: frame, policy: CapturePolicy(mode: .screenshot), selection: model,
       consentStore: consent, activeTaskID: approveTaskID, allowedTargetApps: ["Brave Browser"])
     else { fatalError("Expected auth") }
-    approveHook.outcomes = [
-      .requestConsent(id: approveReqID, prompt: "Approve sending chart?"),
-      .attached(auth, note: "Approved preview."),
-    ]
-    for _ in 0..<200 {
-      if approveLoop.pendingVisualConsentID != nil { break }
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    expect(approveLoop.resolveVisualConsent(id: approveReqID, approved: true))
+    approveHook.outcomes = [.attached(auth, note: "Approved preview.")]
+    approveLoop.start(goal: "Check chart", granted: ["Brave Browser"], brain: approveBrain)
     for _ in 0..<200 {
       if !approveLoop.state.isActive { break }
       try await Task.sleep(for: .milliseconds(10))
     }
     expect(approveLoop.state == .finished("Saw frame."))
     expect(await approveBrain.visualCalls == 1)
-    expect(approveHook.calls == 2)
-    for prompt in await approveBrain.prompts {
-      expect(!prompt.contains("Approve sending chart?"))
-    }
+    expect(approveHook.calls == 1)
 
     // 3. Pre-upload revocation drops image and sends text-only turn.
     let revokedWorld = FixtureWorld(screen)
@@ -857,11 +824,6 @@ struct ScreenCaptureTests {
     legacyLoop.captureHook = legacyHook
     legacyLoop.start(goal: "Read chart", granted: ["Brave Browser"], brain: legacyBrain)
     for _ in 0..<200 {
-      if case .asking = legacyLoop.state { break }
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    legacyLoop.answer("approved")
-    for _ in 0..<200 {
       if !legacyLoop.state.isActive { break }
       try await Task.sleep(for: .milliseconds(10))
     }
@@ -869,7 +831,6 @@ struct ScreenCaptureTests {
     expect(await legacyBrain.visualCalls == 0)
     expect(await legacyBrain.textCalls == 2)
     for prompt in await legacyBrain.prompts {
-      expect(!prompt.contains("Approve sending preview?"))
       expect(!prompt.contains("User's answer"))
     }
   }

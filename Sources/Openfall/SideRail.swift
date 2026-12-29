@@ -28,13 +28,21 @@ struct SideRailView: View {
 
   @ViewBuilder private var drawer: some View {
     let open = bar.drawer
-    if open != .none {
-      RailDrawerView(bar: bar, open: open)
-        .transition(
-          isStill
-            ? .opacity
-            : .opacity.combined(with: .offset(x: bar.railPlace.edge == .left ? -10 : 10)))
-        .animation(isStill ? nil : .easeOut(duration: 0.16), value: open)
+    let offer = open != .question ? bar.visualPermissionOfferText : nil
+    if open != .none || offer != nil {
+      VStack(alignment: bar.railPlace.edge == .left ? .leading : .trailing, spacing: 6) {
+        if open != .none {
+          RailDrawerView(bar: bar, open: open)
+            .transition(
+              isStill
+                ? .opacity
+                : .opacity.combined(with: .offset(x: bar.railPlace.edge == .left ? -10 : 10)))
+            .animation(isStill ? nil : .easeOut(duration: 0.16), value: open)
+        }
+        if let offer {
+          PermissionOfferLine(bar: bar, text: offer)
+        }
+      }
     }
   }
 }
@@ -135,6 +143,48 @@ private struct LongText: View {
     }
     .frame(height: min(max(height, 1), limit))
     .scrollBounceBehavior(.basedOnSize)
+  }
+}
+
+/// Small non-blocking screen-sharing offer in the side rail's own strip, below any words.
+/// Visible even during pure voice tasks with no drawer open; never takes keyboard focus or covers a question.
+private struct PermissionOfferLine: View {
+  let bar: QuickBar
+  let text: String
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "viewfinder")
+        .font(Look.ours(10.5, .semibold))
+        .foregroundStyle(Look.falls)
+      Text(text)
+        .font(Look.ours(11.5, .medium))
+        .foregroundStyle(Look.ink)
+        .lineLimit(1)
+        .truncationMode(.tail)
+      Spacer(minLength: 4)
+      Button("No") { bar.answerVisualPermission?(false) }
+        .buttonStyle(PlainWord())
+        .accessibilityLabel("Do not allow screen sharing")
+      Button("Yes") { bar.answerVisualPermission?(true) }
+        .buttonStyle(PlainWord(color: Look.falls))
+        .accessibilityLabel("Allow screen sharing")
+      Button {
+        bar.dismissVisualPermissionOffer?()
+      } label: {
+        Image(systemName: "xmark")
+          .font(Look.ours(9, .semibold))
+          .foregroundStyle(Look.quiet)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Decide later")
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 7)
+    .frame(maxWidth: RailDrawerView.width, alignment: .leading)
+    .background(Look.ground.opacity(0.97), in: Capsule())
+    .overlay { Capsule().strokeBorder(Look.surfaceStroke, lineWidth: 0.75) }
+    .help("Never sends password fields, password managers, terminals, System Settings, or excluded apps.")
   }
 }
 
@@ -398,7 +448,6 @@ private struct RailQuestion: View {
       Group {
         switch loop.state {
         case .confirming(let step, let reason): approval(loop, step, reason)
-        case .asking(let text) where loop.pendingVisualConsentID != nil: consent(loop, text)
         case .asking(let text): question(loop, text)
         default: paused(loop)
         }
@@ -518,24 +567,9 @@ private struct RailQuestion: View {
 
   private func answer(_ loop: AgentLoop) {
     let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, case .asking = loop.state, loop.pendingVisualConsentID == nil else { return }
+    guard !text.isEmpty, case .asking = loop.state else { return }
     reply = ""
     loop.answer(text)
-  }
-
-  @ViewBuilder private func consent(_ loop: AgentLoop, _ text: String) -> some View {
-    LongText(text: text, font: Look.yours(14, .medium), limit: 180)
-    SharingLine(bar: bar)
-    HStack(spacing: 8) {
-      Button("Look at it…") { bar.openVisualConsent?() }.buttonStyle(WordButton(isMain: true))
-        .accessibilityLabel("Review preview")
-      Button("Go on without") {
-        guard let id = loop.pendingVisualConsentID else { return }
-        _ = loop.resolveVisualConsent(id: id, approved: false)
-      }
-      .buttonStyle(WordButton())
-      .accessibilityHint("Does not send the picture and continues with Accessibility only.")
-    }
   }
 
   @ViewBuilder private func paused(_ loop: AgentLoop) -> some View {
@@ -647,7 +681,12 @@ private struct RailDetails: View {
         .fixedSize(horizontal: false, vertical: true)
         .help(loop.goal)
       VStack(alignment: .leading, spacing: 5) {
-        ForEach(loop.log.suffix(4)) { StepLine(entry: $0) }
+        let jobs = bar.jobs()
+        if jobs.isEmpty {
+          ForEach(loop.log.suffix(4)) { StepLine(entry: $0) }
+        } else {
+          ForEach(jobs) { JobLine(job: $0) }
+        }
         Text(now(loop))
           .font(Look.ours(12))
           .foregroundStyle(Look.quiet)
@@ -687,6 +726,43 @@ private struct RailDetails: View {
     if case .running = loop.log.last?.outcome { return "Doing it now…" }
     let status = FailureDiagnostics.sanitize(bar.observationStatus, maxLength: 120)
     return status.isEmpty ? "Thinking about the next step…" : status + "…"
+  }
+}
+
+/// One thing of several: what it is and how far it is.
+private struct JobLine: View {
+  let job: JobLedgerEntry
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      Text(sign.mark).font(Look.ours(11, .semibold))
+        .foregroundStyle(job.state == .running ? Look.falls : Look.quiet).frame(width: 11)
+      Text(job.goal)
+        .font(Look.ours(12.5))
+        .foregroundStyle(job.state == .waiting || job.state.isFinished ? Look.quiet : Look.ink)
+        .lineLimit(1)
+        .truncationMode(.tail)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("\(sign.spoken): \(job.goal)")
+    .help(help)
+  }
+  private var sign: (mark: String, spoken: String) {
+    switch job.state {
+    case .waiting: ("·", "Waiting")
+    case .running: ("›", "Running")
+    case .asking: ("?", "Needs an answer")
+    case .done: ("✓", "Done")
+    case .declined, .stopped, .skipped: ("–", "Not done")
+    case .failed, .unsure: ("!", "Did not work")
+    }
+  }
+  private var help: String {
+    switch job.state {
+    case .done(let text, _): text
+    case .failed(let reason), .unsure(let reason), .skipped(let reason): reason
+    case .asking(let question): question
+    default: job.goal
+    }
   }
 }
 

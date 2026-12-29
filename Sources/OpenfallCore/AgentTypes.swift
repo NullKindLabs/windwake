@@ -124,9 +124,14 @@ public struct ScreenState: Equatable, Sendable {
 
   /// The app, and in a browser the site too: what is read in one does not belong into another.
   var place: String {
-    let address = controls.first { $0.isAddressBar }?.value ?? ""
-    let host = address.split(separator: "/").first { $0.contains(".") && !$0.hasSuffix(":") } ?? ""
-    return isBrowser ? app + "|" + host.lowercased() : app
+    isBrowser ? app + "|" + (host ?? "") : app
+  }
+  /// The site that a browser shows, from its address bar.
+  var host: String? {
+    guard isBrowser, let address = controls.first(where: \.isAddressBar)?.value else { return nil }
+    let text = address.trimmingCharacters(in: .whitespaces)
+    guard !text.isEmpty, !text.contains(" ") else { return nil }
+    return URLComponents(string: text.contains("://") ? text : "https://" + text)?.host?.lowercased()
   }
   /// The form that a field stands in: the page with its address and title, and the next button below
   /// the field, which is the one that sends it.
@@ -653,6 +658,9 @@ public struct StepOutcome: Equatable, Sendable {
   }
 }
 
+/// Thrown when a step may have reached its target although no answer came back.
+public protocol MayHaveHappened: Error {}
+
 /// A click on a field put the cursor into another one, as search boxes that open a larger one do.
 /// Nothing was typed.
 public struct FieldMoved: Error, LocalizedError {
@@ -896,7 +904,6 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
   public let planGeneration: UInt64
   public let pendingConfirmationID: UUID?
   public let pendingQuestionID: UUID?
-  public let pendingVisualConsentID: UUID?
   public let queuedDirectiveCount: Int
   public let appliedDirectiveCount: Int
   /// Exact IDs of the applied directives retained in the session context, in application order.
@@ -920,7 +927,6 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     planGeneration: UInt64,
     pendingConfirmationID: UUID?,
     pendingQuestionID: UUID?,
-    pendingVisualConsentID: UUID?,
     queuedDirectiveCount: Int,
     appliedDirectiveCount: Int,
     appliedDirectiveIDs: [UUID] = [],
@@ -941,7 +947,6 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     self.planGeneration = planGeneration
     self.pendingConfirmationID = pendingConfirmationID
     self.pendingQuestionID = pendingQuestionID
-    self.pendingVisualConsentID = pendingVisualConsentID
     self.queuedDirectiveCount = queuedDirectiveCount
     self.appliedDirectiveCount = appliedDirectiveCount
     self.appliedDirectiveIDs = appliedDirectiveIDs

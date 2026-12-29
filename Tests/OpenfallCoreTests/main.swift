@@ -21,6 +21,11 @@ func require<T>(_ value: T?, file: StaticString = #file, line: UInt = #line) thr
   guard let value else { fatalError("Missing value", file: file, line: line) }
   return value
 }
+/// `OpenfallChecks JobTests ChainLoopTests` runs only those suites (plus the quick checks below).
+setvbuf(stdout, nil, _IOLBF, 0)
+let chosenSuites = Set(CommandLine.arguments.dropFirst().filter { $0.hasSuffix("Tests") })
+func wants(_ suite: String) -> Bool { chosenSuites.isEmpty || chosenSuites.contains(suite) }
+
 if CommandLine.arguments.contains("--live-agent") {
   let key = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,22 +98,22 @@ try InstalledAppTests().parsesInstalledAppSequences()
 try InstalledAppTests().reviewsOnlyMentionedLaunchApps()
 try InstalledAppTests().decodesOnlyReviewedInstalledApps()
 try InstalledAppTests().keepsInstalledAppsOutOfLaunchBatches()
-try await AgentTests().all()
-try await UserControlTests().all()
-try await ApprovalTests().all()
-try await HearingTests().all()
-try await ExploreTests().all()
-try await PlanAheadTests().all()
-try await KeptTests().all()
-try await PointAndShowTests().all()
-try await LimitAndAgentTests().all()
-try MappedWeightsTests().all()
-try await TransportTests().all()
-try await SpeedTests().all()
-try VoiceTurnBufferTests().all()
-SpokenNameReconcilerTests().all()
-try VoiceDirectiveIntentTests().all()
-try await ConversationRegressionTests().all()
+if wants("AgentTests") { try await AgentTests().all() }
+if wants("UserControlTests") { try await UserControlTests().all() }
+if wants("ApprovalTests") { try await ApprovalTests().all() }
+if wants("HearingTests") { try await HearingTests().all() }
+if wants("ExploreTests") { try await ExploreTests().all() }
+if wants("PlanAheadTests") { try await PlanAheadTests().all() }
+if wants("KeptTests") { try await KeptTests().all() }
+if wants("PointAndShowTests") { try await PointAndShowTests().all() }
+if wants("LimitAndAgentTests") { try await LimitAndAgentTests().all() }
+if wants("MappedWeightsTests") { try MappedWeightsTests().all() }
+if wants("TransportTests") { try await TransportTests().all() }
+if wants("SpeedTests") { try await SpeedTests().all() }
+if wants("VoiceTurnBufferTests") { try VoiceTurnBufferTests().all() }
+if wants("SpokenNameReconcilerTests") { SpokenNameReconcilerTests().all() }
+if wants("VoiceDirectiveIntentTests") { try VoiceDirectiveIntentTests().all() }
+if wants("ConversationRegressionTests") { try await ConversationRegressionTests().all() }
 BarTests().cutsPhrases()
 BarTests().hearsTheName()
 BarTests().routesRequests()
@@ -121,9 +126,14 @@ BarTests().tellsActionsFromTitles()
 BarTests().handlesRoomNoiseAndReopen()
 BarTests().handlesClicksQuieterVoiceAndSlowSpeaker()
 BarTests().gatesHandsFreeRequestsFromChatter()
-try await ProviderTests().all()
-try await ChatGPTTests().all()
-try await PrivacyTests().all()
-try await ScreenCaptureTests().all()
-try VisualConsentSessionTests().all()
+if wants("ProviderTests") { try await ProviderTests().all() }
+if wants("ChatGPTTests") { try await ChatGPTTests().all() }
+if wants("PrivacyTests") { try await PrivacyTests().all() }
+if wants("ScreenCaptureTests") { try await ScreenCaptureTests().all() }
+if wants("VisualConsentSessionTests") { try VisualConsentSessionTests().all() }
+if wants("VisualSpeedAndTimingTests") { try await VisualSpeedAndTimingTests().all() }
+if wants("ChainLoopTests") { try await ChainLoopTests().all() }
+if wants("ChainReviewTests") { try await ChainReviewTests().all() }
+if wants("JobTests") { await JobTests().all() }
+if wants("ToolTests") { ToolTests().all() }
 print("Passed 70 offline test groups, agent loop tests, transport tests, provider/ChatGPT tests, privacy tests, screen capture tests, session visual consent tests, and voice conversation regression tests")

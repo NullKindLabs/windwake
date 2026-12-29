@@ -6,6 +6,9 @@ import SwiftUI
     // What a coding agent starts is no app: no window, no keychain and next to no memory.
     if CommandLine.arguments.dropFirst().first == "--mcp" { AgentBridge.run() }
     #if DEBUG
+      if ToolSmoke.isAsked { return ToolSmoke.run() }
+      if LanesSmoke.isAsked { return LanesSmoke.run() }
+      if ChainSmoke.isAsked { return ChainSmoke.run() }
       if HomeSmoke.isUnseen { return HomeSmoke.runUnseen() }
     #endif
     Openfall.main()

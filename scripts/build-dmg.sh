@@ -64,6 +64,18 @@ if ! /usr/libexec/PlistBuddy -c 'Print :NSScreenCaptureUsageDescription' "$plist
 	echo "error: $plist must declare NSScreenCaptureUsageDescription for opt-in ScreenCaptureKit modes" >&2
 	exit 1
 fi
+if ! /usr/libexec/PlistBuddy -c 'Print :NSRemindersFullAccessUsageDescription' "$plist" >/dev/null 2>&1; then
+	echo "error: $plist must declare NSRemindersFullAccessUsageDescription for direct Reminders tools" >&2
+	exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c 'Print :NSCalendarsFullAccessUsageDescription' "$plist" >/dev/null 2>&1; then
+	echo "error: $plist must declare NSCalendarsFullAccessUsageDescription for direct Calendar tools" >&2
+	exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$plist" >/dev/null 2>&1; then
+	echo "error: $plist must declare NSAppleEventsUsageDescription for direct Notes tools" >&2
+	exit 1
+fi
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
 if [[ -z "$version" || "$version" == */* || "$version" == *[!0-9A-Za-z.+~-]* ]]; then

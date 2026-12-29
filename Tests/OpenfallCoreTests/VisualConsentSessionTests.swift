@@ -1847,7 +1847,6 @@ struct VisualConsentSessionTests {
     for token in [
       "if activeSessionID == id {",
       "guard activeSessionID == id || consentMatchesSession else { return }",
-      "guard let activeID = activeSessionID, sessionID == nil || sessionID == activeID else",
       "func invalidateVisualConsentAfterProviderSelectionChange()",
     ] {
       expect(capture.contains(token))
@@ -1929,7 +1928,7 @@ struct VisualConsentSessionTests {
       expect(quickBar.contains(token))
     }
 
-    for token in ["bar.pendingConsentSummary()", "\"hand.raised\"", "resolveVisualConsent(id: id, approved: false)"] {
+    for token in ["bar.visualPermissionOfferText", "\"viewfinder\"", "bar.answerVisualPermission?(false)"] {
       expect(sideRail.contains(token))
     }
 
@@ -1974,19 +1973,11 @@ struct VisualConsentSessionTests {
     for token in [
       "private(set) var activeSessionID: UUID?",
       "let visualConsentPromptTracker = VisualConsentPromptTracker()",
-      "private var lastAuthorizedConsumedOnce = false",
-      "private var lastAuthorizedOnceFrameID: UUID?",
       "func beginVisualSession(id: UUID)",
       "func endVisualSession(id: UUID)",
-      "func grantConsentForActiveSession(",
-      "func revokeSessionApp(",
-      "var candidateVisualSessionApps: [VisualApprovedApp]",
-      "visualConsentPromptTracker.evaluate(",
       "handleCapturePolicyChange(from: previous, to: policy)",
       "matchesForSessionPlanning(",
       "activeSessionID: activeSessionID",
-      "case .alreadyPending:",
-      "case .declined(let declinedReason):",
       "visualConsentPromptTracker.resetForTaskEnd(",
     ] {
       expect(controller.contains(token))
@@ -2000,7 +1991,7 @@ struct VisualConsentSessionTests {
     let policyBlock = String(controller[policyStart..<policyEnd])
     expect(policyBlock.contains("handleCapturePolicyChange(from: previous, to: policy)"))
     expect(policyBlock.contains("revokeAll(reason: .accessibilityMode)"))
-    expect(policyBlock.contains("lastAuthorizedConsumedOnce = false"))
+    expect(policyBlock.contains("publishGuardState(bumpConsent: true, bumpState: true)"))
     expect(!policyBlock.contains("revokeNonProviderConsent"))
     expect(!policyBlock.contains("consentStore.revokeAll()"))
 
@@ -2032,24 +2023,17 @@ struct VisualConsentSessionTests {
       controller.range(of: "func endTask(taskID: UUID, reason: String) async", range: confirmStart..<controller.endIndex)?.lowerBound
     )
     let confirm = String(controller[confirmStart..<confirmEnd])
-    expect(confirm.contains("guard consentStore.matchesSession("))
+    expect(confirm.contains("return consentStore.matchesSession("))
     expect(confirm.contains("sessionID: activeSessionID"))
-    expect(confirm.contains("guard consentStore.matchesTaskOrProvider("))
-    expect(confirm.contains("guard lastAuthorizedConsumedOnce,"))
-    expect(confirm.contains("lastAuthorizedOnceFrameID == frame.frameID"))
-    expect(confirm.contains("consentStore.lastExpirationReason() == .onceConsumed"))
+    expect(confirm.contains("return consentStore.matchesTaskOrProvider("))
+    expect(confirm.contains("return consentStore.matchesPersistent("))
+    expect(confirm.contains("case .once, .none:\n      return false"))
     expect(confirm.contains("frame.source == .still || frame.source == .liveSample"))
     expect(confirm.contains("frame.authorizedAt"))
     expect(confirm.contains("guard let capturedAt = lastAuthorizedCapturedAt"))
     expect(confirm.contains("guard frame.targetScopeKey == policy.target.scopeKey"))
     expect(!confirm.contains("if let currentConsent = consentStore.current(), currentConsent.isActive"))
-    if let onceStart = confirm.range(of: "case .once:")?.lowerBound,
-      let noneStart = confirm.range(of: "case .none:", range: onceStart..<confirm.endIndex)?.lowerBound
-    {
-      expect(confirm[onceStart..<noneStart].contains("return false"))
-    } else {
-      fatalError("confirmUploadStillAllowed missing active .once fail-closed branch")
-    }
+    expect(confirm.contains("case .once, .none:\n      return false"))
     expect(!confirm.contains("if let capturedAt = lastAuthorizedCapturedAt"))
 
     // Extension remains access-control safe and never touches private controller state.
@@ -2067,20 +2051,13 @@ struct VisualConsentSessionTests {
       expect(!extensionCode.contains(forbidden))
     }
 
-    // Views expose live session status/approval/revoke and HomeWindow/Settings pass session wiring.
-    expect(views.contains("resolvedActiveSessionID"))
-    expect(views.contains("grantConsentForActiveSession("))
-    expect(views.contains("revokeSessionApp("))
-    expect(views.contains("candidateVisualSessionApps"))
+    // Views expose truthful local preview, disclosure copy, and Stop & Revoke.
     expect(views.contains("VisualPrivacyCopy.localReplayVsSampledFramesBody"))
     expect(views.contains("Stop & Revoke"))
+    expect(views.contains("LocalPreviewSheet"))
     expect(home.contains("if model.capture.shouldShowSharingIndicator"))
-    expect(home.contains("sessionApprovalApps: model.capture.candidateVisualSessionApps"))
-    expect(home.contains("onGrantSession:"))
-    expect(home.contains("grantConsentForActiveSession("))
-    expect(settings.contains("activeSessionID: model.capture.activeSessionID"))
-    expect(settings.contains("grantConsentForActiveSession("))
-    expect(settings.contains("revokeSessionApp("))
+    expect(home.contains("LocalPreviewSheet(capture: model.capture)"))
+    expect(settings.contains("CaptureSettingsSection(capture: model.capture, providers: model.providers)"))
   }
 
   func sharingDescriptorAndPrivacyCopyShowTruthfulState() {
@@ -2265,9 +2242,7 @@ struct VisualConsentSessionTests {
       "private(set) var status: CaptureStatus",
       "var policy: CapturePolicy",
       "private(set) var pendingPreviewFrame: CapturedFrame?",
-      "private(set) var pendingConsentSelection: ModelSelection?",
-      "private(set) var pendingConsentRequestID: UUID?",
-      "var showsConsentSheet = false",
+      "var showsLocalPreview = false",
       "private(set) var availableApps: [CaptureAppOption]",
       "var currentSelection: () -> ModelSelection?",
       "func dismissPendingPreview()",
@@ -2978,16 +2953,9 @@ struct VisualConsentSessionTests {
     for token in [
       "private static let persistentConsentKey",
       "defaults: UserDefaults = .standard",
-      "func grantConsentForPersistentApps(",
-      "func revokePersistentApp(",
-      "func revokePersistentVisualConsent()",
-      "grantPersistentVisualConsent(",
-      "revokeApprovedPersistentApp(",
-      "consentStore.revokePersistent()",
       "consentStore.restorePersistentGrant(",
       "validatedForPersistedRestore(policy: policy)",
       "persistPersistentConsent(",
-      "matchesPersistentPending",
       "matchesPersistent(",
       "case .persistent:",
       "loadPersistedPersistentConsent(",
@@ -3011,57 +2979,18 @@ struct VisualConsentSessionTests {
       .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
       .joined(separator: "\n")
     for forbidden in [
-      "activeSessionID =", "visualConsentPromptTracker", "lastAuthorizedConsumedOnce",
-      "lastAuthorizedOnceFrameID", "clearPendingConsent", "consentGeneration",
-      "stateGeneration", "activeTaskID =", "pendingPreviewFrame =",
-      "pendingConsentSelection =", "pendingConsentTaskID =", "pendingConsentRequestID =",
-      "pendingPreviewGeneration =", "lastAuthorized",
+      "activeSessionID =", "visualConsentPromptTracker",
+      "consentGeneration", "stateGeneration", "activeTaskID =",
+      "pendingPreviewFrame =", "lastAuthorized",
     ] {
       expect(!extensionCode.contains(forbidden), "extension unexpectedly touches \(forbidden)")
     }
 
-    for token in [
-      "Persistent visual sharing",
-      "persistentApprovalControls",
-      "grantConsentForPersistentApps(",
-      "revokePersistentApp(",
-      "revokePersistentVisualConsent()",
-      "VisualPrivacyCopy.persistentScopeWarning",
-      "VisualPrivacyCopy.persistentScopeExplanation(",
-      "Not now",
-      "Just this once",
-      "Always allow",
-      "Allow persistently",
-      "Allow for this session",
-      "ViewThatFits(in: .horizontal)",
-      "decisionButtons",
-      "ScrollView",
-    ] {
-      expect(views.contains(token), "views missing token: \(token)")
-    }
-
-    // The approval sheet must scroll its body and keep decision controls outside the scroll
-    // with an adaptive footer instead of a fixed-width clipped VStack.
-    let sheetStart = try require(views.range(of: "struct VisualConsentSheet: View")?.lowerBound)
-    let sheetEnd = try require(
-      views.range(of: "/// Strictly local replay player", range: sheetStart..<views.endIndex)?.lowerBound
-    )
-    let sheet = String(views[sheetStart..<sheetEnd])
-    expect(!sheet.contains(".frame(width: 560)"))
-    expect(sheet.contains("ScrollView"))
-    expect(sheet.contains(".frame(maxHeight: 420)"))
-    expect(sheet.contains("Divider()\n      footer"))
-    expect(sheet.contains(".frame(minWidth: 520, idealWidth: 580, maxWidth: 640)"))
-    expect(sheet.contains("Button(\"Not now\")"))
-    expect(sheet.contains("Button(\"Just this once\")"))
-    expect(sheet.contains("Button(\"Always allow\")"))
-    expect(sheet.contains("Button(\"Allow persistently\")"))
-    expect(sheet.contains("Button(\"Allow for this session\")"))
-    expect(sheet.contains("grantConsentForPersistentApps("))
-    expect(sheet.contains("onGrantPersistent"))
-    // The sheet keeps failure visible for retry and never grants implicitly.
-    expect(sheet.contains("guard approved else"))
-    expect(sheet.contains("didResolve = false"))
+    // Old consent sheet is removed; Settings keeps local-only preview and honest toggle.
+    expect(!views.contains("struct VisualConsentSheet"))
+    expect(views.contains("struct LocalPreviewSheet"))
+    expect(views.contains("Preview still capture"))
+    expect(views.contains("Never sends anything".lowercased()) || views.contains("never sends anything"))
   }
 
   func all() throws {

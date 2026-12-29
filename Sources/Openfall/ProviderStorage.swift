@@ -792,7 +792,7 @@ final class ProviderPreferences {
     static let hasMigratedLegacyModel = "provider.migratedLegacyModel.v1"
   }
 
-  private let defaults: UserDefaults
+  let defaults: UserDefaults
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
@@ -917,7 +917,7 @@ final class ProviderPreferences {
 final class UserDefaultsPendingRegistrationStore: SIWCPendingRegistrationStore,
   @unchecked Sendable
 {
-  private let defaults: UserDefaults
+  let defaults: UserDefaults
   private let key: String
   private let lock = NSLock()
 
