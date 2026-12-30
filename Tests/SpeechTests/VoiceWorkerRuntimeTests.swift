@@ -526,8 +526,9 @@ struct VoiceWorkerRuntimeTests {
     let task = Task {
       try await transcriber.transcribe(wavURL: fixture.wavURL, modelID: "local-whisper-tiny")
     }
+    // The helper writes "started" first and "child" a moment later: both are needed.
     let started = await waitUntil(4) {
-      readLog(fixture.helperLog).contains("started ")
+      readLog(fixture.helperLog).contains("child ")
     }
     let helperPID = logPIDs(fixture.helperLog, prefix: "started ").first
     let childPID = logPIDs(fixture.helperLog, prefix: "child ").first
@@ -867,7 +868,7 @@ struct VoiceWorkerRuntimeTests {
       await service.refresh()
       let task = Task { try await service.transcribe(fixture.wavURL) }
       let started = await waitUntil(4) {
-        readLog(fixture.helperLog).contains("started ")
+        readLog(fixture.helperLog).contains("child ")
       }
       let helperPID = logPIDs(fixture.helperLog, prefix: "started ").first
       let childPID = logPIDs(fixture.helperLog, prefix: "child ").first
