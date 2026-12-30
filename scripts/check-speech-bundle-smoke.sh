@@ -275,8 +275,8 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 smoke = root / "scripts/check-speech-bundle-smoke.sh"
-AQ_COMMIT = "239b15ed9c092bc8967129fcafaa9145851d11b5"
-AQ_SHA = "24ea61d9fd631f47a38a9f1539e63140926df66173e375fc3c706eab1411c803"
+AQ_COMMIT = "caecd0c0096e11fca14aae3a68acd76f7a995cb5"
+AQ_SHA = "6dd9eb155dd9cd1b2e3d833e48e1be528072e1ca6f87123c49b6029fb9ab3c54"
 WH_COMMIT = "96ec4d9823e9d0211944172da35f9f29134af990"
 WH_SHA = "4d46e659151f31535b3947e322a58b0c604d3cbe93dfb284294e989a19d25ad7"
 PK_COMMIT = "5c9b0fbbd8e611d88e47d7e1ebae9bca9b447e8f"

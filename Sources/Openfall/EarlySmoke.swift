@@ -75,7 +75,8 @@
           self?.early.append((goal, already))
           self?.loop.start(
             goal: goal, granted: ["Microsoft Teams"], brain: Brain(), isHearing: true,
-            already: already)
+            already: already,
+            isGuess: self?.bar.earlyIsGuess == true)
           return nil
         }
         bar.hearMore = { [weak self] goal, isComplete, isCorrected in
@@ -124,6 +125,14 @@
         guard ends else { return }
         // Searches go out only for words that were heard clearly.
         bar.followLive(.init(utteranceID: id, text: words, quietSeconds: 0.5, isConfident: true, isLast: true))
+        try? await Task.sleep(for: .milliseconds(60))
+      }
+
+      /// What the fast pass over the audio reads when the speaker pauses.
+      func pause(_ words: String) async {
+        id = UUID()
+        tracker.beginUtterance(id: id)
+        bar.thinkAhead(words, of: id)
         try? await Task.sleep(for: .milliseconds(60))
       }
 
@@ -248,6 +257,61 @@
           "· state", stage.loop.state, "· goal", stage.loop.goal, "· text", stage.bar.text, "·",
           stage.bar.message)
         failures += 1
+      }
+
+      do {
+        let local = Stage()
+        local.bar.localPredictionEnabled = true
+        await local.hearLive("Open Calculator")
+        check(local.bar.localPredictor.prepared != nil && local.did == ["Calculator"] && local.early.isEmpty,
+          "app dispatched before final without contacting a provider", local)
+        local.end("Open calculator.")
+        _ = await local.wait { !local.did.isEmpty }
+        await local.settle()
+        check(local.did == ["Calculator"] && local.late.isEmpty && local.early.isEmpty,
+          "final transcript never repeats the app dispatch", local)
+        local.close()
+
+        let remote = Stage()
+        remote.bar.localPredictionEnabled = true
+        remote.bar.startsWhileSpeaking = false
+        await remote.hearLive(whole)
+        check(remote.early.isEmpty && remote.late.isEmpty && remote.did.isEmpty,
+          "a partial compound command stays on device", remote)
+        remote.end("Never mind")
+        await remote.settle()
+        check(remote.early.isEmpty && remote.late.isEmpty && remote.did.isEmpty,
+          "withdrawn intent never leaves the bar", remote)
+        remote.close()
+
+        // The words at a pause let the task think, and only that.
+        let ahead = Stage()
+        ahead.bar.localPredictionEnabled = true
+        await ahead.pause("Find the chat with Sam and say hi")
+        _ = await ahead.wait { !ahead.early.isEmpty }
+        await ahead.settle()
+        check(ahead.early.count == 1 && ahead.world.performed.isEmpty && ahead.loop.isHearing,
+          "thinks at a pause and does nothing", ahead)
+        ahead.end("find the chat with Sam, and say hi.")
+        check(await ahead.wait { ahead.world.performed.first == .click(1) }, "acts after the final text", ahead)
+        check(ahead.late.isEmpty && ahead.loop.discardedPlanCount == 0, "other commas ask no model again", ahead)
+        ahead.close()
+
+        let changed = Stage()
+        changed.bar.localPredictionEnabled = true
+        await changed.pause("Find the chat with Sam and say hi")
+        _ = await changed.wait { !changed.early.isEmpty }
+        changed.end("Never mind")
+        await changed.settle()
+        check(changed.world.performed.isEmpty && !changed.loop.state.isActive, "never mind drops the guess", changed)
+        changed.close()
+
+        let risky = Stage()
+        risky.bar.localPredictionEnabled = true
+        await risky.pause("Find the chat with Sam and delete it")
+        await risky.settle()
+        check(risky.early.isEmpty, "risky words are not thought about early", risky)
+        risky.close()
       }
 
       // The first step runs while the user speaks, the writing only after the last word.

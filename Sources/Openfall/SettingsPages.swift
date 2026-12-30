@@ -120,19 +120,30 @@ struct SettingsForm: View {
         "Keeps the microphone on while Windwake runs. Anything without the name is thrown away.",
         $bar.listensForName)
       toggle(
+        "Start while I speak",
+        "Opens apps and your own sites as you name them, and lets the AI think before you finish. It types, sends and answers only after your last word. Unfinished requests and screen text can reach your AI provider. Off: AI requests wait for your final words.",
+        $bar.startsWhileSpeaking)
+      .disabled(bar.isTaskActive || bar.mic.isSpeaking || bar.mic.isTranscribing)
+      toggle(
         "Wait longer before starting",
         bar.isPatient
           ? "Patient mode is on: Windwake waits longer before starting so you can finish or correct a thought."
           : "Windwake starts soon after you pause. Turn this on if it cuts you off.",
         $bar.isPatient)
     } footer: {
-      Text("While the bar is listening, talk nearby that sounds like a request can start one. Windwake opens apps, sites and searches as you say them, using the speech recognizer of macOS on this Mac. It types, sends or answers nothing until you finish. Partial words are shown only as a draft. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
+      Text("While the bar is listening, talk nearby that sounds like a request can start one. Stop remains available while you speak. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
         .foregroundStyle(.secondary)
     }
     SpeechSettingsSection(service: model.speech)
   }
 
   @ViewBuilder private var ai: some View {
+    LocalModelSection(local: model.localModel)
+    // Without a provider there is nothing to set up, to test or to pay.
+    if !model.isLocalOnly { provider }
+  }
+
+  @ViewBuilder private var provider: some View {
     @Bindable var providers = model.providers
     if !providers.activeKeychainNotices.isEmpty {
       Section {

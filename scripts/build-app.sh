@@ -215,6 +215,21 @@ else
 	exit 1
 fi
 
+# llama.cpp for the small model that does simple requests on this Mac (scripts/fetch-local-ai.sh).
+local_ai_src="${WINDWAKE_LOCAL_AI_DIR:-$build_dir/local-ai}"
+if [[ -x "$local_ai_src/llama-server" ]]; then
+	"$root/scripts/fetch-local-ai.sh" --verify "$local_ai_src"
+	local_ai_dst="$staged_app/Contents/Resources/local-ai"
+	cp -R "$local_ai_src" "$local_ai_dst"
+	codesign --force --sign "$identity" "$local_ai_dst"/*.dylib "$local_ai_dst/llama-server"
+	codesign --verify --strict "$local_ai_dst"/*.dylib "$local_ai_dst/llama-server"
+elif [[ -n "${WINDWAKE_LOCAL_AI_DIR:-}" ]]; then
+	echo "error: WINDWAKE_LOCAL_AI_DIR has no llama-server: $WINDWAKE_LOCAL_AI_DIR" >&2
+	exit 1
+else
+	echo "warning: no local AI in this build; run scripts/fetch-local-ai.sh first to include it" >&2
+fi
+
 cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -240,6 +255,11 @@ cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Windwake listens to your spoken requests. Audio is transcribed on this Mac and is not sent to the cloud. Text from requests and read windows may be sent to your chosen AI provider.</string>
 	<key>NSScreenCaptureUsageDescription</key>

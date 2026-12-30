@@ -499,6 +499,14 @@ struct AgentTests {
 
     let fenced = try AgentPrompt.parse("```json\n{\"do\":\"answer\",\"text\":\"done\"}\n```")
     expect(fenced.0 == .answer("done"))
+    // Stray words after the step, or the same step twice, change nothing. Two different ones do.
+    let search = #"{"do":"search","text":"a } b"}"#
+    for raw in [search + " to=api \n{} \n" + search, search + "\nDone."] {
+      expect(try AgentPrompt.parse(raw).0 == .search("a } b"))
+    }
+    expect(throws: Problem.self) {
+      _ = try AgentPrompt.parse(#"{"do":"click","id":4} no, {"do":"click","id":5}"#)
+    }
     let fencedWait = try AgentPrompt.parse("```\n{\"do\":\"wait\"}\n```")
     expect(fencedWait.0 == .wait)
   }

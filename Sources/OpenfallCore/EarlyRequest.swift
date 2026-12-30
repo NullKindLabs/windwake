@@ -30,7 +30,14 @@ public struct EarlyRequest: Equatable, Sendable {
 
   /// Adds a clause that became certain while the user goes on speaking.
   public mutating func add(_ clause: String) {
-    if let draft { self.draft = Self.joined([draft, clause]) } else { clauses.append(clause) }
+    if let draft {
+      self.draft = Self.joined([draft, clause])
+    } else if let last = clauses.last, AgentPolicy.words(clause).starts(with: AgentPolicy.words(last)) {
+      // The same clause again, with the words that were still missing.
+      clauses[clauses.count - 1] = clause
+    } else {
+      clauses.append(clause)
+    }
   }
 
   /// Takes the finished words of a phrase, which hold the whole request or only its latest part.
@@ -55,14 +62,14 @@ public struct EarlyRequest: Equatable, Sendable {
     }
   }
 
-  /// How long a spoken request is shown before its task starts. Plain ones may start sooner, because
-  /// their task still asks before it does anything serious.
+  /// How long a spoken request is shown before its task starts. Plain ones start at once: the pause
+  /// that ended the phrase was the time to go on, and their task still asks before anything serious.
   public static func delay(of route: BarRoute, for request: String, isPatient: Bool) -> Duration {
     let usual = route.delay(isPatient: isPatient)
     guard route == .agent, !isPatient, ending(of: request, isUncertain: false) == .complete else {
       return usual
     }
-    return min(usual, .milliseconds(300))
+    return .zero
   }
 
   /// True when `clauses` are all that was said from the start of `heard` up to where they end. A

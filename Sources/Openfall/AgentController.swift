@@ -121,6 +121,11 @@ import SwiftUI
 
   @ObservationIgnored private(set) var panel: NSPanel?
 
+  /// Puts the model on this Mac in front of the provider, when there is one.
+  @ObservationIgnored var brainFor: (ProviderBrain) -> any AgentBrain = { $0 }
+  /// Chains are split and looked up by the provider. Without one the model on this Mac splits the request itself.
+  @ObservationIgnored var mayUseProvider: () -> Bool = { true }
+
   /// Starts the agent with an immutable `ModelSelection` and lazy credential provider.
   /// `fromBar` leaves the front app in front when the task ends; `usesTarget` lets the task read the
   /// target although the request does not name it.
@@ -128,7 +133,7 @@ import SwiftUI
     goal: String, target: String, selection: ModelSelection,
     credentialProvider: @escaping @Sendable () async throws -> ProviderCredential,
     fromBar: Bool = false, usesTarget: Bool = false, sites: SiteBook = SiteBook(),
-    isHearing: Bool = false, already: [String] = [], taught: [TaughtStep] = [],
+    isHearing: Bool = false, isGuess: Bool = false, already: [String] = [], taught: [TaughtStep] = [],
     wordsLeft: ((String) -> String?)? = nil
   ) -> String? {
     guard AXIsProcessTrusted() else {
@@ -154,9 +159,9 @@ import SwiftUI
       tabs: goal.lowercased().contains(/\b(tabs?|bookmarks?)\b/),
       browser: browser.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) })
     let isFast = UserDefaults.standard.bool(forKey: "chatGPTFast")
-    let brain = ProviderBrain(selection: selection, isFast: isFast, credentialProvider: credentialProvider)
+    let brain = brainFor(ProviderBrain(selection: selection, isFast: isFast, credentialProvider: credentialProvider))
     beginChain = nil
-    if fromBar, taught.isEmpty {
+    if fromBar, taught.isEmpty, mayUseProvider() {
       beginChain = { [weak self] goal, sites in
         self?.makeChain(
           goal, already: already, left: already.isEmpty ? goal : wordsLeft?(goal), front: usesTarget ? target : nil,
@@ -170,7 +175,7 @@ import SwiftUI
       // Other sites only distract once the right one is open.
       // What the bar already opened is not opened again.
       sites: match.best.map { [$0] } ?? match.close, opening: already.isEmpty ? match.best : nil,
-      isHearing: isHearing, already: already, taught: taught, isHeld: chain != nil)
+      isHearing: isHearing, already: already, taught: taught, isHeld: chain != nil, isGuess: isGuess)
     self.chain = chain
     capture.beginTask(
       taskID: loop.activeTaskID,
@@ -186,7 +191,7 @@ import SwiftUI
 
   /// nil when the request is only one thing, or when it is not clear what was done of it.
   private func makeChain(
-    _ goal: String, already: [String], left: String?, front: String?, brain: ProviderBrain, selection: ModelSelection,
+    _ goal: String, already: [String], left: String?, front: String?, brain: any AgentBrain, selection: ModelSelection,
     isFast: Bool, credentialProvider: @escaping @Sendable () async throws -> ProviderCredential, sites: SiteBook
   ) -> ChainRun? {
     guard let left, let done = ChainRun.done(in: goal, left: left), ChainRun.mayBe(goal, done: done) else { return nil }

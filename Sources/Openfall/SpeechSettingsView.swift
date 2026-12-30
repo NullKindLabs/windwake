@@ -91,6 +91,22 @@ struct SpeechSettingsSection: View {
       }
     }
 
+    if !service.tinyPacks.isEmpty || !service.tinyLanguage.isEmpty {
+      Section {
+        Picker("Speech language", selection: $service.tinyLanguage) {
+          Text("Use selected model").tag("")
+          ForEach(service.tinyPacks.flatMap { $0.languages }.sorted(), id: \.self) { code in
+            Text(Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code)
+          }
+          if !service.tinyLanguage.isEmpty && !service.tinyPacks.contains(where: { $0.languages.contains(service.tinyLanguage) }) {
+            Text("Pack missing — using selected model").tag(service.tinyLanguage)
+          }
+        }
+        .disabled(service.isTranscribing)
+      } footer: {
+        Text("Choose one language to use its installed Afterquill TinyASR pack with Silero voice detection. For mixed languages, use the selected Whisper model.")
+      }
+    }
     Section {
       LabeledContent {
         HStack(spacing: 8) {
@@ -389,6 +405,7 @@ struct SpeechSettingsSection: View {
       runtimeRow("Catalog helper (hewn)", available: caps.hewnHelperAvailable, detail: "Curated downloads")
       runtimeRow("Parakeet CoreML", available: caps.parakeetCoreMLAvailable, detail: "parakeet-coreml-cli")
       runtimeRow("Parakeet ONNX", available: caps.parakeetONNXAvailable, detail: "sherpa-onnx-offline")
+      runtimeRow("Afterquill Parakeet", available: caps.parakeetGGMLAvailable, detail: "English · GGML")
       runtimeRow("Parakeet GGUF", available: caps.parakeetGGUFAvailable, detail: "parakeet-cli")
     }
     .padding(.vertical, 2)

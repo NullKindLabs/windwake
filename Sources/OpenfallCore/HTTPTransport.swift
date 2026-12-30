@@ -1383,6 +1383,8 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
   public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
     try Task.checkCancellation()
     let operationID = sessionDelegate.beginOperation()
+    // After that, so that closing the gate either stops it here or cancels it.
+    try CloudGate.shared.check(request.url)
     do {
       return try await performBuffered(
         request, limits: defaultLimits, operationID: operationID)
@@ -1409,6 +1411,7 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
   ) async throws -> (HTTPURLResponse, AsyncThrowingStream<String, Error>) {
     try Task.checkCancellation()
     let operationID = sessionDelegate.beginOperation()
+    try CloudGate.shared.check(request.url)
     let handler = StreamingTaskHandler(limits: limits, onEvent: onEvent)
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
@@ -1439,6 +1442,7 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
     let operationID = sessionDelegate.beginOperation()
+    guard (try? CloudGate.shared.check(url)) != nil else { return }
     _ = try? await performBuffered(
       request, limits: defaultLimits, operationID: operationID)
   }

@@ -23,7 +23,21 @@ import SwiftUI
 
   var usesHotKey: Bool { didSet { save("quickBarHotKey", usesHotKey); updateHotKey() } }
   var listensForName: Bool { didSet { save("listenForName", listensForName); updateMic() } }
-  /// Waits longer before a spoken request starts.
+  /// Prepare locally before the final transcript.
+  var localPredictionEnabled: Bool {
+    didSet {
+      forgetPrediction()
+      save("localPredictionEnabled", localPredictionEnabled)
+    }
+  }
+  /// Plain steps and the thinking of a task begin before the last word. When it is off, nothing but
+  /// one clear app is opened, and no provider hears of a request, before its final text.
+  var startsWhileSpeaking = true { didSet { save("startsWhileSpeaking", startsWhileSpeaking) } }
+  private var waitsForFinalWords: Bool { localPredictionEnabled && !startsWhileSpeaking }
+  /// The task that is being started was begun at a pause that may not be the end, so it may think
+  /// but do nothing until the whole request is there.
+  private(set) var earlyIsGuess = false
+  @ObservationIgnored private var earlyGuess: (id: UUID, words: String)?
   var isPatient: Bool { didSet { save("waitsLonger", isPatient); updateMic() } }
 
   /// The task on show, if any.
@@ -83,7 +97,7 @@ import SwiftUI
   /// Hides the non-blocking offer for this app run without changing `.undecided`.
   @ObservationIgnored var dismissVisualPermissionOffer: (() -> Void)?
   /// The user's own sites, for requests such as "open my CI dashboard".
-  @ObservationIgnored var sites: () -> SiteBook = { SiteBook() }
+  @ObservationIgnored var sites: () -> SiteBook = { [empty = SiteBook()] in empty }
   /// A request that needed no task, and what came of it.
   @ObservationIgnored var onInstant: ((_ request: String, _ result: String) -> Void)?
   /// Called when the bar opens.
@@ -257,7 +271,11 @@ import SwiftUI
   /// Phrases whose final text was dealt with; late live words of them do nothing.
   @ObservationIgnored private var settledTurns: [UUID] = []
   @ObservationIgnored private var scene: (value: SpokenScene, app: String?, at: ContinuousClock.Instant)?
-  @ObservationIgnored private var knownNames: (names: SpokenNames, sites: Int)?
+  @ObservationIgnored private var knownNames: (names: SpokenNames, sites: UUID)?
+  /// Counts how often `knownNames` was made, so that nothing read with older names is used.
+  @ObservationIgnored private var namesRevision = 0
+  /// What the phrase being said will probably ask for. It is read ahead, and never acted on.
+  @ObservationIgnored private(set) var localPredictor = LocalPredictor()
   @ObservationIgnored private var localActionQueue: [QueuedLocalAction] = []
   @ObservationIgnored private var localActionWorker: Task<Void, Never>?
   @ObservationIgnored private var localActionGeneration = 0
@@ -483,8 +501,11 @@ import SwiftUI
     let defaults = UserDefaults.standard
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
+    localPredictionEnabled = isCheck ? false : (defaults.object(forKey: "localPredictionEnabled") as? Bool ?? true)
+    startsWhileSpeaking = isCheck ? true : (defaults.object(forKey: "startsWhileSpeaking") as? Bool ?? true)
     isPatient = isCheck ? false : defaults.bool(forKey: "waitsLonger")
     mic.onLiveStop = { [weak self] id, text in self?.handleLiveStop(id: id, text: text) }
+    mic.onEarlyText = { [weak self] id, text in self?.thinkAhead(text, of: id) }
     mic.onPartialOutcome = { [weak self] outcome in self?.applyPartialOutcome(outcome) }
     mic.onFinalDelivery = { [weak self] outcome, record, text in
       guard let self else { return }
@@ -508,7 +529,7 @@ import SwiftUI
     mic.onLive = { [weak self] in self?.followLive($0) }
     mic.standsAlone = { [weak self] text in
       guard let self else { return false }
-      let steps = SpokenSteps(text, names: self.spokenNames, scene: self.sceneNow)
+      let steps = self.readSteps(text, scene: self.sceneNow)
       if steps.rest == nil, !steps.items.isEmpty, !steps.isRevised, !steps.isOpenEnded { return true }
       return self.route(text) != .agent && SpokenRequest.judge(text) == .complete
     }
@@ -703,6 +724,7 @@ import SwiftUI
   }
 
   private func resetVoiceUtteranceTracking() {
+    forgetPrediction()
     handledSafeClauseIDs.removeAll()
     handledSafeClauses.removeAll()
     activePartialUtteranceID = nil
@@ -725,6 +747,7 @@ import SwiftUI
   /// `docked` uses the main window instead of the floating bar, for as long as it is in front.
   func open(docked: Bool = false, listens: Bool = true, takesKeyboard: Bool = true) {
     guard !isOpen else { return }
+    onWake?()
     let busy = isTaskActive
     isOpen = true
     isDocked = docked
@@ -1483,7 +1506,11 @@ import SwiftUI
 
   /// Listens until the bar closes, the microphone is switched off, or the user types.
   /// Refuses to claim listening or open the microphone when local speech or mic access isn't ready.
+  /// The user is about to ask something.
+  @ObservationIgnored var onWake: (() -> Void)?
+
   func listen() {
+    onWake?()
     let summary = speechStatusSummary
     guard summary.isReady else {
       isListening = false
@@ -1556,6 +1583,7 @@ import SwiftUI
   /// closes the utterance record (watchdog entry + uncommitted joined audio).
   private func closeUtterance(_ id: UUID) {
     clearSearchingMessage(for: id)
+    forgetPrediction(id)
     turns[id] = nil
     resumeWaiters(for: id)
     mic.closeUtterance(id)
@@ -1879,7 +1907,8 @@ import SwiftUI
     let resolvedSafety = safety == .safeClause && (isConfirming || isAsking || safeClauseHandler == nil)
       ? .partialOnly
       : safety
-    let safeExecutionAllowed = resolvedSafety == .safeClause
+    // When it waits for the final words, a clause is only shown: its final text steers the task.
+    let safeExecutionAllowed = !waitsForFinalWords && resolvedSafety == .safeClause
       && allowExecution
       && !VoiceStableClausePolicy.shouldDefer(
         trimmed, stage: .earlyPartial,
@@ -1974,6 +2003,7 @@ import SwiftUI
       switch decision.intent {
       case .local(let command):
         guard isIntentionalVoiceInput else { continue }
+        if waitsForFinalWords && command == .resume { continue }
         if executeLocalVoiceControl(command, id: clause.id, text: clause.text) {
           handledSafeClauseIDs.insert(clause.id)
           if !handledSafeClauses.contains(where: { $0.id == clause.id }) {
@@ -1993,6 +2023,8 @@ import SwiftUI
         guard acceptsVoiceSafeClauses, Self.isCompleteExplicitlySafeClause(clause.text),
           !VoiceStableClausePolicy.isLoneWordOrSpellingFragment(clause.text)
         else { continue }
+        // The next pause or the final text brings the rest, better heard.
+        if earlyGuess != nil { continue }
         early?.add(clause.text)
         if let request = early?.text { _ = hearMore?(request, false, false) }
       case .correction where early != nil && isTaskActive:
@@ -2085,13 +2117,35 @@ import SwiftUI
   /// The names a spoken step may hold. Made again when the user's sites were read anew.
   private var spokenNames: SpokenNames {
     let book = sites()
-    if let knownNames, knownNames.sites == book.count { return knownNames.names }
+    if let knownNames, knownNames.sites == book.revision { return knownNames.names }
     let browsers = Desktop.apps.filter { ScreenReader.isBrowser($0.value) }.keys
     let names = SpokenNames(
       apps: Array(Desktop.apps.keys), browsers: Set(browsers), sites: book,
       region: Locale.current.region?.identifier)
-    knownNames = (names, book.count)
+    knownNames = (names, book.revision)
+    namesRevision += 1
     return names
+  }
+
+  /// Brings the names up to date first, because they decide whether a prediction still holds.
+  private var predictionContext: LocalPrediction.Context {
+    _ = spokenNames
+    return LocalPrediction.Context(apps: Desktop.apps, namesRevision: namesRevision)
+  }
+
+  /// What was read ahead while the words were said, if reading them now would give the same.
+  private func prediction(for words: String, scene: SpokenScene) -> LocalPrediction? {
+    guard localPredictionEnabled, localPredictor.prepared != nil else { return nil }
+    return localPredictor.reading(of: words, scene: scene, context: predictionContext)
+  }
+
+  private func readSteps(_ words: String, scene: SpokenScene) -> SpokenSteps {
+    prediction(for: words, scene: scene)?.steps
+      ?? SpokenSteps(words, names: spokenNames, scene: scene)
+  }
+
+  private func forgetPrediction(_ id: UUID? = nil) {
+    if localPredictor.prepared != nil { localPredictor.invalidate(id) }
   }
 
   /// What the last phrase opened counts for the next one, as long as it is still in front.
@@ -2123,6 +2177,7 @@ import SwiftUI
   /// the speaker pauses briefly (or words stay unchanged ~0.7 s, or another non-correction step
   /// begins), so corrections like "Open Notes, actually open Calculator" do not misfire.
   func followLive(_ live: MicListener.LiveHearing) {
+    if isListening { onWake?() }
     let id = live.utteranceID
     guard followsSpeech, id != droppedUtteranceID, !settledTurns.contains(id),
       mic.utterance(id: id)?.isClosed != true,
@@ -2132,6 +2187,7 @@ import SwiftUI
     let words = WakePhrase.command(in: live.text) ?? live.text
     // Stop commands and close words are handled separately (never acted on as local steps).
     if SpeechSegmenter.isExactStopOrCancel(words) || SpeechSegmenter.isExplicitEndStop(words) {
+      forgetPrediction()
       return
     }
     // Drop live speech clearly quieter than the learned speaker (even on first phrase if learned).
@@ -2139,7 +2195,16 @@ import SwiftUI
       return
     }
     var turn = turns[id] ?? LiveTurn(scene: sceneNow)
-    var steps = SpokenSteps(words, names: spokenNames, scene: turn.scene)
+    let hearing = LocalPrediction.Hearing(
+      utteranceID: id, words: words, steadySeconds: live.steadySeconds,
+      quietSeconds: live.quietSeconds, isLast: live.isLast)
+    // A later silence update can make an already prepared app ready to dispatch.
+    // Reuse its parse, but always evaluate the new timing and speaker evidence.
+    let cached = localPredictionEnabled && turns[id] != nil
+      && localPredictor.isPrepared(for: hearing, scene: turn.scene, context: predictionContext)
+    var steps = (cached ? localPredictor.prepared?.steps : nil)
+      ?? SpokenSteps(words, names: spokenNames, scene: turn.scene)
+    let spokenSteps = steps
     if steps.isRevised {
       // Immediately remember any step before a correction word as withdrawn — even while the
       // replacement is still incomplete ("Open Notes actually open") — so a later live rewrite or
@@ -2162,12 +2227,26 @@ import SwiftUI
         turn.isClear = false
         turn.isWhole = live.isLast
         turns[id] = turn
+        forgetPrediction()
         return
       }
     }
     turn.isClear = steps.rest == nil && !steps.items.isEmpty
     turn.isWhole = live.isLast
     turns[id] = turn
+    if localPredictionEnabled {
+      // Preparation never sends partial text to a provider or opens a network destination.
+      localPredictor.follow(
+        hearing, steps: spokenSteps, corrected: spokenSteps.isRevised ? steps : nil,
+        scene: turn.scene, context: predictionContext, sites: sites())
+    }
+    if waitsForFinalWords {
+      guard turn.isClear, !steps.isOpenEnded, steps.items.count == 1,
+        let item = steps.items.first, case .open = item.step,
+        !item.mayGrow, !Self.requiresVoiceReview(words),
+        decideUtterance(words, utteranceID: id, isKnownCommand: true) == .accept
+      else { return }
+    }
     let ready = steps.items.filter { item in
       // Free text (search words) waits for final text unless EVERY word reported high confidence.
       // Check confidence BEFORE `isLast` so unconfident live searches never fire at phrase end.
@@ -2181,6 +2260,17 @@ import SwiftUI
         }
         return live.isLast || live.quietSeconds >= MicListener.sureSeconds
           || (live.steadySeconds >= MicListener.steadyLongSeconds && !live.soundsLikeSpeaker)
+      }
+      if localPredictionEnabled, case .open(let app) = item.step,
+        !steps.isRevised, !live.soundsLikeSpeaker,
+        live.quietSeconds >= 0.15, live.speakerQuietSeconds >= 0.15,
+        live.steadySeconds >= max(live.quietSeconds, MicListener.certainSteadySeconds),
+        words.lowercased() == "open " + app.lowercased(),
+        localPredictor.prepared?.route == .open(app)
+      {
+        // A whole, exact app name already present before this pause. An ASR rewrite
+        // during silence (e.g. "note" becoming "Notes") keeps the usual grace period.
+        return true
       }
       if live.isLast { return true }
       if item.isClosed && !steps.isRevised { return true }
@@ -2207,7 +2297,7 @@ import SwiftUI
     }
     let toRun = SpokenSteps.remaining(
       ready, done: turn.steps.map(\.step) + turn.retractedSteps)
-    let canStartEarly = live.isLast && !turn.isClear && !steps.isRevised && !steps.isOpenEnded
+    let canStartEarly = !waitsForFinalWords && live.isLast && !turn.isClear && !steps.isRevised && !steps.isOpenEnded
       && startEarlyAgent != nil && savedRequest(words) == nil
       && BackgroundTasks.goal(in: words) == nil
       && EarlyRequest.ending(of: words, isUncertain: false) == .complete
@@ -2238,6 +2328,39 @@ import SwiftUI
       // and answers nothing before that text is there.
       startTask(words, turn: id, isWhole: false)
     }
+  }
+
+  /// Lets a task think about what was said up to a pause, while it is still open whether more
+  /// follows. It does nothing on the screen before the final text; other words begin it anew.
+  func thinkAhead(_ text: String, of id: UUID) {
+    guard localPredictionEnabled, startsWhileSpeaking, startEarlyAgent != nil,
+      id != droppedUtteranceID, !settledTurns.contains(id), mic.utterance(id: id)?.isClosed != true
+    else { return }
+    let words = WakePhrase.command(in: text) ?? text
+    guard !SpeechSegmenter.isExactStopOrCancel(words), !SpeechSegmenter.isExplicitEndStop(words),
+      savedRequest(words) == nil, BackgroundTasks.goal(in: words) == nil,
+      EarlyRequest.ending(of: words, isUncertain: false) == .complete, !Self.requiresVoiceReview(words)
+    else { return }
+    if let guess = earlyGuess, guess.id == id, early != nil {
+      guard Self.normalizedVoiceWords(guess.words) != Self.normalizedVoiceWords(words) else { return }
+      earlyGuess = (id, words)
+      _ = hearMore?(words, false, false)
+      return
+    }
+    guard followsSpeech, turns.allSatisfy({ $0.key == id || $0.value.isClear }) else { return }
+    var turn = turns[id] ?? LiveTurn(scene: sceneNow)
+    let steps = SpokenSteps(words, names: spokenNames, scene: turn.scene)
+    guard turn.handover == nil, !steps.isRevised, !steps.isOpenEnded, steps.rest != nil,
+      // What the bar opens by itself is faster than any model, and comes first.
+      SpokenSteps.remaining(steps.items, done: turn.steps.map(\.step) + turn.retractedSteps).isEmpty,
+      BarRoute.route(words, installedApps: Array(Desktop.apps.keys), sites: sites()) == .agent,
+      screenOrder(for: words) == nil,
+      decideUtterance(words, utteranceID: id, isKnownCommand: false, checkGrammarOnFirst: true) == .accept
+    else { return }
+    turn.isClear = false
+    turns[id] = turn
+    earlyGuess = (id, words)
+    startTask(words, turn: id, isWhole: false, isGuess: true)
   }
 
   /// The phrase has no final text of its own. What it began is done; what was unclear in it must not
@@ -2307,7 +2430,7 @@ import SwiftUI
   /// model, however it was given. Anything else in it, and all of it goes to a task.
   private func runPlainSteps(of request: String) -> Bool {
     let start = sceneNow
-    let steps = SpokenSteps(request, names: spokenNames, scene: start)
+    let steps = readSteps(request, scene: start)
     guard steps.rest == nil, !steps.items.isEmpty, !steps.isRevised, !steps.isOpenEnded,
       steps.items.count <= 8,
       // "Search for Paris and say the population" is no search for all of that.
@@ -2351,9 +2474,10 @@ import SwiftUI
       return suppressFinal("Cancelled. Earlier actions may have completed.")
     }
     let words = WakePhrase.command(in: final.text) ?? final.text
-    let isKnown =
-      route(words) != .agent
-      || !SpokenSteps(words, names: spokenNames, scene: turn?.scene ?? sceneNow).items.isEmpty
+    let start = turn?.scene ?? sceneNow
+    let ready = prediction(for: words, scene: start)
+    var steps = ready?.steps ?? SpokenSteps(words, names: spokenNames, scene: start)
+    let isKnown = !steps.items.isEmpty || route(words) != .agent
     // Single decision BEFORE any final execution from `finishLive`.
     let gate = decideUtterance(words, utteranceID: final.utteranceID, isKnownCommand: isKnown)
     if done.isEmpty && gate == .dropQuiet {
@@ -2364,10 +2488,10 @@ import SwiftUI
       // Hand off to processFinalSpoken so hallucination drop vs chatter hold uses one rule.
       return false
     }
-    let start = turn?.scene ?? sceneNow
-    var steps = SpokenSteps(words, names: spokenNames, scene: start)
     if steps.isRevised {
-      if let better = SpokenSteps.corrected(words, names: spokenNames, scene: start) {
+      if let better = ready?.corrected
+        ?? SpokenSteps.corrected(words, names: spokenNames, scene: start)
+      {
         steps = better
       } else {
         guard !done.isEmpty else { return false }
@@ -2419,6 +2543,8 @@ import SwiftUI
     if !done.isEmpty || !left.isEmpty {
       acceptUtterance(final.utteranceID)
     }
+    // A correction may have been held while it was said. Its final text settles it.
+    if !left.isEmpty, pendingReview != nil { clearPendingReview() }
     if !left.isEmpty || steps.rest != nil {
       turns[final.utteranceID] = LiveTurn(
         scene: start, steps: turn?.steps ?? [], isClear: steps.rest == nil, isWhole: true)
@@ -2454,7 +2580,7 @@ import SwiftUI
 
   /// Hands the request to a task that knows what was done, once that is known (no polling).
   /// Checks `handoverGeneration` right before `begin()` so Stop invalidates delayed handovers.
-  private func startTask(_ request: String, turn id: UUID, isWhole: Bool) {
+  private func startTask(_ request: String, turn id: UUID, isWhole: Bool, isGuess: Bool = false) {
     acceptUtterance(id)
     let handover = UUID()
     let gen = handoverGeneration
@@ -2478,6 +2604,9 @@ import SwiftUI
       guard self.followsSpeech else { return }
       let front = NSWorkspace.shared.frontmostApplication
       let isOwn = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+      guard isWhole || !self.waitsForFinalWords else { return }
+      self.earlyIsGuess = isGuess && !isWhole
+      defer { self.earlyIsGuess = false }
       let problem = self.begin(
         EarlyRequest(clauses: [request]), front: isOwn ? nil : front, done: turn.kept.map(\.done))
       if isWhole, problem == nil { return self.finishEarly(request) }
@@ -2491,7 +2620,7 @@ import SwiftUI
   /// Begins the task as soon as one clause of the request is certain. The task does what is easily
   /// undone and waits for the last word before it types, sends or answers anything.
   private func startEarlyIfClear(heard: String?) {
-    guard early == nil, startEarlyAgent != nil, let heard, savedRequest(heard) == nil,
+    guard !waitsForFinalWords, early == nil, startEarlyAgent != nil, let heard, savedRequest(heard) == nil,
       BackgroundTasks.goal(in: heard) == nil, let latest = utteranceClauses.last,
       !isTaskActive, !isPatient, acceptsVoiceSafeClauses, text.isEmpty, voiceDraftText == nil,
       !hasPendingVoiceTurnOrSpelling, pendingBusyInstructions.isEmpty,
@@ -2552,6 +2681,7 @@ import SwiftUI
   }
 
   private func forgetEarly() {
+    earlyGuess = nil
     early = nil
     earlyNotice = nil
     earlyFinal = nil
@@ -2917,6 +3047,8 @@ import SwiftUI
   @discardableResult
   func earlyDispatchSafeLocalAction(text raw: String, id: UUID) -> Bool {
     lastEarlyLocalActionPlan = nil
+    // The final text brings these words again, and acts then.
+    guard !waitsForFinalWords else { return false }
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard acceptsVoiceSafeClauses, !isTaskActive, !isConfirming, !isAsking,
       !isVisualConsentPending, !hasQuestion
@@ -2966,6 +3098,7 @@ import SwiftUI
   }
 
   private func cancelPendingLocalActions() {
+    forgetPrediction()
     handoverGeneration &+= 1
     Desktop.cancelOpenCheck()
     for id in Array(turns.keys) {
@@ -4291,7 +4424,10 @@ import SwiftUI
   }
 
   private func route(_ request: String) -> BarRoute {
-    BarRoute.route(request, installedApps: Array(Desktop.apps.keys), sites: sites())
+    if localPredictionEnabled, let ready = localPredictor.route(of: request, apps: Desktop.apps, sites: sites) {
+      return ready
+    }
+    return BarRoute.route(request, installedApps: Array(Desktop.apps.keys), sites: sites())
   }
 
   @ObservationIgnored private var lastScreenOrderCache: (

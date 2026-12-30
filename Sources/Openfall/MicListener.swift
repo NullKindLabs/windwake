@@ -274,25 +274,48 @@ import OpenfallCore
   /// The final pass, begun while the user is quiet but may still go on. It is used only when nothing
   /// but silence followed, so it saves time and never changes a word.
   private struct EarlyFinal {
+    let utteranceID: UUID
     let audio: [Float]
     let quiet: Double
     /// `SpeechSegmenter.pausesEnded` then: anything heard since makes this text old.
     let pausesEnded: Int
     let speakerDB: Float?
-    var isOld = false
     let language: String?
     let modelID: String?
     let task: Task<PhraseOutcome, Never>
+    /// How much of the phrase is in `audio`. What came after it is looked at once, up to `seenCount`.
+    var phraseCount = 0
+    var seenCount = 0
+    /// The loudest sound since that still counts as quiet.
+    var loudestQuiet: Float = -90
+    /// Its phrase is over, so nothing said from now on can make it old.
+    var hasEnded = false
   }
   @ObservationIgnored private var earlyFinal: EarlyFinal?
+  /// The words of a phrase at a pause that may end it. The final text may still differ.
+  @ObservationIgnored var onEarlyText: ((UUID, String) -> Void)?
   /// In-flight early transcription task, awaited before any new transcription starts so two calls
   /// to `speech.transcribe` never collide with `SpeechError.busy`.
   @ObservationIgnored private var inFlightEarlyTask: Task<PhraseOutcome, Never>?
   /// Someone spoke since the last early pass began, so another one can be worth it.
   @ObservationIgnored private var mayFinishEarly = true
-  /// One at a time, however often the user pauses.
-  @ObservationIgnored private var isFinishingEarly = false
+  /// A pass that became old without the speaker going on, as by a last "t", is begun again once.
+  @ObservationIgnored private var hasRetriedEarly = false
+  /// The user went on after an early pass of this phrase, so the next pause gets no head start.
+  @ObservationIgnored private var hasGoneOn = false
+  /// How long somebody spoke before the pause. In the pause the room itself may count as a voice.
+  @ObservationIgnored private var voicedBeforePause = 0.0
   static let earlyFinalSeconds = 0.2
+  /// The quiet that is enough when the live words are sure, complete and all there.
+  static let promptEarlyFinalSeconds = 0.12
+  /// The quiet without live words, where only the sound tells that somebody spoke. It is shorter
+  /// than the pause that asks for a partial; a patient phrase has time for the partial first.
+  static let wordlessEarlyFinalSeconds = 0.26
+  static let patientWordlessEarlyFinalSeconds = 0.6
+  #if DEBUG
+    @ObservationIgnored private var earlyStarts: [Double] = []
+    @ObservationIgnored private var earlyDrops = 0
+  #endif
   /// When the last phrase ended.
   @ObservationIgnored private(set) var phraseEndedAt: ContinuousClock.Instant?
 
@@ -502,6 +525,9 @@ import OpenfallCore
         transcriptText: text, previouslyKeptText: joinedAudio.text)
       pendingJoin = (id: id, audio: audio, reconciliation: rec)
     }
+    /// The quiet at which each early pass began, and how many were called off.
+    var earlyFinalStartsForCheck: [Double] { earlyStarts }
+    var earlyFinalsDroppedForCheck: Int { earlyDrops }
     /// Tests single-transcription reuse of an early final when `live.languageCode` is already gone.
     func simulateEarlyFinalReuseCheck(audio: [Float], liveText: String, liveLang: String) async -> Int {
       let id = UUID()
@@ -514,10 +540,10 @@ import OpenfallCore
         await self?.runTranscription(of: audio, isEarly: true, languageOverride: earlyLang) ?? .cancelled
       }
       earlyFinal = EarlyFinal(
-        audio: audio, quiet: 0.4, pausesEnded: 0, speakerDB: nil,
+        utteranceID: id, audio: audio, quiet: 0.4, pausesEnded: 0, speakerDB: nil,
         language: earlyLang, modelID: selectedModelID, task: task)
       let requestLang = resolveLanguageHint(for: id, liveText: liveText)
-      let reused = await takeEarlyFinal(for: audio, hint: requestLang)
+      let reused = await takeEarlyFinal(for: audio, of: id, hint: requestLang)
       if reused == nil {
         _ = await runTranscription(of: audio, languageOverride: requestLang)
       }
@@ -798,6 +824,7 @@ import OpenfallCore
     }
     feedLive()
     endIfSteady()
+    dropEarlyFinalIfOld()
     startEarlyFinalIfQuiet()
   }
 
@@ -845,42 +872,161 @@ import OpenfallCore
 
   // MARK: - Early Final Pass
 
-  private func startEarlyFinalIfQuiet() {
+  /// What is known at a pause about whether the user is done.
+  struct EarlyFinalSigns {
+    var quietSeconds = 0.0
+    var speakerQuietSeconds = 0.0
+    /// How long no new word came.
+    var steadySeconds = 0.0
+    var hasLiveWords = false
+    /// The live words are sure, sound like a whole request and reach up to the pause.
+    var areWordsSettled = false
+    /// The user already went on once after such a pause.
+    var hasGoneOn = false
+    /// Without live words: it was long and loud enough for speech, and a request is expected.
+    var soundsSpoken = false
+    var isPatient = false
+  }
+
+  enum EarlyFinalStart: Equatable {
+    /// The room is quiet.
+    case quiet
+    /// Only the speaker is; the room is loud.
+    case speakerQuiet
+  }
+
+  /// Whether the final pass may begin now. A wrong guess costs a pass and never a word, because
+  /// `takeEarlyFinal` compares the audio.
+  static func earlyFinalStart(_ signs: EarlyFinalSigns) -> EarlyFinalStart? {
+    guard signs.hasLiveWords else {
+      let enough = signs.isPatient ? patientWordlessEarlyFinalSeconds : wordlessEarlyFinalSeconds
+      return signs.soundsSpoken && signs.quietSeconds >= enough ? .quiet : nil
+    }
+    if signs.quietSeconds >= earlyFinalSeconds { return .quiet }
+    if signs.areWordsSettled, !signs.hasGoneOn, signs.steadySeconds >= certainSteadySeconds,
+      min(signs.quietSeconds, signs.speakerQuietSeconds) >= promptEarlyFinalSeconds
+    {
+      return .quiet
+    }
+    if signs.speakerQuietSeconds >= earlyFinalSeconds, signs.steadySeconds >= earlyFinalSeconds {
+      return .speakerQuiet
+    }
+    return nil
+  }
+
+  private func earlyFinalSigns(for id: UUID) -> EarlyFinalSigns {
     let quiet = segmenter.quietSeconds
-    let speakerQuiet = segmenter.speakerQuietSeconds
-    if quiet == 0 && speakerQuiet == 0 { mayFinishEarly = true }
-    guard !segmenter.startedSensitively,
-      mayFinishEarly, !isFinishingEarly,
-      let id = segmenter.activeUtteranceID, live.utteranceID == id, live.hasWords,
-      transcriptionTask == nil, waiting.isEmpty, partialWorkerTask == nil
+    var signs = EarlyFinalSigns(
+      quietSeconds: quiet, speakerQuietSeconds: segmenter.speakerQuietSeconds,
+      steadySeconds: steady.id == id ? steady.seconds(at: segmenter.phraseSeconds) : 0,
+      hasLiveWords: utterances[id]?.hadLiveWords == true,
+      hasGoneOn: hasGoneOn, isPatient: isPatient)
+    if signs.hasLiveWords {
+      if let words = liveUpdate, words.utteranceID == id {
+        signs.areWordsSettled =
+          (words.minConfidence ?? 0) >= Self.minLiveFreeTextConfidence
+          && words.heardSeconds >= segmenter.phraseSeconds - quiet - 0.25
+          && SpokenRequest.judge(words.text) == .complete
+      }
+    } else {
+      // While only waiting for the name, or for "stop", nobody waits for the text.
+      signs.soundsSpoken =
+        joinsPhrases && voicedBeforePause >= 0.40
+        && segmenter.currentPhraseLoudnessDB - segmenter.room >= 12
+    }
+    return signs
+  }
+
+  private func startEarlyFinalIfQuiet() {
+    if segmenter.quietSeconds == 0 { voicedBeforePause = segmenter.voicedSeconds }
+    if segmenter.quietSeconds == 0 && segmenter.speakerQuietSeconds == 0 {
+      mayFinishEarly = true
+      hasRetriedEarly = false
+    }
+    // One worker does all, so a pass that was called off has to end before the next one begins.
+    guard !segmenter.startedSensitively, mayFinishEarly, inFlightEarlyTask == nil,
+      let id = segmenter.activeUtteranceID,
+      transcriptionTask == nil, waiting.isEmpty, partialWorkerTask == nil, pendingPartial == nil
     else { return }
-    let steadyFor = steady.id == id ? steady.seconds(at: segmenter.phraseSeconds) : 0
-    let quietEnough = quiet >= Self.earlyFinalSeconds
-    let speakerQuietEnough =
-      speakerQuiet >= Self.earlyFinalSeconds && steadyFor >= Self.earlyFinalSeconds
-    guard quietEnough || speakerQuietEnough else { return }
+    let signs = earlyFinalSigns(for: id)
+    guard let start = Self.earlyFinalStart(signs) else { return }
     mayFinishEarly = false
     let phrase = segmenter.phrase(after: 0)
     var joined = joinedAudio
     let audio = joinsPhrases ? joined.appendAudio(phrase) : phrase
     let speakerDB: Float? =
-      quietEnough ? nil : (segmenter.currentPhraseLoudnessDB > -89 ? segmenter.currentPhraseLoudnessDB : nil)
+      start == .quiet
+      ? nil : (segmenter.currentPhraseLoudnessDB > -89 ? segmenter.currentPhraseLoudnessDB : nil)
     let earlyLang = resolveLanguageHint(
       for: id, liveText: (joinsPhrases ? joinedAudio.text + " " : "") + (liveUpdate?.text ?? ""))
+    let audioIsJoined = joinsPhrases && joinedAudio.durationSeconds > 0
     let task = Task { @MainActor [weak self] in
       await self?.runTranscription(of: audio, isEarly: true, languageOverride: earlyLang) ?? .cancelled
     }
     inFlightEarlyTask = task
     earlyFinal = EarlyFinal(
-      audio: audio, quiet: max(quiet, speakerQuiet), pausesEnded: segmenter.pausesEnded,
-      speakerDB: speakerDB, language: earlyLang, modelID: selectedModelID, task: task)
-    isFinishingEarly = true
+      utteranceID: id, audio: audio, quiet: max(signs.quietSeconds, signs.speakerQuietSeconds),
+      pausesEnded: segmenter.pausesEnded, speakerDB: speakerDB, language: earlyLang,
+      modelID: selectedModelID, task: task, phraseCount: phrase.count, seenCount: phrase.count)
+    #if DEBUG
+      earlyStarts.append(signs.quietSeconds)
+    #endif
     Task { @MainActor [weak self] in
       _ = await task.value
       guard let self else { return }
       if self.inFlightEarlyTask == task { self.inFlightEarlyTask = nil }
-      self.isFinishingEarly = false
+      // Still quiet: these are most likely the words of the final text.
+      if self.earlyFinal?.task == task, !audioIsJoined, !task.isCancelled,
+        case .success(let transcript) = await task.value, !transcript.isUncertain
+      { self.onEarlyText?(id, transcript.text) }
+      // To call off a long pass can take the loaded model with it. The user is still speaking, so
+      // there is time to load it again.
+      if task.isCancelled, self.isOn, self.injectedTranscriber == nil { self.speech.prewarm() }
+      self.startPartialWorkerIfNeeded()
     }
+  }
+
+  /// Calls the early pass off as soon as something was heard that its text would lack. The worker is
+  /// then free by the time the phrase ends.
+  private func dropEarlyFinalIfOld() {
+    guard let early = earlyFinal, !early.hasEnded,
+      early.utteranceID == segmenter.activeUtteranceID
+    else { return }
+    if early.pausesEnded == segmenter.pausesEnded {
+      let new = segmenter.phrase(after: early.seenCount)
+      let frame = Int(SpeechSegmenter.frameDurationSeconds * Double(SpeechSegmenter.sampleRate))
+      var loudest: Float = -90
+      for start in stride(from: 0, to: new.count, by: frame) {
+        let sound = Array(new[start..<min(start + frame, new.count)])
+        loudest = max(loudest, SpeechSegmenter.speakerLoudness(of: sound))
+      }
+      earlyFinal?.seenCount += new.count
+      // The whole comparison is only made for something louder than what passed it before.
+      guard loudest > early.loudestQuiet else { return }
+      if SpeechSegmenter.onlyAddsQuiet(
+        early.audio + segmenter.phrase(after: early.phraseCount), to: early.audio,
+        quiet: early.quiet, speakerDB: early.speakerDB)
+      {
+        earlyFinal?.loudestQuiet = loudest
+        return
+      }
+    }
+    dropEarlyFinal()
+    hasGoneOn = true
+    if !hasRetriedEarly {
+      hasRetriedEarly = true
+      mayFinishEarly = true
+    }
+  }
+
+  /// `inFlightEarlyTask` stays until the worker has let go, and whatever comes next waits for it.
+  private func dropEarlyFinal() {
+    guard let early = earlyFinal else { return }
+    earlyFinal = nil
+    early.task.cancel()
+    #if DEBUG
+      earlyDrops += 1
+    #endif
   }
 
   /// Resolves and caches the Whisper language hint once per utterance using the live recognizer's
@@ -921,16 +1067,19 @@ import OpenfallCore
   /// quieter-than-speaker sound) after it. Accepts whenever the audio matches, unless the early
   /// pass ran in auto and its detected language disagrees with a confident hint.
   private func takeEarlyFinal(
-    for audio: [Float], hint: String?
+    for audio: [Float], of utteranceID: UUID, hint: String?
   ) async -> PhraseOutcome? {
     guard let early = earlyFinal else { return nil }
+    guard early.utteranceID == utteranceID, early.modelID == selectedModelID,
+      SpeechSegmenter.onlyAddsQuiet(audio, to: early.audio, quiet: early.quiet, speakerDB: early.speakerDB)
+    else {
+      // Of no use any more, so it need not be waited for to its end.
+      dropEarlyFinal()
+      return nil
+    }
     earlyFinal = nil
-    // One worker does all: whatever it has begun has to end first.
     let outcome = await early.task.value
-    guard !early.isOld, early.modelID == selectedModelID,
-      SpeechSegmenter.onlyAddsQuiet(audio, to: early.audio, quiet: early.quiet, speakerDB: early.speakerDB),
-      case .success(let transcript) = outcome
-    else { return nil }
+    guard early.modelID == selectedModelID, case .success(let transcript) = outcome else { return nil }
     let earlyWasAuto =
       (early.language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
       .isEmpty || early.language?.lowercased() == "auto"
@@ -1121,6 +1270,10 @@ import OpenfallCore
 
   private func handleSpeechStarted(utteranceID: UUID) {
     ensureUtterance(utteranceID)
+    mayFinishEarly = true
+    hasRetriedEarly = false
+    hasGoneOn = false
+    voicedBeforePause = 0
     utterances[utteranceID]?.startedSensitively = segmenter.startedSensitively
     clearPartialDisplay()
     if liveUtteranceID != utteranceID {
@@ -1177,7 +1330,13 @@ import OpenfallCore
     outstandingPhrases.append((id: utteranceID, endedAt: endedAt, stalled: false))
     if outstandingPhrases.count > 16 { outstandingPhrases.removeFirst() }
     onPhraseEnded?(utteranceID)
-    if let early = earlyFinal, early.pausesEnded != segmenter.pausesEnded { earlyFinal?.isOld = true }
+    if let early = earlyFinal, !early.hasEnded {
+      if early.pausesEnded == segmenter.pausesEnded {
+        earlyFinal?.hasEnded = true
+      } else {
+        dropEarlyFinal()
+      }
+    }
     waiting.append(PendingPhrase(audio: phrase, utteranceID: utteranceID, tracker: trackerSnapshot))
     startFinalPipelineIfNeeded()
   }
@@ -1185,7 +1344,8 @@ import OpenfallCore
   private func handleSpeechDropped() {
     if let liveUtteranceID { onOver?(liveUtteranceID) }
     pendingLiveStop = nil
-    earlyFinal = nil
+    // The text of the phrase before may still be on its way.
+    if earlyFinal?.hasEnded == false { dropEarlyFinal() }
     liveUtteranceID = nil
     latestPartialRevision = 0
     latestPartialUtteranceID = nil
@@ -1207,7 +1367,9 @@ import OpenfallCore
   }
 
   private func startPartialWorkerIfNeeded() {
-    guard !finalPipelineActive, partialWorkerTask == nil, let audio = pendingPartial else { return }
+    guard !finalPipelineActive, partialWorkerTask == nil, inFlightEarlyTask == nil,
+      let audio = pendingPartial
+    else { return }
     pendingPartial = nil
     let token = UUID()
     partialWorkerToken = token
@@ -1215,7 +1377,8 @@ import OpenfallCore
     let epoch = partialEpoch
     isPartialTranscribing = true
     let task = Task { @MainActor [weak self] in
-      guard let self else { return }
+      // One that was called off before it began is in the list itself and must not wait for it.
+      guard let self, !Task.isCancelled else { return }
       let drains = self.partialTasksToDrain
       self.partialTasksToDrain = []
       for pendingDrain in drains { await pendingDrain.value }
@@ -1390,14 +1553,8 @@ import OpenfallCore
   func forget() {
     joinedAudio.reset()
     pendingJoin = nil
-    if let early = earlyFinal {
-      early.task.cancel()
-      earlyFinal = nil
-    }
-    if let inFlight = inFlightEarlyTask {
-      inFlight.cancel()
-      inFlightEarlyTask = nil
-    }
+    dropEarlyFinal()
+    inFlightEarlyTask?.cancel()
     waiting = []
     generation += 1
     transcriptionToken = UUID()
@@ -1437,13 +1594,6 @@ import OpenfallCore
           self.startPartialWorkerIfNeeded()
         }
       }
-      let pendingTranscriptions = self.transcriptionTasksToDrain
-      self.transcriptionTasksToDrain = []
-      for pending in pendingTranscriptions { await pending.value }
-      let pendingPartials = self.partialTasksToDrain
-      self.partialTasksToDrain = []
-      for pending in pendingPartials { await pending.value }
-
       // The first part of a request that goes on. It counts by itself if the rest can't be read.
       var firstPart: (turn: Int, transcript: SpeechTranscript)?
       var hold = Hold()
@@ -1468,7 +1618,9 @@ import OpenfallCore
           for: phrase.utteranceID,
           liveText: priorKeptText + " " + (self.utterances[phrase.utteranceID]?.liveText ?? ""))
         var outcome: PhraseOutcome
-        if let early = await self.takeEarlyFinal(for: audio, hint: requestLanguage) {
+        if let early = await self.takeEarlyFinal(
+          for: audio, of: phrase.utteranceID, hint: requestLanguage)
+        {
           outcome = early
         } else {
           guard self.session == id, self.transcriptionToken == token, !Task.isCancelled else {
@@ -1782,6 +1934,13 @@ import OpenfallCore
     if !isEarly, let inFlight = inFlightEarlyTask {
       _ = await inFlight.value
     }
+    // Work that was called off ends first. A task that was called off itself is in one of these
+    // lists and must not wait for it; whoever comes next does.
+    if Task.isCancelled { return .cancelled }
+    let calledOff = transcriptionTasksToDrain + partialTasksToDrain
+    transcriptionTasksToDrain = []
+    partialTasksToDrain = []
+    for pending in calledOff { await pending.value }
     let folder: URL
     let file: URL
     do {

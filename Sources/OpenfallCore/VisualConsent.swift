@@ -2316,7 +2316,7 @@ public enum VisualRequestBuilder {
     maxTokens: Int = 4096,
     stream: Bool = false
   ) throws -> URLRequest {
-    guard selection.provider.isOpenCode, selection.model.transport == .chatCompletions else {
+    guard selection.provider.isOpenCode, selection.model.transport != .responses else {
       throw Problem("Chat Completions visual requests require an OpenCode model selection.")
     }
     guard visualFrame.account == selection.account,
@@ -2327,58 +2327,17 @@ public enum VisualRequestBuilder {
         "Authorized frame does not match the active account, provider, or model."
       )
     }
-    let url = selection.provider.inferenceURL
-    guard TrustedEndpointPolicy.isTrusted(url: url, for: selection.provider) else {
-      throw CatalogError.untrustedEndpoint("Inference endpoint is outside trusted OpenCode origin.")
-    }
-    let key = try credential.bearerToken()
-    var req = URLRequest(url: url, timeoutInterval: 60)
-    req.httpMethod = "POST"
-    req.setValue(ProviderClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
-    req.setValue(sessionID.uuidString, forHTTPHeaderField: "x-opencode-session")
-    req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    if stream {
-      req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-    }
-
-    var payload: [String: Any] = [
-      "model": selection.modelID,
-      "messages": [
-        ["role": "system", "content": system + VisualAgentPrompt.untrustedImageAddendum],
-        [
-          "role": "user",
-          "content": [
-            ["type": "text", "text": user],
-            [
-              "type": "image_url",
-              "image_url": [
-                "url": visualFrame.dataURL,
-                "detail": visualFrame.detail.rawValue,
-              ],
-            ],
-          ],
-        ],
-      ],
-    ]
-    if stream {
-      payload["stream"] = true
-      if StreamOptionsSupport.isUsable(for: selection.modelID) {
-        payload["stream_options"] = ["include_usage": true]
-      }
-    }
-    if let effort = selection.model.capabilities.supportedReasoningEffort(preferred: preferredReasoning) {
-      payload["reasoning_effort"] = effort
-    }
-    let limit = selection.model.capabilities.clampedTokenLimit(maxTokens)
-    switch selection.model.capabilities.tokenLimitParameter {
-    case .maxCompletionTokens:
-      payload["max_completion_tokens"] = limit
-    case .maxTokens, .maxOutputTokens:
-      payload["max_tokens"] = limit
-    }
-    req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-    return req
+    return try Planner.openCodeRequest(
+      instructions: system + VisualAgentPrompt.untrustedImageAddendum,
+      user: user,
+      image: (visualFrame.dataURL, visualFrame.detail.rawValue),
+      credential: credential,
+      selection: selection,
+      sessionID: sessionID,
+      preferredReasoning: preferredReasoning,
+      maxTokens: maxTokens,
+      stream: stream
+    )
   }
 
   public static func responsesRequest(
@@ -2473,7 +2432,7 @@ public enum VisualRequestBuilder {
     } catch is FallbackToTextOnly {
       // Meter text-only fallback outside the visual meter so it is never counted twice.
       switch selection.model.transport {
-      case .chatCompletions:
+      case .chatCompletions, .messages, .openResponses:
         return try await Planner.complete(
           system: system,
           user: user,
@@ -2507,12 +2466,13 @@ public enum VisualRequestBuilder {
   ) async throws -> (String, tokens: Int, TokenUse?) {
     let token = try credential.bearerToken()
     switch selection.model.transport {
-    case .chatCompletions:
+    case .chatCompletions, .messages, .openResponses:
       if !ImageInputSupport.isUsable(for: selection.modelID) {
         ResponseTimingHook.onImageSent?(false)
         throw FallbackToTextOnly()
       }
-      let useStream = ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil
+      let useStream = selection.model.transport == .chatCompletions
+        && (ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil)
       let request = try chatCompletionsRequest(
         system: system,
         user: user,
@@ -2580,7 +2540,7 @@ public enum VisualRequestBuilder {
         )
       }
       onUse(Planner.use(in: data), 0)
-      let reply = try JSONDecoder().decode(Planner.Reply.self, from: data)
+      let reply = try Planner.reply(from: data, selection.model.transport)
       guard let content = reply.choices.first?.message.content else {
         throw Problem("Empty response.")
       }

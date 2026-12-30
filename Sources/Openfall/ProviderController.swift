@@ -314,7 +314,7 @@ import SwiftUI
     }
     loadSavedOpenCodeKey()
     noteEffectiveKeyChange()
-    if !isTestHost { resumePendingChatGPTCleanups() }
+    if !isTestHost, !CloudGate.shared.isClosed { resumePendingChatGPTCleanups() }
     // Initial account state was already synchronized in init; refreshCatalog below reloads the
     // cache/fresh catalog once without cancelling a redundant cached sync task.
     if !isTestHost {
@@ -650,6 +650,12 @@ import SwiftUI
     if provider == .chatGPT, profile?.canUsePlan != true {
       if isLoadingCatalog { isLoadingCatalog = false }
       if catalog != nil { catalog = nil }
+      return
+    }
+
+    // Read again when the user lets providers back in.
+    guard !CloudGate.shared.isClosed else {
+      if isLoadingCatalog { isLoadingCatalog = false }
       return
     }
 

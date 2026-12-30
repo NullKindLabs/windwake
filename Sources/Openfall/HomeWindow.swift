@@ -363,7 +363,7 @@ struct HomeWindow: View {
     if bar.isOpen || showsActiveCard || !bar.message.isEmpty {
       return bar.hint
     }
-    if !model.providers.hasActiveCredential {
+    if !model.isLocalOnly, !model.providers.hasActiveCredential {
       return "Local commands like “Open Notes” work without an AI provider. Press Return to run."
     }
     return bar.usesHotKey
@@ -376,7 +376,7 @@ struct HomeWindow: View {
   private func secondaryDrawer(isNarrow: Bool, missing: [AppModel.Missing]) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 20) {
-        if !remoteNoticeAccepted {
+        if !remoteNoticeAccepted, !model.isLocalOnly {
           remoteDataBanner
         }
         if !missing.isEmpty {
@@ -447,7 +447,7 @@ struct HomeWindow: View {
             Spacer(minLength: 10)
             Button(setupButtonTitle(for: item)) {
               switch item {
-              case .key:
+              case .key, .localModel:
                 model.settingsPage = .ai
                 openSettings()
               case .control:
@@ -475,6 +475,7 @@ struct HomeWindow: View {
 
   private func setupDetail(for item: AppModel.Missing) -> String {
     switch item {
+    case .localModel: item.detail
     case .key: "Optional for local commands. Needed only for multi-step tasks with an AI provider."
     case .control: "Lets Windwake read and operate controls in apps you grant."
     case .microphone:
