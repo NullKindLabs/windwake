@@ -1907,6 +1907,20 @@ public enum VisualUploadDenial: LocalizedError, Equatable, Sendable {
   }
 }
 
+extension AuthorizedVisualFrame {
+  /// The picture as each format of OpenCode wants it.
+  func part(for transport: ModelTransport) -> [String: Any] {
+    switch transport {
+    case .messages:
+      ["type": "image", "source": ["type": "base64", "media_type": mimeType, "data": imageData.base64EncodedString()]]
+    case .openResponses, .responses:
+      ["type": "input_image", "image_url": dataURL, "detail": detail.rawValue]
+    case .chatCompletions:
+      ["type": "image_url", "image_url": ["url": dataURL, "detail": detail.rawValue]]
+    }
+  }
+}
+
 /// Capability token proving a still image passed `VisualUploadGate`.
 /// `internal init` prevents code outside `OpenfallCore` from bypassing consent/vision/exclusion checks.
 public struct AuthorizedVisualFrame: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -2327,10 +2341,15 @@ public enum VisualRequestBuilder {
         "Authorized frame does not match the active account, provider, or model."
       )
     }
+    // Checked here too, so that no picture is ever put into a request for another place.
+    let url = selection.provider.inferenceURL(for: selection.model.transport)
+    guard TrustedEndpointPolicy.isTrusted(url: url, for: selection.provider) else {
+      throw CatalogError.untrustedEndpoint("Inference endpoint is outside trusted OpenCode origin.")
+    }
     return try Planner.openCodeRequest(
       instructions: system + VisualAgentPrompt.untrustedImageAddendum,
       user: user,
-      image: (visualFrame.dataURL, visualFrame.detail.rawValue),
+      picture: visualFrame,
       credential: credential,
       selection: selection,
       sessionID: sessionID,

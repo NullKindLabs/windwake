@@ -278,9 +278,9 @@ public enum Planner {
     return try JSONSerialization.data(withJSONObject: payload)
   }
 
-  /// The body in the format the model speaks. `image` is a data address and how closely to look.
+  /// The body in the format the model speaks. Only a picture that the user allowed can be in it.
   static func openCodeBody(
-    model: ModelDescriptor, instructions: String, user: String, image: (url: String, detail: String)?,
+    model: ModelDescriptor, instructions: String, user: String, picture: AuthorizedVisualFrame?,
     preferredReasoning: String, maxTokens: Int, stream: Bool
   ) throws -> Data {
     let effort = model.capabilities.supportedReasoningEffort(preferred: preferredReasoning)
@@ -291,26 +291,20 @@ public enum Planner {
       // The rules are the same for every step: marked, they are read once and then only looked up.
       payload["system"] = [["type": "text", "text": instructions, "cache_control": ["type": "ephemeral"]]]
       var content: [[String: Any]] = [["type": "text", "text": user]]
-      if let image {
-        let parts = image.url.dropFirst("data:".count).components(separatedBy: ";base64,")
-        guard image.url.hasPrefix("data:"), parts.count == 2 else { throw Problem("The picture could not be read.") }
-        content.append([
-          "type": "image", "source": ["type": "base64", "media_type": parts[0], "data": parts[1]],
-        ])
-      }
+      if let picture { content.append(picture.part(for: model.transport)) }
       payload["messages"] = [["role": "user", "content": content]]
       payload["max_tokens"] = limit
       if let effort { payload["output_config"] = ["effort": effort] }
     case .openResponses:
       var content: [[String: Any]] = [["type": "input_text", "text": user]]
-      if let image { content.append(["type": "input_image", "image_url": image.url, "detail": image.detail]) }
+      if let picture { content.append(picture.part(for: model.transport)) }
       payload["instructions"] = instructions
       payload["input"] = [["role": "user", "content": content]]
       payload["max_output_tokens"] = limit
       payload["store"] = false
       if let effort { payload["reasoning"] = ["effort": effort] }
     case .chatCompletions, .responses:
-      guard let image else {
+      guard let picture else {
         return try buildChatCompletionsBody(
           model: model, instructions: instructions, user: user, preferredReasoning: preferredReasoning,
           maxTokens: maxTokens, stream: stream)
@@ -321,7 +315,7 @@ public enum Planner {
           "role": "user",
           "content": [
             ["type": "text", "text": user],
-            ["type": "image_url", "image_url": ["url": image.url, "detail": image.detail]],
+            picture.part(for: model.transport),
           ],
         ],
       ]
@@ -375,12 +369,12 @@ public enum Planner {
     stream: Bool = false
   ) throws -> URLRequest {
     try openCodeRequest(
-      instructions: instructions, user: user, image: nil, credential: credential, selection: selection,
+      instructions: instructions, user: user, picture: nil, credential: credential, selection: selection,
       sessionID: sessionID, preferredReasoning: preferredReasoning, maxTokens: maxTokens, stream: stream)
   }
 
   static func openCodeRequest(
-    instructions: String, user: String, image: (url: String, detail: String)?, credential: ProviderCredential,
+    instructions: String, user: String, picture: AuthorizedVisualFrame?, credential: ProviderCredential,
     selection: ModelSelection, sessionID: UUID, preferredReasoning: String, maxTokens: Int, stream: Bool
   ) throws -> URLRequest {
     let transport = selection.model.transport
@@ -401,7 +395,7 @@ public enum Planner {
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     if stream { req.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
     req.httpBody = try openCodeBody(
-      model: selection.model, instructions: instructions, user: user, image: image,
+      model: selection.model, instructions: instructions, user: user, picture: picture,
       preferredReasoning: preferredReasoning, maxTokens: maxTokens, stream: stream)
     return req
   }
