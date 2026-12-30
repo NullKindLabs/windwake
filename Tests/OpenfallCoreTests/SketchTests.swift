@@ -64,14 +64,15 @@ struct SketchTests {
 
   private func enforcesShapeAndPointCaps() {
     let canvas = CGSize(width: 1000, height: 625)
-    let manyBoxes = (0..<140).map { i in
-      SketchShape(.box(CGRect(x: CGFloat((i * 5) % 900), y: CGFloat((i * 3) % 500), width: 30, height: 30)))
+    let manyBoxes = (0..<140).map { (i: Int) -> SketchShape in
+      let box = CGRect(x: (i * 5) % 900, y: (i * 3) % 500, width: 30, height: 30)
+      return SketchShape(.box(box))
     }
     let shapeBatch = SketchPlan.clean(manyBoxes, canvas: canvas)
     expect(shapeBatch.shapes.count == SketchPlan.maxShapes)
     expect(shapeBatch.droppedCount == 20)
 
-    let hugeLine = (0..<5000).map { i in CGPoint(x: CGFloat(i % 1000), y: CGFloat(i % 625)) }
+    let hugeLine = (0..<5000).map { (i: Int) -> CGPoint in CGPoint(x: i % 1000, y: i % 625) }
     let pointBatch = SketchPlan.clean([SketchShape(.line(hugeLine))], canvas: canvas)
     expect(pointBatch.shapes.count == 1)
     expect(pointBatch.totalPoints == SketchPlan.maxPoints)
