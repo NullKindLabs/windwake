@@ -1309,7 +1309,8 @@ public enum ResponsesClient {
           cacheKey: cacheKey, isFast: false, allowRetry: false, transport: transport, limits: limits)
       }
       throw ProviderHTTPErrorClassifier.error(
-        statusCode: http.statusCode, data: err, provider: .chatGPT, modelID: selection.modelID, secrets: [token])
+        statusCode: http.statusCode, data: err, provider: .chatGPT, modelID: selection.modelID,
+        secrets: [token], retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"))
     }
     var parser = ResponsesSSEParser(secrets: [token], contentType: http.value(forHTTPHeaderField: "Content-Type"), limits: limits)
     var completed: ResponsesCompletion?
@@ -1571,7 +1572,8 @@ public enum ResponsesClient {
           data: errorBody,
           provider: .chatGPT,
           modelID: selection.modelID,
-          secrets: [token]
+          secrets: [token],
+          retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
         )
       }
 

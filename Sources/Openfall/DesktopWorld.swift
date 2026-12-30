@@ -129,6 +129,25 @@ enum ScreenReader {
     subrole == "AXSecureTextField" || role == "AXSecureTextField"
   }
 
+  /// Only indeterminate spinners count as busy; determinate bars (disk usage, playback position,
+  /// long downloads) expose a numeric value and do not stall observation.
+  static func isBusyIndicator(role: String, subrole: String, value: Any?) -> Bool {
+    if role == kAXBusyIndicatorRole { return true }
+    guard role == kAXProgressIndicatorRole, subrole != "AXRelevanceIndicator" else { return false }
+    if let value {
+      if value is NSNull { return true }
+      let ref = value as CFTypeRef
+      if CFGetTypeID(ref) == AXValueGetTypeID() && AXValueGetType(ref as! AXValue) == .axError {
+        return true
+      }
+      if value is NSNumber { return false }
+      if let text = value as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return false
+      }
+    }
+    return true
+  }
+
   static func label(title: String, detail: String, placeholder: String) -> String {
     let primary = title.isEmpty ? detail : title
     return primary.isEmpty ? placeholder : primary
@@ -315,7 +334,7 @@ enum ScreenReader {
         children = (element(attribute(node, kAXHeaderAttribute)).map { [$0] } ?? []) + rows
       }
 
-      if isVisible, role == kAXProgressIndicatorRole || role == kAXBusyIndicatorRole { isBusy = true }
+      if isVisible, Self.isBusyIndicator(role: role, subrole: subrole, value: values[4]) { isBusy = true }
       if role == "AXStaticText" {
         guard isVisible || page else { return "" }
         let text = string(values[4]).isEmpty ? label : string(values[4])
@@ -517,6 +536,29 @@ enum ScreenReader {
   /// Nothing has been done yet, so what is on screen has been there all along.
   private var isUntouched = false
   private var tabs = true
+  /// What kind of wait policy applies to the next `observe()`.
+  private var restTrigger: ScreenRestTrigger = .untouched
+  /// Optional stopwatch owned by the world; the bar/loop mark milestones on it.
+  let stepClock = StepClock()
+  /// Optional predicate returning the control id of a planned next target on `screen`.
+  /// Cleared after each `observe()`.
+  var plannedTargetCheck: ((ScreenState) -> Int?)?
+  /// Optional predicate returning true when a planned finish proof text is newly visible.
+  /// Cleared after each `observe()`.
+  var finishCheck: ((ScreenState) -> Bool)?
+  /// Set to true only when the next step is already planned; enables shorter unchanged-click patience.
+  /// Cleared after each `observe()`.
+  var nextIsPlanned = false
+
+  var canvas: CGSize { Sketch.shared.canvas }
+  var streamsSketch: Bool { true }
+  func addSketch(_ shapes: [SketchShape], to id: String) { Sketch.shared.add(shapes, to: id) }
+  func removeSketch(_ id: String) { Sketch.shared.remove(id) }
+  func clearSketch(except id: String?) { Sketch.shared.clear(except: id) }
+  func finishSketch(_ id: String) async -> ScreenToolResult { await Sketch.shared.finish(id) }
+  func setNextIsPlanned(_ isPlanned: Bool) { nextIsPlanned = isPlanned }
+  func setPlannedTargetCheck(_ check: ((ScreenState) -> Int?)?) { plannedTargetCheck = check }
+  func setFinishCheck(_ check: ((ScreenState) -> Bool)?) { finishCheck = check }
 
   /// The user is using the Mac: nothing may be posted or brought forward.
   private var userHasControl = false
@@ -548,6 +590,11 @@ enum ScreenReader {
     oldPage = nil
     fallbackSearchValues = [:]
     isUntouched = true
+    restTrigger = .untouched
+    plannedTargetCheck = nil
+    finishCheck = nil
+    nextIsPlanned = false
+    stepClock.resetIfEnded()
     listen(to: current)
   }
 
@@ -556,9 +603,27 @@ enum ScreenReader {
     guide?.finish(.left)
     last = nil
     fallbackSearchValues = [:]
+    plannedTargetCheck = nil
+    finishCheck = nil
+    nextIsPlanned = false
+    stepClock.markEnd(kind: .done)
+    #if DEBUG
+      appendTrace(stepClock.traceText())
+    #endif
     listen(to: nil)
     onStatus?("")
   }
+
+  #if DEBUG
+    private func appendTrace(_ text: String) {
+      guard let flag = CommandLine.arguments.firstIndex(of: "--trace"),
+        CommandLine.arguments.indices.contains(flag + 1),
+        let file = FileHandle(forWritingAtPath: CommandLine.arguments[flag + 1])
+      else { return }
+      file.seekToEndOfFile()
+      file.write(Data(text.utf8))
+    }
+  #endif
 
   private func listen(to app: NSRunningApplication?) {
     guard changes?.pid != app?.processIdentifier else { return }
@@ -672,63 +737,223 @@ enum ScreenReader {
 
     let clock = ContinuousClock()
     let start = clock.now
-    let end = start + .milliseconds(isFirst ? 12000 : expectsWebContent ? 5000 : 1500)
-    let (before, newPage, oldPage, patience) = (before, newPage, oldPage, patience)
+    let before = self.before
+    let newPage = self.newPage
+    let oldPage = self.oldPage
+    let patience = self.patience
+    let plannedCheck = self.plannedTargetCheck
+    let finishCheck = self.finishCheck
+    let nextIsPlanned = self.nextIsPlanned
+    let wasBusyBefore = last?.isBusy ?? false
+    let wasUnloadedBefore = last.map { $0.hasPage && !$0.isLoaded } ?? false
+    let wasFinishCheck = finishCheck != nil
+    let trigger: ScreenRestTrigger = wasFinishCheck ? .finishCheck : self.restTrigger
     self.before = nil
     self.newPage = nil
-    // How long a screen that says what changes must be still, and how often another one is read.
-    let rest: Duration = .milliseconds(newPage != nil ? 350 : expectsWebContent ? 120 : 60)
-    let pause: Duration = .milliseconds(expectsWebContent ? 250 : 120)
+    self.plannedTargetCheck = nil
+    self.finishCheck = nil
+    self.nextIsPlanned = false
+    defer {
+      self.plannedTargetCheck = nil
+      self.finishCheck = nil
+      self.nextIsPlanned = false
+    }
     // The first look at an app that was already in front: there is nothing to wait for.
-    let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil
+    let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil && !wasFinishCheck
     self.isUntouched = false
+    self.restTrigger = .navigationOrDefault
 
+    let hasObserver = changes?.observerInstalled ?? false
+    let reportsChangesWell = hasObserver && (changes?.hasEverChanged ?? false)
+    let restConfig = ScreenRestConfig(
+      trigger: trigger,
+      isFirstActivation: isFirst,
+      expectsWebContent: expectsWebContent,
+      embeddedWebApp: embeddedWebApp,
+      hasObserver: hasObserver,
+      reportsChangesWell: reportsChangesWell,
+      expectsNewPage: newPage != nil,
+      wasBusyBefore: wasBusyBefore,
+      wasUnloadedBefore: wasUnloadedBefore,
+      nextIsPlanned: nextIsPlanned,
+      heardBeforeStep: heard,
+      isUntouched: isUntouched,
+      patienceMs: StepClock.milliseconds(patience),
+      deadlineMs: isFirst ? 12_000 : expectsWebContent ? 5_000 : 1_500,
+      restMs: newPage != nil ? 350 : expectsWebContent ? 120 : 60,
+      pauseMs: wasFinishCheck ? 80 : (expectsWebContent ? 250 : 120))
+    let end = start + .milliseconds(restConfig.deadlineMs)
+    var restMachine = ScreenRest(config: restConfig)
+    let readKind: StepClock.ReadKind = wasFinishCheck ? .finishCheck : (isUntouched ? .initial : .settle)
+
+    func waitReason(for reason: ScreenRestReason) -> StepClock.WaitReason {
+      switch reason {
+      case .waitForSettle: .settle
+      case .waitForLoading, .waitForPageArrival: .pageLoad
+      case .waitForPatience: .postClick
+      case .waitForChange: .changeNotify
+      default: wasFinishCheck ? .finishCheck : .poll
+      }
+    }
+
+    struct TargetSighting {
+      let label: String
+      let kind: ScreenControl.Kind
+      let frame: CGRect
+      let window: String
+      let address: URL?
+    }
+
+    func plannedTargetFrame(in snapshot: ScreenRead) async -> TargetSighting? {
+      guard let plannedCheck, let id = plannedCheck(snapshot.state),
+        let control = snapshot.state.control(id), !control.isSecure,
+        let ref = snapshot.elements[id]
+      else { return nil }
+      let rect = await Task.detached(priority: .userInitiated) {
+        Self.frame(of: ref.element)
+      }.value
+      guard let rect, rect.width > 1, rect.height > 1 else { return nil }
+      return TargetSighting(
+        label: control.label,
+        kind: control.kind,
+        frame: rect,
+        window: snapshot.state.window,
+        address: snapshot.address)
+    }
+
+    func isSameSighting(_ a: TargetSighting?, _ b: TargetSighting?) -> Bool {
+      guard let a, let b else { return false }
+      return a.label == b.label && a.kind == b.kind
+        && a.window == b.window && a.address == b.address
+        && abs(a.frame.minX - b.frame.minX) <= 1
+        && abs(a.frame.minY - b.frame.minY) <= 1
+        && abs(a.frame.width - b.frame.width) <= 1
+        && abs(a.frame.height - b.frame.height) <= 1
+    }
+
+    let initialTargetSighting: TargetSighting? =
+      if let last { await plannedTargetFrame(in: last) } else { nil }
+    var previousTargetSighting = initialTargetSighting
     var previous: ScreenRead?
     var retries = 0
-    while true {
-      // Not longer than one pause at a time: a page with a clock never rests.
-      if !isUntouched { try await changes?.settle(for: rest, until: min(end, clock.now + pause)) }
+
+    // Pre-read settle wait only when ScreenRest says not to overlap the first read.
+    let startAction = restMachine.startAction()
+    if !startAction.startReadImmediately, let settleForMs = startAction.settleForMs {
+      let waitStart = clock.now
+      let until = min(end, start + .milliseconds(startAction.untilMs ?? restConfig.pauseMs))
+      try await changes?.settle(for: .milliseconds(settleForMs), until: until)
+      stepClock.recordWait(
+        reason: waitReason(for: startAction.reason),
+        durationMs: StepClock.milliseconds(clock.now - waitStart),
+        endedByEvent: false)
+    }
+
+    outer: while true {
       if pageFlag != nil, !isUntouched {
         _ = activatePageAccessibility(app, flag: pageFlag)
       }
-      let mark = changes?.count
+      let markBefore = changes?.count
+      let readStart = clock.now
       let next = await read()
-      let age = clock.now - start
+      let readDone = clock.now
+      let readMs = StepClock.milliseconds(readDone - readStart)
       // Another app can take the front while this one comes forward. Try again, but do not
       // fight a user who went elsewhere.
       if !app.isActive, !userHasControl, retries < 3, next.elements.isEmpty, clock.now < end {
+        stepClock.recordRead(kind: .poll, durationMs: readMs, isSameAsPrevious: false, isSettled: false)
         retries += 1
         Self.bringForward(app)
+        let waitStart = clock.now
         try await Task.sleep(for: .milliseconds(400))
+        stepClock.recordWait(
+          reason: .retryFocus,
+          durationMs: StepClock.milliseconds(clock.now - waitStart),
+          endedByEvent: false)
         continue
       }
       _ = recordPageRead(app, flag: pageFlag, read: next)
-      // Settled means still, or two equal reads in a row for an app that does not say.
-      let isStill = mark != nil && changes?.count == mark && (mark! > heard || isUntouched)
-      let isSame = previous.map { $0.state == next.state } ?? false
-      // A loaded page with a clock or live numbers never stands still; its controls do.
-      let isLive = next.isLoaded && age > .milliseconds(600) && previous.map { $0.shape == next.shape } ?? false
-      let pageReady = !expectsWebContent || next.hasPage || (embeddedWebApp && next.hasSearchField)
-      let isSettled = (isStill || isSame || isLive) && pageReady
-      // A page that was asked for gets time to fetch its data, unless it is plainly there.
-      let isThere = newPage.map { age > .milliseconds(1500) || Self.hasArrived(next, at: $0, from: oldPage) } ?? true
-      previous = next
-      // Bound waiting when an embedded WebView never exposes a search field or web area.
-      if embeddedWebApp, pageAccess[pid]?.tracker.isExhausted == true,
-        !next.hasPage, !next.hasSearchField
-      {
-        break
+      let matchesPrev = previous.map { $0.state == next.state } ?? false
+      let matchesPrevShape = previous.map { $0.shape == next.shape } ?? false
+      let matchesPrevAddress = previous.map { $0.address == next.address } ?? true
+      let currentTargetSighting = await plannedTargetFrame(in: next)
+      let targetStable = isSameSighting(previousTargetSighting, currentTargetSighting)
+      previousTargetSighting = currentTargetSighting
+      // Sample events AFTER awaiting `plannedTargetFrame` so nothing arriving in between escapes.
+      let sampledAt = clock.now
+      let atMs = StepClock.milliseconds(sampledAt - start)
+      let markAfter = changes?.count
+      let lastEventMs: Int? = changes.flatMap { ch in
+        ch.count > 0 && ch.last >= start ? StepClock.milliseconds(ch.last - start) : nil
       }
-      // Right after a click the old page is still there: give the new one a moment to begin.
-      if isSettled, isThere, before != next.state || age > patience { break }
-      if next.isLoaded, age > .milliseconds(2500) { break }
-      if clock.now >= end { break }
-      // Look again when something changes, or after the pause.
-      let again = min(end, clock.now + pause)
-      if let mark, let changes {
-        try await changes.change(after: mark, until: again)
-      } else {
-        try await Task.sleep(until: again, clock: .continuous)
+      let finishSeen = finishCheck?(next.state) ?? false
+      let hasArrived = newPage.map { Self.hasArrived(next, at: $0, from: oldPage) } ?? true
+      let trackerExhausted = embeddedWebApp && pageAccess[pid]?.tracker.isExhausted == true
+
+      let evalRead = ScreenRestRead(
+        atMs: atMs,
+        readDurationMs: readMs,
+        markBeforeRead: markBefore,
+        markAfterRead: markAfter,
+        lastEventMs: lastEventMs,
+        matchesBefore: before == next.state,
+        matchesPrevious: matchesPrev,
+        matchesPreviousShape: matchesPrevShape,
+        matchesPreviousAddress: matchesPrevAddress,
+        hasPage: next.hasPage,
+        hasSearchField: next.hasSearchField,
+        isLoaded: next.isLoaded,
+        isBusy: next.isBusy,
+        isGone: next.isGone,
+        hasArrived: hasArrived,
+        isPageTrackerExhausted: trackerExhausted,
+        plannedTargetStable: targetStable,
+        finishTextSeen: finishSeen)
+      let wasFirstRead = previous == nil
+      previous = next
+      var decision = restMachine.evaluate(evalRead)
+      let tookImmediately: Bool = if case .takeIt = decision { true } else { false }
+      stepClock.recordRead(
+        kind: wasFirstRead ? readKind : (matchesPrev ? .poll : readKind),
+        durationMs: readMs,
+        isSameAsPrevious: matchesPrev,
+        isSettled: tookImmediately)
+
+      while true {
+        switch decision {
+        case .takeIt:
+          break outer
+        case .giveUp:
+          break outer
+        case .readAgain(let wakeMs, let waitMark, let canSkip, let reason):
+          let again = min(end, start + .milliseconds(wakeMs))
+          let waitStart = clock.now
+          let gotEvent: Bool
+          if let waitMark, let changes {
+            gotEvent = try await changes.waitForChange(after: waitMark, until: again)
+          } else {
+            if again > clock.now {
+              try await Task.sleep(until: again, clock: .continuous)
+            }
+            gotEvent = false
+          }
+          stepClock.recordWait(
+            reason: waitReason(for: reason),
+            durationMs: StepClock.milliseconds(clock.now - waitStart),
+            endedByEvent: gotEvent)
+          if !gotEvent && canSkip {
+            stepClock.recordSkippedRead(kind: .poll)
+            let nowMs = max(wakeMs, StepClock.milliseconds(clock.now - start))
+            let evMs: Int? = changes.flatMap { ch in
+              ch.count > 0 && ch.last >= start ? StepClock.milliseconds(ch.last - start) : nil
+            }
+            decision = restMachine.evaluateUnchanged(
+              atMs: nowMs, mark: changes?.count, lastEventMs: evMs)
+            continue
+          }
+          break
+        }
+        break
       }
     }
     guard var previous else {
@@ -774,13 +999,9 @@ enum ScreenReader {
     self.oldPage = previous.address
     heard = changes?.count ?? 0
     #if DEBUG
-      if let flag = CommandLine.arguments.firstIndex(of: "--trace"),
-        CommandLine.arguments.indices.contains(flag + 1),
-        let file = FileHandle(forWritingAtPath: CommandLine.arguments[flag + 1])
-      {
-        file.seekToEndOfFile()
-        file.write(Data("=== \(previous.state.window) loaded \(previous.isLoaded)\n\(previous.state.rendered)\n".utf8))
-      }
+      appendTrace(
+        "=== \(previous.state.window) loaded \(previous.isLoaded)\n\(previous.state.rendered)\n"
+          + stepClock.traceText())
     #endif
     return previous.state
   }
@@ -810,16 +1031,32 @@ enum ScreenReader {
   @discardableResult private func bringToFront(_ app: NSRunningApplication, within time: Duration)
     async throws -> Bool
   {
-    let end = ContinuousClock.now + time
+    let start = ContinuousClock.now
+    let end = start + time
+    let wasActive = app.isActive
     var asked: ContinuousClock.Instant?
     while !app.isActive {
       let now = ContinuousClock.now
-      if now >= end || userHasControl { return false }
+      if now >= end || userHasControl {
+        if !wasActive {
+          stepClock.recordWait(
+            reason: .bringToFront,
+            durationMs: StepClock.milliseconds(now - start),
+            endedByEvent: false)
+        }
+        return false
+      }
       if asked.map({ now - $0 > .milliseconds(500) }) ?? true {
         Self.bringForward(app)
         asked = now
       }
       try await Task.sleep(for: .milliseconds(15))
+    }
+    if !wasActive {
+      stepClock.recordWait(
+        reason: .bringToFront,
+        durationMs: StepClock.milliseconds(ContinuousClock.now - start),
+        endedByEvent: true)
     }
     return true
   }
@@ -887,6 +1124,15 @@ enum ScreenReader {
       case .click, .clickText, .openItem, .menu: .milliseconds(650)
       case .press(let key) where key != .enter: .milliseconds(350)
       default: .milliseconds(900)
+      }
+    restTrigger =
+      switch step {
+      case .menu: .menu
+      case .click(let id):
+        last?.state.control(id)?.kind == .menu ? .menu : .click
+      case .clickText, .openItem: .click
+      case .press(let key) where key != .enter: .keyPress
+      default: .navigationOrDefault
       }
     isUntouched = false
     outcome = nil
@@ -960,6 +1206,19 @@ enum ScreenReader {
     case .scroll(let direction, let id):
       let app = try await front(screen)
       try await scroll(direction, at: id, in: app)
+    case .arrange(let arrangement):
+      let result = await WindowArranger.shared.arrange(arrangement)
+      outcome = StepOutcome(moved: nil, note: result.text, didWork: result.isDone)
+    case .draw(let shapes, let clear):
+      if clear { _ = Sketch.shared.clear() }
+      if shapes.isEmpty {
+        outcome = StepOutcome(moved: nil, note: clear ? "Drawing cleared." : "Nothing to draw.", didWork: true)
+      } else {
+        let id = "step-\(UUID().uuidString)"
+        Sketch.shared.add(shapes, to: id)
+        let result = await Sketch.shared.finish(id)
+        outcome = StepOutcome(moved: nil, note: result.text, didWork: result.isDone)
+      }
     case .answer, .ask, .keep, .show, .showMenu: break
     }
   }

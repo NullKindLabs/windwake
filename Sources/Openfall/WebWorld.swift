@@ -255,6 +255,7 @@ import WebKit
     case .wait: try await Task.sleep(for: .seconds(1))
     case .open: throw Problem("Apps are out of reach here. Use url or search.")
     case .menu, .show, .showMenu: throw Problem("This page has no menu bar and nobody looks at it. Do it with click, type or url.")
+    case .arrange, .draw: throw Problem("Placing windows and drawing need the desktop.")
     case .find, .answer, .ask, .keep: break
     }
   }

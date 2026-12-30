@@ -63,6 +63,8 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - **“What is this?”** or **“translate this”** with the pointer on something: Windwake knows what you mean. A short ring shows what it took
 - **“Show me how to export this”** draws a ring around each thing to click, one after the other. You do it, and it goes on by itself
 - **“Watch me and learn this as weekly report”**: do it once, say “done”, and from then on “weekly report” does it, mostly without a model
+- **“Put Notes on the left and Safari on the right”**, **“arrange all windows in a grid”**, **“put my windows back”**: said plainly in English it happens at once, without a model; in any other words the model does it. Terminals and password managers are never moved
+- **“Draw a house on the screen”**, **“circle the total”**: draws over whatever is open, line by line while the answer comes in. **“Clear the drawing”** or `Esc` takes it away
 - **“Make me a tip calculator”** writes a small app of your own. It runs sealed off: no network, no files, nothing but its own notes
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
 

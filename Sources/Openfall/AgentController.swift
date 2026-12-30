@@ -64,6 +64,28 @@ import SwiftUI
       self.observationStatus = status
       self.onObservationStatus?(status)
     }
+    loop.onTimingEvent = { [weak world] event in
+      guard let clock = world?.stepClock else { return }
+      switch event {
+      case .reset: clock.reset()
+      case .lastWordHeard: clock.markLastWordHeard()
+      case .requestSent: clock.markRequestSent()
+      case .firstReplyWord: clock.markFirstWordOfReply()
+      case .firstVisibleAction: clock.markFirstVisibleAction()
+      case .ended(let outcome):
+        let kind: StepClock.EndKind = switch outcome {
+        case "done": .done
+        case "failed": .failed
+        case "cancelled": .cancelled
+        case "declined": .declined
+        default: .stopped
+        }
+        clock.markEnd(kind: kind)
+      }
+    }
+    loop.clockPerformanceLine = { [weak world] in
+      world?.stepClock.summary().performanceLine ?? ""
+    }
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
     ) { [weak self, world, capture] _ in

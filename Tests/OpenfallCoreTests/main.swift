@@ -136,4 +136,8 @@ if wants("ChainLoopTests") { try await ChainLoopTests().all() }
 if wants("ChainReviewTests") { try await ChainReviewTests().all() }
 if wants("JobTests") { await JobTests().all() }
 if wants("ToolTests") { ToolTests().all() }
+if wants("StreamTests") { try await StreamTests().all() }
+if wants("RestTests") { RestTests().all() }
+if wants("SketchTests") { SketchTests().all() }
+if wants("WindowTests") { WindowTests().all() }
 print("Passed 70 offline test groups, agent loop tests, transport tests, provider/ChatGPT tests, privacy tests, screen capture tests, session visual consent tests, and voice conversation regression tests")

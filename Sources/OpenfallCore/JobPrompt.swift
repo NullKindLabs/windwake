@@ -7,7 +7,7 @@ import Foundation
 public enum JobPrompt {
   public static let system = """
     Split the numbered request into jobs in spoken order. Reply ONLY with compact JSON lines, then {"end":true}. No prose or fences.
-    If a condition ("only if","unless","except","but don't") spans multiple jobs, or all words are ONE screen job, reply only {"whole":true}.
+    If a condition ("only if","unless","except","but don't") spans multiple jobs, or ALL words are ONE screen job (e.g. only arranging windows or only drawing on the screen), reply only {"whole":true}. When a request mixes arranging windows or drawing with other tasks (lookup, reminder, event, note), keep them as separate jobs in parallel and mark only the arranging/drawing job "k":"screen".
 
     Keys:
     - id: 1,2,3... in spoken order

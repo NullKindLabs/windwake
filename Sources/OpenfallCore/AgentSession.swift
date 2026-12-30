@@ -93,12 +93,14 @@ struct AgentActionDeduplicator: Sendable {
   private var dispatchedOrder: [String] = []
   private var completedEffects: Set<String> = []
   private var completedOrder: [String] = []
+  private(set) var hasCompletedDraw = false
 
   mutating func reset() {
     dispatchedPlanSteps.removeAll(keepingCapacity: true)
     dispatchedOrder.removeAll(keepingCapacity: true)
     completedEffects.removeAll(keepingCapacity: true)
     completedOrder.removeAll(keepingCapacity: true)
+    hasCompletedDraw = false
   }
 
   /// Returns true the first time `(runID, generation, batchIndex)` attempts dispatch.
@@ -118,6 +120,16 @@ struct AgentActionDeduplicator: Sendable {
     renderedScreen: String,
     afterTyping: Bool
   ) -> String? {
+    if step.isRecordedOnce {
+      switch step {
+      case .arrange(let arrangement):
+        return "arrange|\(arrangement)"
+      case .draw(let shapes, let clear):
+        return "draw|\(clear)|\(shapes)"
+      default:
+        break
+      }
+    }
     guard step.isOneShotSideEffect(on: screen, afterTyping: afterTyping),
       !step.isRepeatable(on: screen)
     else { return nil }
@@ -156,6 +168,7 @@ struct AgentActionDeduplicator: Sendable {
   }
 
   mutating func recordCompleted(fingerprint: String) {
+    if fingerprint.hasPrefix("draw|") { hasCompletedDraw = true }
     guard completedEffects.insert(fingerprint).inserted else { return }
     completedOrder.append(fingerprint)
     if completedOrder.count > Self.maxEntries {
@@ -303,7 +316,8 @@ struct AgentBoundedContext: Sendable {
     renderedScreen: String,
     sites: [KnownSite],
     pointed: String? = nil,
-    transientObservationNote: String? = nil
+    transientObservationNote: String? = nil,
+    canvas: CGSize? = nil
   ) -> String {
     var turnHistory = history
     if let transientObservationNote, !transientObservationNote.isEmpty {
@@ -333,7 +347,8 @@ struct AgentBoundedContext: Sendable {
         text: body,
         sites: turnSites,
         directives: turnDirectives,
-        pointed: pointed
+        pointed: pointed,
+        canvas: canvas
       )
     }
 

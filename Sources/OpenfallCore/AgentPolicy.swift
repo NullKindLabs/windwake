@@ -94,7 +94,19 @@ public enum AgentPolicy {
     known: [KnownSite] = []
   ) -> Verdict {
     switch step {
-    case .answer, .ask, .wait, .keep: return .allow
+    case .answer, .ask, .wait, .keep, .draw: return .allow
+    case .arrange(let arrangement):
+      if case .these(let placements) = arrangement {
+        for placement in placements {
+          if let app = placement.app, isBlocked(app: app) {
+            return .refuse("\(app) is off limits to the agent.")
+          }
+          if placement.app == nil, isBlocked(app: screen.app) {
+            return .refuse("\(screen.app) is off limits to the agent.")
+          }
+        }
+      }
+      return .allow
     case .show, .showMenu:
       return isBlocked(app: screen.app) ? .refuse("\(screen.app) is off limits to the agent.") : .allow
     case .open(let app):

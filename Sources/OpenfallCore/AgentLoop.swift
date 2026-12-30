@@ -1,5 +1,7 @@
+import CoreGraphics
 import Foundation
 import Observation
+import os
 
 /// Routes agent turns to any configured provider using an immutable `ModelSelection`.
 /// Credentials are fetched lazily so OAuth tokens can refresh without living in UI/selection state.
@@ -215,6 +217,8 @@ public enum AgentPrompt {
     {"do":"press","key":"enter"} keys: enter, escape, tab, up, down, left, right, pageUp, pageDown, home, end, newTab, closeTab, reload, back, address, new
     {"do":"find","text":"Invoices"} look for text anywhere on this page or in this window, also far down in long lists. It scrolls there by itself: always better than scrolling step by step for something you can name
     {"do":"scroll","direction":"down"} or "up", "left", "right". Add "id" of any control inside a part (a list, a side bar, a strip of tabs) to scroll that part and not the main one
+    {"do":"arrange","windows":[{"app":"Notes","at":"left"},{"app":"Safari","at":"right"}]} place windows and read back where they stand. Leave out "app" for the front window; add "window" for part of a title. "at": left, right, top, bottom, topLeft, topRight, bottomLeft, bottomRight, leftThird, middleThird, rightThird, full, center, or [x,y,w,h] in percent. Or {"do":"arrange","all":"columns"} (columns, rows, grid)
+    {"do":"draw","shapes":[{"t":"line","p":[x,y,x,y]},{"t":"curve","p":[x,y,...]},{"t":"box","p":[x,y,w,h]},{"t":"oval","p":[x,y,w,h]},{"t":"arrow","p":[x,y,x,y]},{"t":"text","p":[x,y],"s":"words","h":30}]} draw over the screen in CANVAS units (add "c" color name or #RRGGBB, "fill":true). Clear with {"do":"draw","clear":true}. When GOAL asks to draw, sketch, doodle, circle or explain on the screen, use "draw"; never open an app or make a tool for that unless GOAL names one
     {"do":"wait"} when a page is still loading
     {"do":"answer","text":"..."} the goal is reached: say what was done, or give the information asked for, from what the screens showed
     {"do":"ask","text":"..."} only when you cannot go on without the user
@@ -242,7 +246,7 @@ public enum AgentPrompt {
     Ending without another reply: always when the last of these steps should complete the GOAL and the user did not ask for information. It saves them seconds. Add "finish": "say" is what to tell the user; "see" is up to 3 short texts, each of which alone proves it by being NEW on screen: a title, value, state, count, or the first entry of the changed list. Put | only between texts that stand next to each other.
     {"do":"click","id":12,"finish":{"say":"Only the open orders are shown now.","see":["Open orders selected","Order 7 | Open"]}}
     {"steps":[...],"finish":{"say":"...","see":["..."]}}
-    What SCREEN shows already proves nothing. If none of the texts appears you simply get the next screen, so nothing is lost. When the user asked for information: read the screen, then "answer".
+    What SCREEN shows already proves nothing. If none of the texts appears you simply get the next screen, so nothing is lost. When the user asked for information: read the screen, then "answer". For a plan of only "arrange" or "draw", "finish":{"say":"..."} needs no "see"; the result itself is the proof.
 
     Rules:
     - Ids change after every step. Use only ids shown in SCREEN now.
@@ -256,6 +260,7 @@ public enum AgentPrompt {
     - When a search inside a page finds nothing, try one shorter or similar wording. Then answer with the closest things you saw. Never go back and forth between two wordings.
     - The task is done when its result is on screen. Answer then, without checking again.
     - Never claim something you did not see. When the needed facts are on screen, answer at once.
+    - If there is no step for what GOAL asks, answer so in one short sentence at once; do not try it with another app.
     - SCREEN lists the page as far as it is loaded, unless it says that there is more. Long lists and feeds load the rest only when they are scrolled: use "find" for something you can name, "scroll" to read on.
     - NOTE lines keep facts between steps. Add "note":"..." to any step to remember something you will need after the screen changes.
     """
@@ -267,7 +272,8 @@ public enum AgentPrompt {
 
   static func user(
     goal: String, history: [String], notes: [String], screen: ScreenState, text: String,
-    sites: [KnownSite] = [], directives: [AgentDirective] = [], pointed: String? = nil
+    sites: [KnownSite] = [], directives: [AgentDirective] = [], pointed: String? = nil,
+    canvas: CGSize? = nil
   ) -> String {
     // The screen comes before the history: providers cache the unchanged start of a prompt.
     var parts = [
@@ -276,6 +282,9 @@ public enum AgentPrompt {
         + (screen.window.isEmpty ? "" : ", window \"\(ScreenState.clean(screen.window, 120))\"")
         + ":\n" + text + "(end of SCREEN)",
     ]
+    if let canvas, canvas.width > 0, canvas.height > 0 {
+      parts.append("CANVAS: \(Int(canvas.width.rounded()))x\(Int(canvas.height.rounded())) (for \"draw\")")
+    }
     if let pointed {
       parts.append(
         "POINTED AT (where the user's pointer was when they said \"this\", \"that\" or \"here\". GOAL means it, or the selected text, unless it names something else):\n"
@@ -333,12 +342,44 @@ public enum AgentPrompt {
     let app, host, control: String?
   }
 
+  struct WindowSpec: Decodable {
+    let app, window: String?
+    let at: PlacementSpec
+  }
+
+  enum PlacementSpec: Decodable {
+    case name(String)
+    case rect([Double])
+    init(from decoder: any Decoder) throws {
+      let container = try decoder.singleValueContainer()
+      if let name = try? container.decode(String.self) {
+        self = .name(name)
+      } else if let rect = try? container.decode([Double].self) {
+        self = .rect(rect)
+      } else {
+        throw DecodingError.dataCorruptedError(
+          in: container, debugDescription: "\"at\" must be a place name or [x,y,w,h].")
+      }
+    }
+  }
+
+  struct ShapeSpec: Decodable {
+    let t: String
+    let p: [Double]
+    let s: String?
+    let h: Double?
+    let c: String?
+    let fill: Bool?
+  }
+
   struct Reply: Decodable {
     let `do`: String
-    let app, text, key, direction, note, name, kind, at, every, then, menu: String?
+    let app, text, key, direction, note, name, kind, at, every, then, menu, all: String?
     let id: Int?
     let `in`: Double?
-    let submit, double, remind, wait: Bool?
+    let submit, double, remind, wait, clear: Bool?
+    let windows: [WindowSpec]?
+    let shapes: [ShapeSpec]?
     let finish: Finish?
     let expect: Expect?
   }
@@ -361,7 +402,9 @@ public enum AgentPrompt {
     }
     let data = Data(body.utf8)
     if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
-      return AgentPlan(items: [try item(reply)], finish: finish(reply.finish), note: note(reply))
+      let parsed = try item(reply)
+      let screenless = if case .now(let s) = parsed { s.isScreenless } else { false }
+      return AgentPlan(items: [parsed], finish: finish(reply.finish, allowWithoutSee: screenless), note: note(reply))
     }
     guard let batch = try? JSONDecoder().decode(Batch.self, from: data), !batch.steps.isEmpty else {
       throw Problem("The reply was not one valid JSON step.")
@@ -404,19 +447,23 @@ public enum AgentPrompt {
       }
     }
     let ending = batch.finish ?? batch.steps.last?.finish
+    let allScreenless = together.allSatisfy {
+      if case .now(let s) = $0 { s.isScreenless } else { false }
+    }
     return AgentPlan(
-      items: together, finish: together.count == items.count ? finish(ending) : nil,
+      items: together, finish: together.count == items.count ? finish(ending, allowWithoutSee: allScreenless) : nil,
       note: notes.isEmpty ? nil : notes.joined(separator: " "))
   }
 
-  private static func finish(_ finish: Finish?) -> PlannedFinish? {
+  static func finish(_ finish: Finish?, allowWithoutSee: Bool = false) -> PlannedFinish? {
     guard let say = finish?.say?.trimmingCharacters(in: .whitespacesAndNewlines), !say.isEmpty else { return nil }
     let see = (finish?.see ?? []).prefix(4)
       .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)) }.filter { !$0.isEmpty }
-    return see.isEmpty ? nil : PlannedFinish(say: String(say.prefix(1_000)), see: see)
+    guard !see.isEmpty || allowWithoutSee else { return nil }
+    return PlannedFinish(say: String(say.prefix(1_000)), see: see)
   }
 
-  private static func item(_ reply: Reply) throws -> AgentPlan.Item {
+  static func item(_ reply: Reply) throws -> AgentPlan.Item {
     guard reply.id == nil, !["remember", "make"].contains(reply.do), let name = reply.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
       ["click", "type", "show"].contains(reply.do), reply.menu == nil
     else { return .now(try step(reply)) }
@@ -460,9 +507,120 @@ public enum AgentPrompt {
     return text
   }
 
-  private static func note(_ reply: Reply) -> String? {
+  static func note(_ reply: Reply) -> String? {
     let note = reply.note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return note.isEmpty ? nil : String(note.prefix(600))
+  }
+
+  static let maxShapes = 120
+  static let maxPoints = 4000
+  static let maxShapeText = 200
+
+  static func decodeShape(_ spec: ShapeSpec) throws -> (SketchShape, pointCount: Int) {
+    guard spec.p.allSatisfy(\.isFinite) else {
+      throw Problem("Drawing coordinates must be finite numbers.")
+    }
+    let color: String? = spec.c.flatMap {
+      let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, trimmed.count <= 40 else { return nil }
+      return trimmed
+    }
+    let fill = spec.fill ?? false
+    let form: SketchShape.Form
+    let points: Int
+    switch spec.t {
+    case "line":
+      guard spec.p.count >= 4, spec.p.count.isMultiple(of: 2) else {
+        throw Problem("\"line\" needs at least 4 coordinates (pairs of x,y).")
+      }
+      var list: [CGPoint] = []
+      list.reserveCapacity(spec.p.count / 2)
+      for i in stride(from: 0, to: spec.p.count, by: 2) {
+        list.append(CGPoint(x: spec.p[i], y: spec.p[i + 1]))
+      }
+      form = .line(list)
+      points = list.count
+    case "curve":
+      guard spec.p.count >= 4, spec.p.count.isMultiple(of: 2) else {
+        throw Problem("\"curve\" needs at least 4 coordinates (pairs of x,y).")
+      }
+      var list: [CGPoint] = []
+      list.reserveCapacity(spec.p.count / 2)
+      for i in stride(from: 0, to: spec.p.count, by: 2) {
+        list.append(CGPoint(x: spec.p[i], y: spec.p[i + 1]))
+      }
+      form = .curve(list)
+      points = list.count
+    case "box":
+      guard spec.p.count == 4, spec.p[2] > 0, spec.p[3] > 0 else {
+        throw Problem("\"box\" needs [x,y,w,h] with positive w and h.")
+      }
+      form = .box(CGRect(x: spec.p[0], y: spec.p[1], width: spec.p[2], height: spec.p[3]))
+      points = 4
+    case "oval":
+      guard spec.p.count == 4, spec.p[2] > 0, spec.p[3] > 0 else {
+        throw Problem("\"oval\" needs [x,y,w,h] with positive w and h.")
+      }
+      form = .oval(CGRect(x: spec.p[0], y: spec.p[1], width: spec.p[2], height: spec.p[3]))
+      points = 4
+    case "arrow":
+      guard spec.p.count == 4 else {
+        throw Problem("\"arrow\" needs [x1,y1,x2,y2].")
+      }
+      form = .arrow(
+        from: CGPoint(x: spec.p[0], y: spec.p[1]),
+        to: CGPoint(x: spec.p[2], y: spec.p[3]))
+      points = 2
+    case "text":
+      guard spec.p.count == 2 else {
+        throw Problem("\"text\" needs [x,y].")
+      }
+      let rawText = spec.s ?? ""
+      let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, trimmed.count <= maxShapeText else {
+        throw Problem("\"text\" needs \"s\" of 1 to \(maxShapeText) characters.")
+      }
+      let height = spec.h ?? 24
+      guard height.isFinite, height > 0 else {
+        throw Problem("\"text\" height \"h\" must be a positive number.")
+      }
+      form = .text(trimmed, at: CGPoint(x: spec.p[0], y: spec.p[1]), height: CGFloat(height))
+      points = 1
+    default:
+      throw Problem("\"\(spec.t)\" is not a drawing shape.")
+    }
+    return (SketchShape(form, color: color, isFilled: fill), points)
+  }
+
+  private static func decodePlace(_ spec: PlacementSpec) throws -> WindowPlacement.Place {
+    switch spec {
+    case .name(let raw):
+      switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+      case "left": return .left
+      case "right": return .right
+      case "top": return .top
+      case "bottom": return .bottom
+      case "topLeft": return .topLeft
+      case "topRight": return .topRight
+      case "bottomLeft": return .bottomLeft
+      case "bottomRight": return .bottomRight
+      case "leftThird": return .leftThird
+      case "middleThird": return .middleThird
+      case "rightThird": return .rightThird
+      case "full": return .full
+      case "center": return .center
+      default: throw Problem("\"\(raw)\" is not a window place.")
+      }
+    case .rect(let values):
+      guard values.count == 4, values.allSatisfy(\.isFinite) else {
+        throw Problem("\"at\" percent rectangle needs [x,y,w,h].")
+      }
+      let (x, y, w, h) = (values[0], values[1], values[2], values[3])
+      guard x >= 0, y >= 0, w > 0, h > 0, x + w <= 100.001, y + h <= 100.001 else {
+        throw Problem("\"at\" percent rectangle must stay within 0 to 100.")
+      }
+      return .part(CGRect(x: x / 100.0, y: y / 100.0, width: w / 100.0, height: h / 100.0))
+    }
   }
 
   private static func step(_ reply: Reply) throws -> AgentStep {
@@ -532,6 +690,55 @@ public enum AgentPrompt {
       let text = reply.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       guard text.count <= 1000 else { throw Problem("\"text\" is too long.") }
       return .keep(KeptOrder(start: .name(try need(reply.name, "name", 60)), request: text.isEmpty ? nil : text))
+    case "arrange":
+      if let rawAll = reply.all?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAll.isEmpty {
+        guard reply.windows == nil || reply.windows?.isEmpty == true else {
+          throw Problem("\"arrange\" takes either \"windows\" or \"all\", not both.")
+        }
+        guard let pattern = WindowArrangement.Pattern(rawValue: rawAll) else {
+          throw Problem("\"all\" must be columns, rows or grid.")
+        }
+        return .arrange(.all(pattern))
+      }
+      guard let windows = reply.windows, !windows.isEmpty, windows.count <= 16 else {
+        throw Problem("\"arrange\" needs 1 to 16 \"windows\" or \"all\".")
+      }
+      let placements = try windows.map { spec -> WindowPlacement in
+        let app = spec.app.flatMap { raw -> String? in
+          let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+          return trimmed.isEmpty ? nil : trimmed
+        }
+        if let app, app.count > 120 { throw Problem("App name is too long.") }
+        let window = spec.window.flatMap { raw -> String? in
+          let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+          return trimmed.isEmpty ? nil : trimmed
+        }
+        if let window, window.count > 200 { throw Problem("Window title piece is too long.") }
+        return WindowPlacement(app: app, window: window, place: try decodePlace(spec.at))
+      }
+      return .arrange(.these(placements))
+    case "draw":
+      let shouldClear = reply.clear ?? false
+      let rawShapes = reply.shapes ?? []
+      if rawShapes.isEmpty {
+        guard shouldClear else { throw Problem("\"draw\" needs \"shapes\" or \"clear\":true.") }
+        return .draw([], clear: true)
+      }
+      guard rawShapes.count <= maxShapes else {
+        throw Problem("\"draw\" takes at most \(maxShapes) shapes.")
+      }
+      var decoded: [SketchShape] = []
+      decoded.reserveCapacity(rawShapes.count)
+      var totalPoints = 0
+      for spec in rawShapes {
+        let (shape, count) = try decodeShape(spec)
+        totalPoints += count
+        guard totalPoints <= maxPoints else {
+          throw Problem("\"draw\" takes at most \(maxPoints) points.")
+        }
+        decoded.append(shape)
+      }
+      return .draw(decoded, clear: shouldClear)
     default: throw Problem("\"\(reply.do)\" is not a step.")
     }
   }
@@ -700,8 +907,194 @@ private final class FirstTextStamp: Sendable {
     }
   }
 
+  func markAndClaim() -> Bool {
+    let elapsed = (clock.now - start) / .seconds(1)
+    return lock.withLock {
+      if recorded == nil {
+        recorded = elapsed
+        return true
+      }
+      return false
+    }
+  }
+
   var value: Double? {
     lock.withLock { recorded }
+  }
+}
+
+/// Thread-safe queue bridging `ResponseTimingHook.onTextDelta` callbacks to `AgentLoop` on MainActor.
+final class StreamingReplyBuffer: Sendable {
+  struct TaggedEvent: Sendable {
+    let attemptID: Int
+    let event: ReplyStream.Event
+  }
+
+  private let lock = NSLock()
+  nonisolated(unsafe) private var stream: ReplyStream
+  nonisolated(unsafe) private var events: [TaggedEvent] = []
+  nonisolated(unsafe) private var resetEpoch: UInt64 = 0
+  nonisolated(unsafe) private var waiter: CheckedContinuation<Void, Never>?
+  nonisolated(unsafe) private var done = false
+  nonisolated(unsafe) private var aborted = false
+  nonisolated(unsafe) private var dispatched = false
+
+  init(streamID: String = UUID().uuidString) {
+    self.stream = ReplyStream(id: streamID)
+  }
+
+  func feed(_ chunk: String, attemptID: Int = 0) {
+    let wake: CheckedContinuation<Void, Never>? = lock.withLock {
+      guard !done && !aborted else { return nil }
+      let emitted = stream.feed(chunk)
+      guard !emitted.isEmpty else { return nil }
+      events.append(contentsOf: emitted.map { TaggedEvent(attemptID: attemptID, event: $0) })
+      let cont = waiter
+      waiter = nil
+      return cont
+    }
+    wake?.resume()
+  }
+
+  func resetStream() {
+    lock.withLock {
+      guard !dispatched && !aborted else { return }
+      resetEpoch &+= 1
+      stream = ReplyStream(id: UUID().uuidString)
+      events.removeAll()
+    }
+  }
+
+  func markDispatched() {
+    lock.withLock { dispatched = true }
+  }
+
+  func markDone() {
+    let wake: CheckedContinuation<Void, Never>? = lock.withLock {
+      guard !done else { return nil }
+      done = true
+      let cont = waiter
+      waiter = nil
+      return cont
+    }
+    wake?.resume()
+  }
+
+  func abort() {
+    let wake: CheckedContinuation<Void, Never>? = lock.withLock {
+      guard !aborted else { return nil }
+      aborted = true
+      events.removeAll()
+      let cont = waiter
+      waiter = nil
+      return cont
+    }
+    wake?.resume()
+  }
+
+  var isFinished: Bool { lock.withLock { done || aborted } }
+  var isDone: Bool { lock.withLock { done } }
+  var isAborted: Bool { lock.withLock { aborted } }
+  var currentEpoch: UInt64 { lock.withLock { resetEpoch } }
+
+  func takeEvents() -> (epoch: UInt64, events: [TaggedEvent]) {
+    lock.withLock {
+      let epoch = resetEpoch
+      guard !events.isEmpty else { return (epoch, []) }
+      let out = events
+      events.removeAll(keepingCapacity: true)
+      return (epoch, out)
+    }
+  }
+
+  func waitForActivity() async {
+    await withCheckedContinuation { continuation in
+      let immediate: Bool = lock.withLock {
+        if !events.isEmpty || done || aborted {
+          return true
+        }
+        waiter = continuation
+        return false
+      }
+      if immediate { continuation.resume() }
+    }
+  }
+}
+
+/// Decides which attempt at a request counts. Only the first one to send text is listened to; the first
+/// one to act or to answer is the winner, and from then on nothing of another one is used.
+final class StreamArbiter: Sendable {
+  let sink: StreamingReplyBuffer
+  private struct Attempts {
+    var last = 0
+    /// The attempt whose text is read now.
+    var heard: Int?
+    /// Those whose beginning was not read: the rest alone would be misunderstood.
+    var missed: Set<Int> = []
+    var winner: Int?
+    var didAct = false
+    var ended = false
+    var isAborted = false
+  }
+  private let attempts = OSAllocatedUnfairLock(initialState: Attempts())
+
+  init(sink: StreamingReplyBuffer = StreamingReplyBuffer()) {
+    self.sink = sink
+  }
+
+  func claimAttempt() -> Int {
+    attempts.withLock { $0.last += 1; return $0.last }
+  }
+
+  func receive(_ chunk: String, from id: Int) {
+    attempts.withLock {
+      guard !$0.ended, $0.winner == nil || $0.winner == id else { return }
+      if $0.heard == nil, !$0.missed.contains(id) { $0.heard = id }
+      if $0.heard == id { sink.feed(chunk, attemptID: id) } else { $0.missed.insert(id) }
+    }
+  }
+
+  /// This attempt failed before it did anything: another one may be listened to.
+  func resetIfIdle(_ id: Int) {
+    attempts.withLock {
+      guard !$0.didAct, !$0.ended, $0.winner == nil, $0.heard == id else { return }
+      $0.heard = nil
+      sink.resetStream()
+    }
+  }
+
+  /// Asked right before a step of the reply is taken early, or a shape is drawn. The last shapes often
+  /// come together with the end of the reply; they still belong to the drawing.
+  func tryAct(attemptID id: Int) -> Bool {
+    let mayAct = attempts.withLock {
+      guard !$0.isAborted, $0.winner == nil || $0.winner == id, $0.heard == id else { return false }
+      $0.winner = id
+      $0.didAct = true
+      return true
+    }
+    if mayAct { sink.markDispatched() }
+    return mayAct
+  }
+
+  func tryAcceptResult(attemptID id: Int) -> Bool {
+    attempts.withLock {
+      if let winner = $0.winner { return winner == id }
+      $0.winner = id
+      return true
+    }
+  }
+
+  func hasActed(_ id: Int) -> Bool { attempts.withLock { $0.didAct && $0.winner == id } }
+  var canLaunchMore: Bool { attempts.withLock { $0.winner == nil && !$0.ended } }
+
+  func abort() {
+    attempts.withLock { ($0.ended, $0.isAborted) = (true, true) }
+    sink.abort()
+  }
+
+  func finish() {
+    attempts.withLock { $0.ended = true }
+    sink.markDone()
   }
 }
 
@@ -767,6 +1160,8 @@ private final class FirstTextStamp: Sendable {
   public private(set) var isHearing = false
   /// Human-readable reason shown while `isPaused` is true.
   public private(set) var pausedReason: String?
+  /// Temporary status message (for example while waiting out a short HTTP 429 rate limit).
+  public private(set) var statusNote: String?
   /// True while paused because the user took the mouse or keyboard.
   public private(set) var userHasControl = false
   /// The initial task goal before mid-task clauses or corrections.
@@ -801,6 +1196,25 @@ private final class FirstTextStamp: Sendable {
   /// Acting and looking durations per executed step for the current task.
   @ObservationIgnored public private(set) var stepTimings: [AgentStepTiming] = []
 
+  /// Content-free stopwatch milestones forwarded to `StepClock` when wired.
+  public enum TimingEvent: Equatable, Sendable {
+    case reset
+    case lastWordHeard
+    case requestSent
+    case firstReplyWord
+    case firstVisibleAction
+    case ended(outcome: String)
+  }
+  /// Optional stopwatch listener (nil means zero overhead).
+  @ObservationIgnored public var onTimingEvent: ((TimingEvent) -> Void)?
+  /// Optional compact stopwatch fragment appended to `timingSummary`.
+  @ObservationIgnored public var clockPerformanceLine: (() -> String)?
+
+  /// Clears the stopwatch for a fresh request.
+  public func resetClock() { onTimingEvent?(.reset) }
+  /// Marks when the user's last word was heard or typed request was submitted.
+  public func markLastWordHeard() { onTimingEvent?(.lastWordHeard) }
+
   /// One-line summary of why each request ran and where the task's time went.
   public var timingSummary: String {
     let totalModel = requestRecords.reduce(0.0) { $0 + $1.totalSeconds }
@@ -833,9 +1247,13 @@ private final class FirstTextStamp: Sendable {
     let head = reasonsPart.isEmpty
       ? "\(requestRecords.count) \(reqWord)\(wastedPart)"
       : "\(requestRecords.count) \(reqWord): \(reasonsPart)\(wastedPart)"
-    return String(
+    let base = String(
       format: "%@; model %.1f s, act %.1f s, look %.1f s",
       head, totalModel, totalAct, totalLook)
+    if let extra = clockPerformanceLine?(), !extra.isEmpty {
+      return "\(base) · \(extra)"
+    }
+    return base
   }
 
   /// The user has something to do before the task goes on: a ring on the screen says what.
@@ -1106,7 +1524,54 @@ private final class FirstTextStamp: Sendable {
     let runID: Int
     let generation: UInt64
     let task: Task<Void, Never>
+    let arbiter: StreamArbiter?
     var continuation: CheckedContinuation<PlanOutcome, Never>?
+  }
+
+  private struct QueuedStreamStep {
+    let attemptID: Int
+    let index: Int
+    let item: AgentPlan.Item
+    let note: String?
+  }
+
+  private struct ActiveStreamState {
+    let generation: UInt64
+    let goalRevision: Int
+    let visible: ScreenState
+    let renderedScreen: String
+    let appliedDirectiveRevision: Int
+    let requestReason: AgentRequestReason
+    let sendFlag: RequestSendFlag
+    let sentPictureFallback: Bool
+    let pictureWaitSeconds: Double?
+    let firstTextStamp: FirstTextStamp
+    let began: ContinuousClock.Instant
+    let planningBegan: ContinuousClock.Instant
+    let arbiter: StreamArbiter
+    let task: Task<PlanOutcome, Never>
+    var resetEpoch: UInt64 = 0
+    var activeAttemptID: Int?
+    var emittedSteps: [Int: AgentPlan.Item] = [:]
+    var queue: [QueuedStreamStep] = []
+    var executedIndices: [Int] = []
+    /// What was drawn while the reply came in, by the number of its step.
+    var drawings: [Int: (id: String, shapes: Int)] = [:]
+    var heldBackDrawSteps: Set<Int> = []
+    var earlyStopped = false
+    var notes: [String] = []
+
+    mutating func syncResetEpoch(_ epoch: UInt64) {
+      guard epoch != resetEpoch else { return }
+      resetEpoch = epoch
+      activeAttemptID = nil
+      emittedSteps.removeAll()
+      queue.removeAll()
+      notes.removeAll()
+      drawings.removeAll()
+      heldBackDrawSteps.removeAll()
+      earlyStopped = false
+    }
   }
 
   private enum ConfirmationOutcome: Sendable {
@@ -1222,6 +1687,7 @@ private final class FirstTextStamp: Sendable {
     endUserControl()
     isPaused = false
     pausedReason = nil
+    statusNote = nil
     needsImmediateReplan = false
     needsReobserve = false
     taskApprovals = []
@@ -1353,7 +1819,7 @@ private final class FirstTextStamp: Sendable {
   {
     if needsApproval { return true }
     switch step {
-    case .answer, .ask, .type, .keep, .show, .showMenu: return true
+    case .answer, .ask, .type, .keep, .show, .showMenu, .arrange, .draw: return true
     case .press(let key): return ![
         .tab, .up, .down, .left, .right, .find, .address, .newTab, .pageUp, .pageDown, .home, .end,
       ].contains(key)
@@ -1754,6 +2220,7 @@ private final class FirstTextStamp: Sendable {
     isInChain = false
     isPaused = false
     pausedReason = nil
+    statusNote = nil
     endUserControl()
     release()
     state = isDone ? .finished(summary) : .stopped(summary)
@@ -1893,6 +2360,7 @@ private final class FirstTextStamp: Sendable {
     endUserControl()
     isPaused = false
     pausedReason = nil
+    statusNote = nil
     needsImmediateReplan = false
     needsReobserve = false
     isPerformingAction = false
@@ -1919,6 +2387,7 @@ private final class FirstTextStamp: Sendable {
     earlyLookupResults = []
     release()
     state = .stopped(reason)
+    onTimingEvent?(.ended(outcome: "stopped"))
     if shouldEndSession {
       endSession(reason: reason)
     }
@@ -1945,6 +2414,7 @@ private final class FirstTextStamp: Sendable {
     endUserControl()
     isPaused = false
     pausedReason = nil
+    statusNote = nil
     needsImmediateReplan = false
     needsReobserve = false
     isPerformingAction = false
@@ -2094,12 +2564,19 @@ private final class FirstTextStamp: Sendable {
     isPerformingAction = false
   }
 
+  #if DEBUG
+    func abortActiveStreamWithoutStaleForTests() {
+      activePlan?.arbiter?.sink.abort()
+    }
+  #endif
+
   @discardableResult
   private func interruptActivePlan(countAsDiscarded: Bool) -> Bool {
     planGeneration &+= 1
     inferenceStage = nil
     guard let current = activePlan else { return false }
     activePlan = nil
+    current.arbiter?.abort()
     if countAsDiscarded { discardedPlanCount += 1 }
     current.task.cancel()
     current.continuation?.resume(returning: .interrupted)
@@ -2111,6 +2588,7 @@ private final class FirstTextStamp: Sendable {
       return
     }
     activePlan = nil
+    current.arbiter?.finish()
     if inferenceStage != nil {
       inferenceStage = nil
       notifySessionChange()
@@ -2140,15 +2618,17 @@ private final class FirstTextStamp: Sendable {
     system: String,
     user: String,
     firstTextStamp: FirstTextStamp? = nil,
-    sendFlag: RequestSendFlag? = nil
+    sendFlag: RequestSendFlag? = nil,
+    arbiter: StreamArbiter? = nil
   ) async -> PlanOutcome {
-    await withCheckedContinuation { continuation in
+    await withCheckedContinuation { (continuation: CheckedContinuation<PlanOutcome, Never>) in
       let hasPendingCorrection = queuedDirectives.contains {
         $0.directive.kind == .correction
       }
       guard isCurrent(run), generation == planGeneration, !needsImmediateReplan,
         !hasPendingCorrection, !isPaused
       else {
+        arbiter?.abort()
         continuation.resume(returning: .interrupted)
         return
       }
@@ -2158,7 +2638,13 @@ private final class FirstTextStamp: Sendable {
       }
       let onFirstText: (@Sendable () -> Void)?
       if let stamp = firstTextStamp {
-        onFirstText = { stamp.mark() }
+        onFirstText = { [weak self] in
+          if stamp.markAndClaim() {
+            Task { @MainActor [weak self] in
+              self?.onTimingEvent?(.firstReplyWord)
+            }
+          }
+        }
       } else {
         onFirstText = nil
       }
@@ -2171,25 +2657,29 @@ private final class FirstTextStamp: Sendable {
       let childTask = Task { [weak self] in
         let outcome: PlanOutcome
         sendFlag?.markEntered()
+        self?.onTimingEvent?(.requestSent)
         do {
           let result: (String, tokens: Int) = try await ResponseTimingHook.$onFirstTextDelta.withValue(
             onFirstText
           ) {
             try await ResponseTimingHook.$onImageSent.withValue(onImageSent) {
               if let visualFrame, let visualBrain = brain as? any VisualAgentBrain {
-                return try await visualBrain.reply(
-                  system: system,
-                  user: user,
-                  visualFrame: visualFrame,
-                  canSendImage: canSendImage,
-                  onStage: onStage
-                )
+                return try await Self.heard(by: arbiter) {
+                  try await visualBrain.reply(
+                    system: system,
+                    user: user,
+                    visualFrame: visualFrame,
+                    canSendImage: canSendImage,
+                    onStage: onStage
+                  )
+                }
               } else if brain.takesItsTime {
-                return try await brain.reply(system: system, user: user, onStage: onStage)
-              } else {
-                return try await Self.patiently(Self.secondTry, Self.retryPauses) {
+                return try await Self.heard(by: arbiter) {
                   try await brain.reply(system: system, user: user, onStage: onStage)
                 }
+              }
+              return try await Self.patiently(Self.secondTry, Self.retryPauses, arbiter: arbiter ?? StreamArbiter()) {
+                try await brain.reply(system: system, user: user, onStage: onStage)
               }
             }
           }
@@ -2209,6 +2699,7 @@ private final class FirstTextStamp: Sendable {
         runID: run,
         generation: generation,
         task: childTask,
+        arbiter: arbiter,
         continuation: continuation
       )
     }
@@ -2222,17 +2713,50 @@ private final class FirstTextStamp: Sendable {
     _ patience: Duration, _ pauses: [Duration],
     _ ask: @escaping @Sendable () async throws -> (String, tokens: Int)
   ) async throws -> (String, tokens: Int) {
-    @Sendable func withRetries() async throws -> (String, tokens: Int) {
-      for pause in pauses {
-        do { return try await ask() } catch let error where isPassing(error) {
+    try await patiently(patience, pauses, arbiter: StreamArbiter(), ask)
+  }
+
+  /// Lets the steps be taken from the reply while it comes in.
+  private nonisolated static func heard(
+    by arbiter: StreamArbiter?, attempt: Int? = nil,
+    _ ask: @Sendable () async throws -> (String, tokens: Int)
+  ) async throws -> (String, tokens: Int) {
+    guard let arbiter else { return try await ask() }
+    let id = attempt ?? arbiter.claimAttempt()
+    let onDelta: @Sendable (String) -> Void = { arbiter.receive($0, from: id) }
+    return try await ResponseTimingHook.$onTextDelta.withValue(onDelta) { try await ask() }
+  }
+
+  private struct FailedAttempt: Error {
+    let id: Int
+    let error: any Error
+  }
+
+  /// The same for a reply whose first steps are taken while it comes in. Once a step of one attempt has
+  /// run, only that attempt counts, whether it answers or fails, and no other one starts.
+  nonisolated static func patiently(
+    _ patience: Duration, _ pauses: [Duration], arbiter: StreamArbiter,
+    _ ask: @escaping @Sendable () async throws -> (String, tokens: Int)
+  ) async throws -> (String, tokens: Int) {
+    @Sendable func attempt() async throws -> (id: Int, reply: (String, tokens: Int)) {
+      var pauses = pauses[...]
+      while true {
+        let id = arbiter.claimAttempt()
+        do {
+          return (id, try await heard(by: arbiter, attempt: id, ask))
+        } catch {
+          arbiter.resetIfIdle(id)
+          guard isPassing(error), let pause = pauses.popFirst(), arbiter.canLaunchMore else {
+            throw FailedAttempt(id: id, error: error)
+          }
           try await Task.sleep(for: pause)
+          guard arbiter.canLaunchMore else { throw FailedAttempt(id: id, error: error) }
         }
       }
-      return try await ask()
     }
-    return try await withThrowingTaskGroup(of: (String, tokens: Int)?.self) { group in
+    return try await withThrowingTaskGroup(of: (id: Int, reply: (String, tokens: Int))?.self) { group in
       defer { group.cancelAll() }
-      group.addTask { try await withRetries() }
+      group.addTask { try await attempt() }
       group.addTask {
         try await Task.sleep(for: patience)
         return nil
@@ -2242,13 +2766,19 @@ private final class FirstTextStamp: Sendable {
       while waiting > 0 {
         do {
           guard let result = try await group.next() else { break }
-          if let answer = result { return answer }
-          waiting += 1
-          group.addTask { try await withRetries() }
+          if let result {
+            if arbiter.tryAcceptResult(attemptID: result.id) { return result.reply }
+            waiting -= 1
+          } else if arbiter.canLaunchMore {
+            waiting += 1
+            group.addTask { try await attempt() }
+          }
         } catch {
           try Task.checkCancellation()
-          problem = problem ?? error
           waiting -= 1
+          let failed = error as? FailedAttempt
+          if let failed, arbiter.hasActed(failed.id) { throw failed.error }
+          problem = problem ?? failed?.error ?? error
         }
       }
       throw problem ?? CancellationError()
@@ -2339,11 +2869,13 @@ private final class FirstTextStamp: Sendable {
           completeChainPart(run: run, ending: partOutcome)
         } else {
           let endReason: String
+          let endOutcome: String
           switch state {
-          case .finished: endReason = "Task finished."
-          case .stopped(let reason): endReason = reason
-          default: endReason = "Task ended."
+          case .finished: endReason = "Task finished."; endOutcome = "done"
+          case .stopped(let reason): endReason = reason; endOutcome = "stopped"
+          default: endReason = "Task ended."; endOutcome = "stopped"
           }
+          onTimingEvent?(.ended(outcome: endOutcome))
           // Auto-created sessions end with their task so no session lingers in the background.
           if let current = activeSessionID, !activeSessionIsExplicit {
             endSession(id: current, reason: endReason)
@@ -2398,6 +2930,22 @@ private final class FirstTextStamp: Sendable {
     // How the task ends when they have worked, and the screen they were planned on.
     var finish: PlannedFinish?
     var plannedOn: ScreenState?
+    var planOnlyScreenless = false
+    var screenlessOutcomes: [StepOutcome] = []
+    var executedScreenlessCount = 0
+    var needsFreshObserveAfterScreenless = false
+    var activeStream: ActiveStreamState?
+    var rateLimitWaits = 0
+    /// The drawing that the next step finishes, when its shapes are on the screen already.
+    var streamedDrawing: String?
+    var carriedDrawings: [Int: String] = [:]
+    /// On the screen, but no step has stood by them yet. However the task ends, they do not stay.
+    var unfinishedDrawings: Set<String> = []
+    func removeDrawing(_ id: String) {
+      unfinishedDrawings.remove(id)
+      world.removeSketch(id)
+    }
+    defer { for id in unfinishedDrawings { world.removeSketch(id) } }
     // Where the task was, app and window, since the plan was made. One page ahead is allowed.
     var pages: [String] = []
     // What the model has read so far, by app and site.
@@ -2441,9 +2989,159 @@ private final class FirstTextStamp: Sendable {
       let elapsed = seconds(since: taskStarted)
       firstActionTime = elapsed
       timings.append(String(format: "first act %.1f", elapsed))
+      onTimingEvent?(.firstVisibleAction)
     }
     func shouldPrepareVisualContext() -> Bool {
       !Self.isDeterministicLaunchOnlyGoal(context.effectiveGoal)
+    }
+    func abortActiveStream() {
+      guard let stream = activeStream else { return }
+      activeStream = nil
+      stream.arbiter.abort()
+      if activeAttempt?.sendFlag === stream.sendFlag { activeAttempt = nil }
+      if activePlan?.generation == stream.generation {
+        _ = interruptActivePlan(countAsDiscarded: false)
+      }
+      if stream.sendFlag.didSend {
+        recordRequest(
+          sendFlag: stream.sendFlag,
+          reason: stream.requestReason,
+          ending: .interrupted,
+          hadPicture: stream.sendFlag.imageActuallySent ?? stream.sentPictureFallback,
+          pictureWait: stream.pictureWaitSeconds,
+          firstText: stream.firstTextStamp.value,
+          total: seconds(since: stream.planningBegan),
+          tokens: 0)
+      }
+      removeUnfinishedDrawings(of: stream)
+    }
+    /// Half a drawing is worth nothing: the next reply draws it again as a whole.
+    func removeUnfinishedDrawings(of stream: ActiveStreamState) {
+      for (index, drawing) in stream.drawings where !stream.executedIndices.contains(index) {
+        removeDrawing(drawing.id)
+      }
+    }
+    func resolveArrangeStep(_ step: AgentStep) -> (step: AgentStep, appsToApprove: [String], unresolved: String?, blocked: String?) {
+      guard case .arrange(.these(let placements)) = step else {
+        return (step, [], nil, nil)
+      }
+      var resolvedPlacements: [WindowPlacement] = []
+      var appsToApprove: [String] = []
+      for var placement in placements {
+        if let raw = placement.app {
+          guard let resolved = world.resolveApp(raw) else {
+            return (step, [], raw, nil)
+          }
+          if AgentPolicy.isBlocked(app: resolved) {
+            return (step, [], nil, resolved)
+          }
+          placement.app = resolved
+          // Also one that runs: without a window it is asked to open one.
+          if !activeGranted.contains(resolved), !appsToApprove.contains(resolved) {
+            appsToApprove.append(resolved)
+          }
+        }
+        resolvedPlacements.append(placement)
+      }
+      return (.arrange(.these(resolvedPlacements)), appsToApprove, nil, nil)
+    }
+    func isEarlySafe(
+      _ item: AgentPlan.Item, on now: ScreenState, seen: ScreenState, policyWords: String
+    ) -> AgentStep? {
+      guard case .now(let step) = item else { return nil }
+      guard !actionsHeld, !isPaused, !isHearing, !isGuiding else { return nil }
+      var candidate = step
+      switch step {
+      case .draw:
+        break
+      case .arrange:
+        let check = resolveArrangeStep(step)
+        guard check.unresolved == nil, check.blocked == nil else { return nil }
+        var currentRules = rules
+        currentRules.standing.formUnion(taskApprovals)
+        if !check.appsToApprove.isEmpty && (currentRules.everyday || isForeign) {
+          return nil
+        }
+        candidate = check.step
+      case .open(let name):
+        guard let resolved = world.resolveApp(name), !AgentPolicy.isBlocked(app: resolved) else {
+          return nil
+        }
+        var currentRules = rules
+        currentRules.standing.formUnion(taskApprovals)
+        if currentRules.everyday && !activeGranted.contains(resolved) { return nil }
+        candidate = .open(resolved)
+      case .url:
+        if isForeign && !mayBrowse { return nil }
+      case .click(let id):
+        guard !needsFreshObserveAfterScreenless, seen.app != ScreenState.noApp,
+          now.hasSameControls(as: seen), let control = now.control(id)
+        else { return nil }
+        guard !AgentPolicy.isRisky(control.label) else { return nil }
+        // Strict choice without dialog/sheet metadata: only navigating/selecting controls run early.
+        switch control.kind {
+        case .tab, .link, .item, .field, .area: break
+        case .button, .checkbox, .radio, .menu: return nil
+        }
+      case .type(let id, _, let submit):
+        guard !submit, !needsFreshObserveAfterScreenless, seen.app != ScreenState.noApp,
+          now.hasSameControls(as: seen), now.control(id) != nil
+        else { return nil }
+      case .scroll, .find:
+        guard !needsFreshObserveAfterScreenless, seen.app != ScreenState.noApp,
+          now.hasSameControls(as: seen)
+        else { return nil }
+      default:
+        return nil
+      }
+      guard !candidate.isOneShotSideEffect(on: now, afterTyping: false) else { return nil }
+      var currentRules = rules
+      currentRules.standing.formUnion(taskApprovals)
+      let judged = candidate.judged(on: now)
+      guard AgentPolicy.serious(
+        judged.0, on: judged.1, goal: policyWords,
+        elsewhere: elsewhere(judged.1), carried: carried[judged.1.place] ?? 0) == nil
+      else { return nil }
+      guard case .allow = AgentPolicy.decide(
+        judged.0, on: judged.1, goal: policyWords, granted: activeGranted,
+        known: activeSites + shownSites, approvals: currentRules,
+        elsewhere: elsewhere(judged.1), carried: carried[judged.1.place] ?? 0,
+        said: isChainPart ? [goal, self.goal] : [])
+      else { return nil }
+      return candidate
+    }
+    func drainStreamEvents(_ stream: inout ActiveStreamState, on now: ScreenState, policyWords: String) {
+      let (epoch, events) = stream.arbiter.sink.takeEvents()
+      stream.syncResetEpoch(epoch)
+      let revisionMatches = stream.goalRevision == goalRevision
+      let allowDrawStreaming = !actionDedup.hasCompletedDraw && revisionMatches
+      for tagged in events {
+        if let active = stream.activeAttemptID, active != tagged.attemptID { continue }
+        switch tagged.event {
+        case .unsure:
+          stream.earlyStopped = true
+        case .drawShape(let stepIndex, let drawingID, let shape):
+          let earlierAllRan = stream.queue.isEmpty && stream.executedIndices.count == stepIndex
+          guard world.streamsSketch, allowDrawStreaming, !stream.earlyStopped, earlierAllRan,
+            !stream.heldBackDrawSteps.contains(stepIndex),
+            isEarlySafe(.now(.draw([shape])), on: now, seen: stream.visible, policyWords: policyWords) != nil,
+            stream.arbiter.tryAct(attemptID: tagged.attemptID)
+          else {
+            stream.heldBackDrawSteps.insert(stepIndex)
+            continue
+          }
+          stream.activeAttemptID = tagged.attemptID
+          markFirstActionIfNeeded()
+          stream.drawings[stepIndex] = (drawingID, (stream.drawings[stepIndex]?.shapes ?? 0) + 1)
+          unfinishedDrawings.insert(drawingID)
+          world.addSketch([shape], to: drawingID)
+        case .step(let index, let item, let note):
+          if let note { stream.notes.append(note) }
+          stream.emittedSteps[index] = item
+          stream.queue.append(
+            QueuedStreamStep(attemptID: tagged.attemptID, index: index, item: item, note: note))
+        }
+      }
     }
     func hasPendingCorrection() -> Bool {
       needsImmediateReplan
@@ -2590,11 +3288,66 @@ private final class FirstTextStamp: Sendable {
             return false
           }
           try await Task.sleep(for: .milliseconds(60))
-          guard isCurrent(run) else { return false }
+          guard isCurrent(run) else {
+            world.setFinishCheck(nil)
+            return false
+          }
+          let goalForFinish = isGuiding ? "" : context.effectiveGoal
+          world.setFinishCheck { candidate in
+            PlanAhead.isReached(ending, from: before, to: candidate, goal: goalForFinish)
+          }
           screen = try await world.observe()
+          world.setFinishCheck(nil)
           guard isCurrent(run) else { return false }
           screenText = show(screen)
         }
+      }
+
+      func checkFinish(ending: PlannedFinish, before: ScreenState) async throws -> Bool {
+        if planOnlyScreenless {
+          guard queuedDirectives.isEmpty, plannedGoalRevision == goalRevision else {
+            nextRequestReason = .moreWords
+            return false
+          }
+          let outcomes = screenlessOutcomes
+          let expectedCount = executedScreenlessCount
+          let hasFailure = outcomes.contains { $0.didWork == false }
+          if hasFailure {
+            let hasSuccess = outcomes.contains { $0.didWork != false }
+            let allNotes = outcomes.compactMap(\.note).filter { !$0.isEmpty }
+            let message = allNotes.isEmpty ? "Could not finish the request." : allNotes.joined(separator: " ")
+            planOnlyScreenless = false
+            screenlessOutcomes = []
+            executedScreenlessCount = 0
+            if isChainPart {
+              partOutcome = hasSuccess ? .unsure(message) : .failed(message)
+            } else {
+              state = .stopped(message)
+            }
+            return true
+          }
+          guard !outcomes.isEmpty, outcomes.count == expectedCount else {
+            planOnlyScreenless = false
+            screenlessOutcomes = []
+            executedScreenlessCount = 0
+            nextRequestReason = .finishNotSeen
+            return false
+          }
+          planOnlyScreenless = false
+          screenlessOutcomes = []
+          executedScreenlessCount = 0
+          lastSideEffectUnverified = false
+          if isChainPart, run == runID { activePartSideEffectUnverified = false }
+          finishPart(ending.say)
+          return true
+        }
+        if try await isReached(ending, from: before) {
+          lastSideEffectUnverified = false
+          if isChainPart, run == runID { activePartSideEffectUnverified = false }
+          finishPart(ending.say)
+          return true
+        }
+        return false
       }
 
       /// The next planned step as it is to run now; nil when the model has to look first.
@@ -2609,6 +3362,9 @@ private final class FirstTextStamp: Sendable {
           contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
           planned = []
           finish = nil
+          planOnlyScreenless = false
+          screenlessOutcomes = []
+          executedScreenlessCount = 0
           nextRequestReason = .plannedStepDropped(why)
           return nil
         }
@@ -2621,6 +3377,19 @@ private final class FirstTextStamp: Sendable {
             return .open(app)
           }
           return step
+        }
+        if needsFreshObserveAfterScreenless {
+          if case .now(let s) = next.item, s.actsOnScreen {
+            needsFreshObserveAfterScreenless = false
+            screen = try await world.observe()
+            guard isCurrent(run) else { throw CancellationError() }
+            screenText = show(screen)
+          } else if case .later = next.item {
+            needsFreshObserveAfterScreenless = false
+            screen = try await world.observe()
+            guard isCurrent(run) else { throw CancellationError() }
+            screenText = show(screen)
+          }
         }
         while true {
           let page = screen.app + "|" + screen.topic
@@ -2757,11 +3526,13 @@ private final class FirstTextStamp: Sendable {
         if isPaused {
           guard await waitIfPaused(run: run) else { return }
         }
-        if needsReobserve {
+        if needsReobserve || (needsFreshObserveAfterScreenless && activeStream == nil && planned.isEmpty) {
+          let wasPauseReobserve = needsReobserve
           needsReobserve = false
+          needsFreshObserveAfterScreenless = false
           let refreshed = try await world.observe()
           guard isCurrent(run) else { return }
-          if !planned.isEmpty, !refreshed.hasSameControls(as: screen) {
+          if wasPauseReobserve, !planned.isEmpty, !refreshed.hasSameControls(as: screen) {
             planned = []
             context.appendHistory("Dropped remaining planned steps because the screen changed while paused.")
           }
@@ -2774,8 +3545,12 @@ private final class FirstTextStamp: Sendable {
         _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
 
         var ready: AgentStep?
+        streamedDrawing = nil
+        var finalizedStream: ActiveStreamState?
+        var readyFromStreamMeta: (generation: UInt64, goalRevision: Int, batchIndex: Int)?
         if hasLeftGuide {
           hasLeftGuide = false
+          abortActiveStream()
           planned = []
           finish = nil
         }
@@ -2799,6 +3574,72 @@ private final class FirstTextStamp: Sendable {
         if !planned.isEmpty {
           guard let next = try await takePlanned(), !hasLeftGuide else { continue }
           ready = next
+        } else if var stream = activeStream {
+          // Drain streamed events and run safe steps as soon as their JSON closes.
+          while true {
+            guard isCurrent(run) else {
+              abortActiveStream()
+              return
+            }
+            if isStalePlanning(stream.generation) || isPaused || hasPendingCorrection()
+              || stream.arbiter.sink.isAborted
+            {
+              activeStream = stream
+              abortActiveStream()
+              break
+            }
+            drainStreamEvents(&stream, on: screen, policyWords: policyWords)
+            stream.syncResetEpoch(stream.arbiter.sink.currentEpoch)
+            if !stream.arbiter.sink.isDone, !stream.arbiter.sink.isAborted,
+              !stream.earlyStopped, !stream.queue.isEmpty,
+              stream.goalRevision == goalRevision,
+              !actionsHeld, !isPaused, !isHearing, !isGuiding, !isStalePlanning(stream.generation)
+            {
+              let next = stream.queue[0]
+              // Only half of it was drawn while it came in: the whole reply settles that.
+              let isHalfDrawn = stream.heldBackDrawSteps.contains(next.index) && stream.drawings[next.index] != nil
+              if !isHalfDrawn, let safeStep = isEarlySafe(next.item, on: screen, seen: stream.visible, policyWords: policyWords) {
+                stream.queue.removeFirst()
+                guard stream.arbiter.tryAct(attemptID: next.attemptID) else {
+                  stream.syncResetEpoch(stream.arbiter.sink.currentEpoch)
+                  activeStream = stream
+                  continue
+                }
+                stream.activeAttemptID = next.attemptID
+                stream.executedIndices.append(next.index)
+                if safeStep.isScreenless && stream.executedIndices.count == 1 {
+                  planOnlyScreenless = true
+                  screenlessOutcomes = []
+                  executedScreenlessCount = 0
+                } else if !safeStep.isScreenless {
+                  planOnlyScreenless = false
+                }
+                streamedDrawing = stream.drawings[next.index]?.id
+                ready = safeStep
+                readyFromStreamMeta = (stream.generation, stream.goalRevision, next.index)
+                plannedOn = stream.visible
+                activeStream = stream
+                break
+              } else {
+                stream.earlyStopped = true
+              }
+            }
+            if stream.arbiter.sink.isDone {
+              activeStream = nil
+              finalizedStream = stream
+              break
+            }
+            if stream.arbiter.sink.isAborted {
+              activeStream = stream
+              abortActiveStream()
+              break
+            }
+            activeStream = stream
+            await stream.arbiter.sink.waitForActivity()
+          }
+          if ready == nil && finalizedStream == nil {
+            continue
+          }
         }
 
         // Nothing from an app the user has not allowed reaches the model, only its name.
@@ -2823,209 +3664,38 @@ private final class FirstTextStamp: Sendable {
         let currentBatchIndex: Int
         if let ready {
           step = ready
-          currentPlanGeneration = plannedGeneration
-          currentBatchIndex = plannedNextBatchIndex
-          plannedNextBatchIndex += 1
-        } else {
-          state = .thinking
-          if isShown { read[visible.place] = String(((read[visible.place] ?? "") + visible.allWords).suffix(60_000)) }
-          planGeneration &+= 1
-          let generation = planGeneration
+          if let meta = readyFromStreamMeta {
+            currentPlanGeneration = meta.generation
+            currentBatchIndex = meta.batchIndex
+            plannedGeneration = meta.generation
+            plannedGoalRevision = meta.goalRevision
+          } else {
+            currentPlanGeneration = plannedGeneration
+            currentBatchIndex = plannedNextBatchIndex
+            plannedNextBatchIndex += 1
+            streamedDrawing = carriedDrawings.removeValue(forKey: currentBatchIndex)
+          }
+        } else if let stream = finalizedStream {
+          let generation = stream.generation
           currentPlanGeneration = generation
           currentBatchIndex = 0
+          let planOutcome = await stream.task.value
+          if activeAttempt?.sendFlag === stream.sendFlag { activeAttempt = nil }
+          let sentPicture = stream.sendFlag.imageActuallySent ?? stream.sentPictureFallback
+          guard isCurrent(run) else { return }
+          let thinkElapsed = seconds(since: stream.began)
+          let planElapsed = seconds(since: stream.planningBegan)
+          thinkTime += thinkElapsed
+          planningTime += planElapsed
+          let requestReason = stream.requestReason
+          let pictureWaitSeconds = stream.pictureWaitSeconds
+          let firstTextStamp = stream.firstTextStamp
+          let sendFlag = stream.sendFlag
+          let hadExecuted = !stream.executedIndices.isEmpty
           do {
-            began = clock.now
-            var recordedThink = false
-            defer {
-              if !recordedThink, isCurrent(run) {
-                thinkTime += seconds(since: began)
-              }
-            }
-            let brain = isStuck || failures > 0 ? brain.thinkingHarder() : brain
-            let requestReason = nextRequestReason
-            var pictureWaitSeconds: Double?
-            var visualNote: String?
-            var authorizedFrame: AuthorizedVisualFrame?
-            // Deterministic launch-only goals need no pixels (and must not trigger Live prompts).
-            // Nor does anything that might ask, while the user is still speaking.
-            if isShown, !isHearing, let hook = captureHook, shouldPrepareVisualContext() {
-              let selection = (brain as? any VisualAgentBrain)?.selection
-              let visualBegan = clock.now
-              let outcome = await prepareVisualContext(
-                hook: hook,
-                screen: visible,
-                goal: context.effectiveGoal,
-                taskID: taskID,
-                selection: selection,
-                allowedApps: activeGranted,
-                run: run
-              )
-              pictureWaitSeconds = seconds(since: visualBegan)
-              guard isCurrent(run) else { return }
-              switch outcome {
-              case .none:
-                if isStalePlanning(generation) {
-                  discardStalePlanning()
-                  continue
-                }
-              case .attached(let frame, let note):
-                if isStalePlanning(generation) {
-                  discardStalePlanning()
-                  continue
-                }
-                authorizedFrame = frame
-                visualNote = note
-              case .noteOnly(let note):
-                if isStalePlanning(generation) {
-                  discardStalePlanning()
-                  continue
-                }
-                visualNote = note
-              case .askUser(let question):
-                if isStalePlanning(generation) {
-                  discardStalePlanning()
-                  continue
-                }
-                // Never block the task waiting for a picture answer; keep going with words.
-                if !visualGuidancePrompted {
-                  visualGuidancePrompted = true
-                  visualNote = question
-                } else {
-                  visualNote = "Continuing with Accessibility only."
-                }
-              }
-            }
-            // Apply any pure additions that arrived during visual preparation so this prompt
-            // includes them. A correction invalidates this generation and is drained on replan.
-            _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
-            if isStalePlanning(generation) {
-              discardStalePlanning()
-              continue
-            }
-            if let pointed, isShown, thingGoal != context.effectiveGoal, Pointed.isMeant(by: context.effectiveGoal) {
-              thingGoal = context.effectiveGoal
-              // Read when the word was said, so this is mostly there already.
-              func mayRead(_ app: String) -> Bool {
-                !AgentPolicy.isBlocked(app: app) && (!rules.everyday || activeGranted.contains(app))
-              }
-              if let it = await pointed(), mayRead(it.app) {
-                thing = it.selectedIn.isEmpty || mayRead(it.selectedIn) ? it : it.withoutSelection()
-              }
-              guard isCurrent(run) else { return }
-              if isStalePlanning(generation) {
-                discardStalePlanning()
-                continue
-              }
-            }
-            let goalRevisionAtPrompt = goalRevision
-            let hearingNote =
-              isHearing
-              ? "The user is still speaking, so GOAL may go on. Give every step you can foresee of what it says so far."
-              : nil
-            let basePromptUser = context.buildUserPrompt(
-              screen: visible,
-              renderedScreen: text,
-              sites: activeSites,
-              pointed: thing?.rendered(on: visible),
-              transientObservationNote: [visualNote, hearingNote].compactMap { $0 }.joined(separator: " ")
-            )
-            let resultsBlock = ChainResultsBlock.render(
-              results: activePartResults, early: earlyLookupResults)
-            let promptUser = resultsBlock.map { basePromptUser + "\n\n" + $0 } ?? basePromptUser
-            contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-            let appliedDirectiveRevisionAtPrompt = directives.last?.revision ?? 0
-            let planningBegan = clock.now
-            let firstTextStamp = FirstTextStamp(clock: clock, start: planningBegan)
-            let sendFlag = RequestSendFlag()
-            var candidatePicture = false
-            let planOutcome: PlanOutcome
-            if let candidateFrame = authorizedFrame,
-              let visualBrain = brain as? any VisualAgentBrain
-            {
-              let stillAllowed = isCurrent(run)
-                && (captureHook?.confirmUploadStillAllowed(
-                  frame: candidateFrame,
-                  screen: visible,
-                  taskID: taskID,
-                  selection: visualBrain.selection,
-                  allowedApps: activeGranted
-                ) ?? true)
-              guard isCurrent(run) else { return }
-              if stillAllowed {
-                let imageGuard = captureHook?.imageSendGuard(
-                  frame: candidateFrame,
-                  screen: visible,
-                  taskID: taskID,
-                  selection: visualBrain.selection,
-                  allowedApps: activeGranted
-                )
-                candidatePicture = true
-                activeAttempt = ActiveAttempt(
-                  runID: run, sendFlag: sendFlag, reason: requestReason,
-                  hadPictureFallback: true, pictureWait: pictureWaitSeconds,
-                  firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
-                planOutcome = await executeBrainCall(
-                  run: run,
-                  generation: generation,
-                  brain: visualBrain,
-                  visualFrame: candidateFrame,
-                  canSendImage: imageGuard,
-                  system: AgentPrompt.system,
-                  user: promptUser,
-                  firstTextStamp: firstTextStamp,
-                  sendFlag: sendFlag
-                )
-              } else {
-                let baseFallbackUser = context.buildUserPrompt(
-                  screen: visible,
-                  renderedScreen: text,
-                  sites: activeSites,
-                  pointed: thing?.rendered(on: visible),
-                  transientObservationNote:
-                    "Visual upload cancelled or revoked before sending; continuing with Accessibility only."
-                )
-                let fallbackUser = resultsBlock.map { baseFallbackUser + "\n\n" + $0 } ?? baseFallbackUser
-                contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-                activeAttempt = ActiveAttempt(
-                  runID: run, sendFlag: sendFlag, reason: requestReason,
-                  hadPictureFallback: false, pictureWait: pictureWaitSeconds,
-                  firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
-                planOutcome = await executeBrainCall(
-                  run: run,
-                  generation: generation,
-                  brain: brain,
-                  visualFrame: nil,
-                  system: AgentPrompt.system,
-                  user: fallbackUser,
-                  firstTextStamp: firstTextStamp,
-                  sendFlag: sendFlag
-                )
-              }
-            } else {
-              activeAttempt = ActiveAttempt(
-                runID: run, sendFlag: sendFlag, reason: requestReason,
-                hadPictureFallback: false, pictureWait: pictureWaitSeconds,
-                firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
-              planOutcome = await executeBrainCall(
-                run: run,
-                generation: generation,
-                brain: brain,
-                visualFrame: nil,
-                system: AgentPrompt.system,
-                user: promptUser,
-                firstTextStamp: firstTextStamp,
-                sendFlag: sendFlag
-              )
-            }
-            if activeAttempt?.sendFlag === sendFlag { activeAttempt = nil }
-            let sentPicture = sendFlag.imageActuallySent ?? candidatePicture
-            guard isCurrent(run) else { return }
-            let thinkElapsed = seconds(since: began)
-            let planElapsed = seconds(since: planningBegan)
-            thinkTime += thinkElapsed
-            planningTime += planElapsed
-            recordedThink = true
-
+            // Whatever goes wrong with the reply, only a readable one keeps what it began to draw.
+            var keepsDrawings = false
+            defer { if !keepsDrawings { removeUnfinishedDrawings(of: stream) } }
             let used: Int
             let parsedReply: AgentPlan
             switch planOutcome {
@@ -3036,7 +3706,7 @@ private final class FirstTextStamp: Sendable {
                   hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
                   firstText: firstTextStamp.value, total: planElapsed, tokens: 0)
               }
-              timings.append(String(format: "model %.1f (interrupted)", seconds(since: began)))
+              timings.append(String(format: "model %.1f (interrupted)", thinkElapsed))
               continue
             case .failed(let error):
               if sendFlag.didSend {
@@ -3055,11 +3725,29 @@ private final class FirstTextStamp: Sendable {
                 continue
               }
               if error is CancellationError {
-                timings.append(String(format: "model %.1f (cancelled)", seconds(since: began)))
+                timings.append(String(format: "model %.1f (cancelled)", thinkElapsed))
                 continue
               }
-              if let limit = error as? SpendingLimitReached, let goOnToday {
-                // Nothing was sent, so the task goes on where it is.
+              if !hadExecuted, case CatalogError.rateLimited(let provider, let retryAfter, _) = error,
+                rateLimitWaits < 2
+              {
+                rateLimitWaits += 1
+                let waitSeconds = min(max(retryAfter ?? 5, 0), ProviderHTTPErrorClassifier.maxShortRateLimitWait)
+                statusNote = "\(provider.shortName) is busy, going on in a moment"
+                notifySessionChange()
+                defer {
+                  if statusNote != nil {
+                    statusNote = nil
+                    notifySessionChange()
+                  }
+                }
+                if waitSeconds > 0 {
+                  try await Task.sleep(for: .milliseconds(Int((waitSeconds * 1000).rounded())))
+                }
+                guard isCurrent(run) else { return }
+                continue
+              }
+              if !hadExecuted, let limit = error as? SpendingLimitReached, let goOnToday {
                 let response = await confirm(
                   "Go on for another \(Spending.money(Spending.shared.nextPart)) today",
                   "You have used \(Spending.money(limit.spent)) today. Your limit is \(Spending.money(limit.limit)).")
@@ -3075,9 +3763,21 @@ private final class FirstTextStamp: Sendable {
                 state = .thinking
                 continue
               }
+              if hadExecuted {
+                context.appendHistory("The reply ended before finishing; earlier steps already ran. Check the screen and never repeat them.")
+                contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+                planned = []
+                finish = nil
+                planOnlyScreenless = false
+                nextRequestReason = .invalidReply
+                failures += 1
+                guard failures < Self.maxFailures else { throw error }
+                continue
+              }
               throw error
             case .replied(let replyRaw, let replyTokens):
-              timings.append(String(format: "model %.1f", seconds(since: began)))
+              rateLimitWaits = 0
+              timings.append(String(format: "model %.1f", thinkElapsed))
               guard !isStalePlanning(generation) else {
                 recordRequest(
                   sendFlag: sendFlag, reason: requestReason, ending: .stale,
@@ -3087,11 +3787,9 @@ private final class FirstTextStamp: Sendable {
                 discardStalePlanning()
                 continue
               }
-              // Pure additions received while inference was in flight are applied without
-              // cancelling or restarting it. Valid non-terminal action plans stay usable.
               _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
               let hasNewAdditions =
-                (directives.last?.revision ?? 0) > appliedDirectiveRevisionAtPrompt
+                (directives.last?.revision ?? 0) > stream.appliedDirectiveRevision
               let replyParsed: AgentPlan
               do {
                 replyParsed = try AgentPrompt.parsePlan(replyRaw)
@@ -3101,12 +3799,22 @@ private final class FirstTextStamp: Sendable {
                   hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
                   firstText: firstTextStamp.value, total: planElapsed, tokens: replyTokens)
                 tokens += replyTokens
+                if hadExecuted {
+                  context.appendHistory("The rest of the reply was invalid; earlier steps already ran. Check the screen and never repeat them.")
+                  contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+                  planned = []
+                  finish = nil
+                  planOnlyScreenless = false
+                  nextRequestReason = .invalidReply
+                  failures += 1
+                  guard failures < Self.maxFailures else { throw error }
+                  continue
+                }
                 throw error
               }
-              if hasNewAdditions, replyParsed.items.count == 1,
+              if !hadExecuted, hasNewAdditions, replyParsed.items.count == 1,
                 case .now(.answer) = replyParsed.items[0]
               {
-                // The terminal answer predates the new clause; replan so it can be reflected.
                 recordRequest(
                   sendFlag: sendFlag, reason: requestReason, ending: .stale,
                   hadPicture: sentPicture, pictureWait: pictureWaitSeconds,
@@ -3126,13 +3834,91 @@ private final class FirstTextStamp: Sendable {
             tokens += used
             if let note = parsedReply.note { context.appendNote("NOTE: " + note) }
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
-            planned = parsedReply.items.map { PlannedStep(item: $0, shown: visible) }
+
+            // Reconcile any steps that already ran from the live stream against the complete valid plan.
+            if hadExecuted || !stream.drawings.isEmpty {
+              var disagrees = false
+              for idx in stream.executedIndices {
+                guard idx < parsedReply.items.count,
+                  let emitted = stream.emittedSteps[idx],
+                  parsedReply.items[idx] == emitted
+                else {
+                  disagrees = true
+                  break
+                }
+              }
+              if disagrees {
+                context.appendHistory("The finished reply disagreed with earlier steps that already ran. Check the screen and do not repeat them.")
+                contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+                planned = []
+                finish = nil
+                planOnlyScreenless = false
+                nextRequestReason = .invalidReply
+                failures += 1
+                guard failures < Self.maxFailures else { throw Problem("The task did not get any further.") }
+                continue
+              }
+              // What is drawn already has to be all of what the step says. Else it is drawn again as a whole.
+              var drawings: [Int: String] = [:]
+              for (index, drawing) in stream.drawings where !stream.executedIndices.contains(index) {
+                if index < parsedReply.items.count, case .now(.draw(let shapes, _)) = parsedReply.items[index],
+                  shapes.count == drawing.shapes
+                {
+                  drawings[index] = drawing.id
+                } else {
+                  removeDrawing(drawing.id)
+                }
+              }
+              let executedSet = Set(stream.executedIndices)
+              let hasNewAdditions =
+                (directives.last?.revision ?? 0) > stream.appliedDirectiveRevision
+              var remaining = parsedReply.items.enumerated().compactMap { index, item -> PlannedStep? in
+                executedSet.contains(index) ? nil : PlannedStep(item: item, shown: stream.visible)
+              }
+              if hasNewAdditions {
+                // Never end the task with a pre-addition answer or finish after new user words.
+                if let last = remaining.last, case .now(.answer) = last.item {
+                  remaining.removeLast()
+                }
+              }
+              keepsDrawings = true
+              carriedDrawings = drawings
+              planned = remaining
+              plannedGeneration = generation
+              plannedGoalRevision = stream.goalRevision
+              plannedNextBatchIndex = stream.executedIndices.count
+              finish = hasNewAdditions ? nil : parsedReply.finish
+              planOnlyScreenless = parsedReply.items.allSatisfy {
+                if case .now(let s) = $0 { s.isScreenless } else { false }
+              }
+              plannedOn = stream.visible
+              if hasNewAdditions && planned.isEmpty {
+                context.appendHistory("Your words arrived while earlier steps ran; check before finishing.")
+                contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+                nextRequestReason = .moreWords
+                planOnlyScreenless = false
+                continue
+              }
+              if planned.isEmpty, let ending = finish, let before = plannedOn {
+                finish = nil
+                if try await checkFinish(ending: ending, before: before) { return }
+                guard isCurrent(run) else { return }
+              }
+              continue
+            }
+
+            planned = parsedReply.items.map { PlannedStep(item: $0, shown: stream.visible) }
             plannedGeneration = generation
-            plannedGoalRevision = goalRevisionAtPrompt
+            plannedGoalRevision = stream.goalRevision
             plannedNextBatchIndex = 1
             finish = parsedReply.finish
-            plannedOn = visible
-            pages = [visible.app + "|" + visible.topic]
+            planOnlyScreenless = parsedReply.items.allSatisfy {
+              if case .now(let s) = $0 { s.isScreenless } else { false }
+            }
+            screenlessOutcomes = []
+            executedScreenlessCount = 0
+            plannedOn = stream.visible
+            pages = [stream.visible.app + "|" + stream.visible.topic]
             var first: AgentStep?
             if case .now(let step) = parsedReply.items[0] {
               planned.removeFirst()
@@ -3147,7 +3933,6 @@ private final class FirstTextStamp: Sendable {
             }
             if case .open(let name) = candidate {
               guard let app = world.resolveApp(name) else {
-                // Heard wrong, or called something else on this Mac. The names settle it.
                 let names = world.installedApps().filter { !AgentPolicy.isBlocked(app: $0) }
                 context.appendNote(
                   "INSTALLED APPS: " + names.prefix(200).map { ScreenState.clean($0, 40) }.joined(separator: ", "),
@@ -3160,9 +3945,9 @@ private final class FirstTextStamp: Sendable {
             step = candidate
           } catch let problem as Problem {
             guard isCurrent(run) else { return }
-            // What was to follow was meant for after this step.
             planned = []
             finish = nil
+            planOnlyScreenless = false
             if isStalePlanning(generation) {
               if hasPendingCorrection() { nextRequestReason = .correction }
               continue
@@ -3174,6 +3959,205 @@ private final class FirstTextStamp: Sendable {
             contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
             continue
           }
+        } else {
+          state = .thinking
+          if isShown { read[visible.place] = String(((read[visible.place] ?? "") + visible.allWords).suffix(60_000)) }
+          planGeneration &+= 1
+          let generation = planGeneration
+          currentPlanGeneration = generation
+          currentBatchIndex = 0
+          began = clock.now
+          let brain = isStuck || failures > 0 ? brain.thinkingHarder() : brain
+          let requestReason = nextRequestReason
+          var pictureWaitSeconds: Double?
+          var visualNote: String?
+          var authorizedFrame: AuthorizedVisualFrame?
+          if isShown, !isHearing, let hook = captureHook, shouldPrepareVisualContext() {
+            let selection = (brain as? any VisualAgentBrain)?.selection
+            let visualBegan = clock.now
+            let outcome = await prepareVisualContext(
+              hook: hook,
+              screen: visible,
+              goal: context.effectiveGoal,
+              taskID: taskID,
+              selection: selection,
+              allowedApps: activeGranted,
+              run: run
+            )
+            pictureWaitSeconds = seconds(since: visualBegan)
+            guard isCurrent(run) else { return }
+            switch outcome {
+            case .none:
+              if isStalePlanning(generation) {
+                thinkTime += seconds(since: began)
+                discardStalePlanning()
+                continue
+              }
+            case .attached(let frame, let note):
+              if isStalePlanning(generation) {
+                thinkTime += seconds(since: began)
+                discardStalePlanning()
+                continue
+              }
+              authorizedFrame = frame
+              visualNote = note
+            case .noteOnly(let note):
+              if isStalePlanning(generation) {
+                thinkTime += seconds(since: began)
+                discardStalePlanning()
+                continue
+              }
+              visualNote = note
+            case .askUser(let question):
+              if isStalePlanning(generation) {
+                thinkTime += seconds(since: began)
+                discardStalePlanning()
+                continue
+              }
+              if !visualGuidancePrompted {
+                visualGuidancePrompted = true
+                visualNote = question
+              } else {
+                visualNote = "Continuing with Accessibility only."
+              }
+            }
+          }
+          _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)
+          if isStalePlanning(generation) {
+            thinkTime += seconds(since: began)
+            discardStalePlanning()
+            continue
+          }
+          if let pointed, isShown, thingGoal != context.effectiveGoal, Pointed.isMeant(by: context.effectiveGoal) {
+            thingGoal = context.effectiveGoal
+            func mayRead(_ app: String) -> Bool {
+              !AgentPolicy.isBlocked(app: app) && (!rules.everyday || activeGranted.contains(app))
+            }
+            if let it = await pointed(), mayRead(it.app) {
+              thing = it.selectedIn.isEmpty || mayRead(it.selectedIn) ? it : it.withoutSelection()
+            }
+            guard isCurrent(run) else { return }
+            if isStalePlanning(generation) {
+              thinkTime += seconds(since: began)
+              discardStalePlanning()
+              continue
+            }
+          }
+          let goalRevisionAtPrompt = goalRevision
+          let hearingNote =
+            isHearing
+            ? "The user is still speaking, so GOAL may go on. Give every step you can foresee of what it says so far."
+            : nil
+          let basePromptUser = context.buildUserPrompt(
+            screen: visible,
+            renderedScreen: text,
+            sites: activeSites,
+            pointed: thing?.rendered(on: visible),
+            transientObservationNote: [visualNote, hearingNote].compactMap { $0 }.joined(separator: " "),
+            canvas: world.canvas
+          )
+          let resultsBlock = ChainResultsBlock.render(
+            results: activePartResults, early: earlyLookupResults)
+          let promptUser = resultsBlock.map { basePromptUser + "\n\n" + $0 } ?? basePromptUser
+          contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+          let appliedDirectiveRevisionAtPrompt = directives.last?.revision ?? 0
+          let planningBegan = clock.now
+          let firstTextStamp = FirstTextStamp(clock: clock, start: planningBegan)
+          let sendFlag = RequestSendFlag()
+          for drawing in unfinishedDrawings { removeDrawing(drawing) }
+          carriedDrawings = [:]
+          let sink = StreamingReplyBuffer()
+          let arbiter = StreamArbiter(sink: sink)
+          var candidatePicture = false
+          let requestTask: Task<PlanOutcome, Never>
+          if let candidateFrame = authorizedFrame,
+            let visualBrain = brain as? any VisualAgentBrain
+          {
+            let stillAllowed = isCurrent(run)
+              && (captureHook?.confirmUploadStillAllowed(
+                frame: candidateFrame,
+                screen: visible,
+                taskID: taskID,
+                selection: visualBrain.selection,
+                allowedApps: activeGranted
+              ) ?? true)
+            guard isCurrent(run) else { return }
+            if stillAllowed {
+              let imageGuard = captureHook?.imageSendGuard(
+                frame: candidateFrame,
+                screen: visible,
+                taskID: taskID,
+                selection: visualBrain.selection,
+                allowedApps: activeGranted
+              )
+              candidatePicture = true
+              activeAttempt = ActiveAttempt(
+                runID: run, sendFlag: sendFlag, reason: requestReason,
+                hadPictureFallback: true, pictureWait: pictureWaitSeconds,
+                firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
+              requestTask = Task { [weak self] in
+                guard let self else { return .interrupted }
+                return await self.executeBrainCall(
+                  run: run, generation: generation, brain: visualBrain,
+                  visualFrame: candidateFrame, canSendImage: imageGuard,
+                  system: AgentPrompt.system, user: promptUser,
+                  firstTextStamp: firstTextStamp, sendFlag: sendFlag, arbiter: arbiter)
+              }
+            } else {
+              let baseFallbackUser = context.buildUserPrompt(
+                screen: visible,
+                renderedScreen: text,
+                sites: activeSites,
+                pointed: thing?.rendered(on: visible),
+                transientObservationNote:
+                  "Visual upload cancelled or revoked before sending; continuing with Accessibility only.",
+                canvas: world.canvas
+              )
+              let fallbackUser = resultsBlock.map { baseFallbackUser + "\n\n" + $0 } ?? baseFallbackUser
+              contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+              activeAttempt = ActiveAttempt(
+                runID: run, sendFlag: sendFlag, reason: requestReason,
+                hadPictureFallback: false, pictureWait: pictureWaitSeconds,
+                firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
+              requestTask = Task { [weak self] in
+                guard let self else { return .interrupted }
+                return await self.executeBrainCall(
+                  run: run, generation: generation, brain: brain,
+                  visualFrame: nil, system: AgentPrompt.system, user: fallbackUser,
+                  firstTextStamp: firstTextStamp, sendFlag: sendFlag, arbiter: arbiter)
+              }
+            }
+          } else {
+            activeAttempt = ActiveAttempt(
+              runID: run, sendFlag: sendFlag, reason: requestReason,
+              hadPictureFallback: false, pictureWait: pictureWaitSeconds,
+              firstTextStamp: firstTextStamp, clock: clock, start: planningBegan)
+            requestTask = Task { [weak self] in
+              guard let self else { return .interrupted }
+              return await self.executeBrainCall(
+                run: run, generation: generation, brain: brain,
+                visualFrame: nil, system: AgentPrompt.system, user: promptUser,
+                firstTextStamp: firstTextStamp, sendFlag: sendFlag, arbiter: arbiter)
+            }
+          }
+          activeStream = ActiveStreamState(
+            generation: generation,
+            goalRevision: goalRevisionAtPrompt,
+            visible: visible,
+            renderedScreen: text,
+            appliedDirectiveRevision: appliedDirectiveRevisionAtPrompt,
+            requestReason: requestReason,
+            sendFlag: sendFlag,
+            sentPictureFallback: candidatePicture,
+            pictureWaitSeconds: pictureWaitSeconds,
+            firstTextStamp: firstTextStamp,
+            began: began,
+            planningBegan: planningBegan,
+            arbiter: arbiter,
+            task: requestTask
+          )
+          // Loop back immediately to consume streamed events through the single acting path.
+          continue
         }
 
         // A command is judged by the name it has in the menu, not by the part of it that was given.
@@ -3335,6 +4319,40 @@ private final class FirstTextStamp: Sendable {
           return
         }
 
+        // If we started without reading the screen (screenless goal) and the plan now acts on it, read first.
+        if step.actsOnScreen, screen.app == ScreenState.noApp {
+          screen = try await world.observe()
+          guard isCurrent(run) else { return }
+          screenText = show(screen)
+        }
+
+        // Resolve app names for `.arrange` before policy and approval so launching a closed app needs
+        // the exact same approval as `.open`.
+        var arrangeAppsToApprove: [String] = []
+        if case .arrange(.these) = step {
+          let checked = resolveArrangeStep(step)
+          if let missing = checked.unresolved {
+            failures += 1
+            guard failures < Self.maxFailures else {
+              throw Problem("No installed app is called \"\(ScreenState.clean(missing, 60))\".")
+            }
+            context.appendHistory("Refused: no installed app is called \"\(ScreenState.clean(missing, 60))\".")
+            contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+            planned = []
+            continue
+          }
+          if let blocked = checked.blocked {
+            failures += 1
+            guard failures < Self.maxFailures else { throw Problem("\(blocked) is off limits to the agent.") }
+            context.appendHistory("Refused: \(blocked) is off limits to the agent.")
+            contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
+            planned = []
+            continue
+          }
+          step = checked.step
+          arrangeAppsToApprove = checked.appsToApprove
+        }
+
         // Words and controls are checked against what the model was shown.
         let summary = step.summary(on: visible)
         if isGuiding, step.usesApp {
@@ -3478,17 +4496,22 @@ private final class FirstTextStamp: Sendable {
           case .search, .url: isForeign && !mayBrowse
           default: false
         }
-        var newApp: String?
-        if case .open(let app) = step, !activeGranted.contains(app) { newApp = app }
-        if newApp != nil || opensBrowser {
+        var newApps: [String] = []
+        if case .open(let app) = step, !activeGranted.contains(app) {
+          newApps = [app]
+        } else if !arrangeAppsToApprove.isEmpty {
+          newApps = arrangeAppsToApprove
+        }
+        if !newApps.isEmpty || opensBrowser {
           var approved = !approvals.everyday && !isForeign
           if !approved {
             requiredConfirmation = true
+            let appList = newApps.isEmpty ? "your browser" : newApps.joined(separator: ", ")
             let response = await confirm(
               summary,
               isForeign
-                ? "Lets \(foreignName) read \(newApp ?? "your browser") and act in it until it is done."
-                : "Lets Windwake read \(newApp ?? "it") and act in it for this task. Its visible text (and optional captured images only if you enable visual capture and approve upload) goes to your AI provider.")
+                ? "Lets \(foreignName) read \(appList) and act in it until it is done."
+                : "Lets Windwake read \(appList) and act in it for this task. Its visible text (and optional captured images only if you enable visual capture and approve upload) goes to your AI provider.")
             guard isCurrent(run) else { return }
             switch response {
             case .cancelled:
@@ -3526,7 +4549,11 @@ private final class FirstTextStamp: Sendable {
             }
             continue
           }
-          if let newApp { activeGranted.insert(newApp) } else { mayBrowse = true }
+          if !newApps.isEmpty {
+            activeGranted.formUnion(newApps)
+          } else {
+            mayBrowse = true
+          }
           notifySessionChange()
         }
 
@@ -3573,6 +4600,11 @@ private final class FirstTextStamp: Sendable {
           if case .find(let text) = actual {
             lookedFor = text
             outcome = try await look(for: text)
+          } else if case .draw(_, let clears) = actual, let drawing = streamedDrawing {
+            if clears { world.clearSketch(except: drawing) }
+            let result = await world.finishSketch(drawing)
+            if result.isDone { unfinishedDrawings.remove(drawing) }
+            outcome = StepOutcome(moved: nil, note: result.text, didWork: result.isDone)
           } else {
             try await world.perform(actual, on: screen)
             if case .url(let address) = actual { openedAddresses.append(address) }
@@ -3607,10 +4639,50 @@ private final class FirstTextStamp: Sendable {
           planGeneration &+= 1
         }
         let lookBegan = clock.now
-        // Looking for something has just read it.
-        let fresh = isPaused || needsReobserve || wasTakenOver || problem != nil ? nil : lookedAt
+        // Looking for something has just read it. A finished screenless plan uses its result as proof.
+        let skipObserve = step.isScreenless && (
+          activeStream != nil
+          || (planned.isEmpty && finish != nil && planOnlyScreenless)
+          || (!planned.isEmpty && planned.allSatisfy {
+            if case .now(let s) = $0.item { s.isScreenless } else { false }
+          })
+        )
+        let fresh = isPaused || needsReobserve || wasTakenOver || problem != nil ? nil : (skipObserve ? screen : lookedAt)
         lookedAt = nil
-        let next = if let fresh { fresh } else { try await world.observe() }
+        if skipObserve, case .arrange = step {
+          needsFreshObserveAfterScreenless = true
+        }
+        let next: ScreenState
+        if let fresh {
+          next = fresh
+        } else {
+          let nextPlannedItem: PlannedStep? = {
+            if let first = planned.first { return first }
+            if let stream = activeStream, !stream.earlyStopped, let first = stream.queue.first {
+              return PlannedStep(item: first.item, shown: stream.visible)
+            }
+            return nil
+          }()
+          if let nextPlannedItem {
+            world.setNextIsPlanned(true)
+            let teaching = isRepeating
+            world.setPlannedTargetCheck { candidate in
+              guard case .step(let resolved) = PlanAhead.resolve(nextPlannedItem, on: candidate, isTaught: teaching) else {
+                return nil
+              }
+              if let id = resolved.target { return id }
+              if case .clickText(let text) = resolved { return candidate.line(named: text) }
+              return nil
+            }
+          } else {
+            world.setNextIsPlanned(false)
+            world.setPlannedTargetCheck(nil)
+          }
+          next = try await world.observe()
+          world.setNextIsPlanned(false)
+          world.setPlannedTargetCheck(nil)
+          needsFreshObserveAfterScreenless = false
+        }
         guard isCurrent(run) else { return }
         let looked = seconds(since: lookBegan)
         timings.append(String(format: "act %.1f look %.1f", acted, looked))
@@ -3656,7 +4728,7 @@ private final class FirstTextStamp: Sendable {
           context.appendHistory("FAILED: \(summary). \(problem)")
           guard failures < Self.maxFailures else { throw Problem(problem) }
         } else {
-          if let effectFingerprint {
+          if let effectFingerprint, (!step.isRecordedOnce || outcome?.didWork != false) {
             actionDedup.recordCompleted(fingerprint: effectFingerprint)
           }
           if requiredConfirmation {
@@ -3679,14 +4751,18 @@ private final class FirstTextStamp: Sendable {
             if isChainPart, run == runID { activePartSideEffectUnverified = false }
           }
           log[position].outcome = .done
-          let isBack = changed && seen.contains(nextText)
+          let isBack = !step.isScreenless && changed && seen.contains(nextText)
           context.appendHistory(
             summary
               + (outcome?.note.map { " (\($0))" } ?? (changed ? "" : " (the screen did not change)"))
               + (isBack
                 ? " (back on a screen you already had: answer now with the closest you saw, or do something new)"
                 : ""))
-          seen.insert(nextText)
+          if !step.isScreenless { seen.insert(nextText) }
+          if step.isScreenless, planOnlyScreenless {
+            executedScreenlessCount += 1
+            screenlessOutcomes.append(outcome ?? StepOutcome(moved: nil, note: nil, didWork: true))
+          }
         }
         contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
         // Pure added clauses preserve valid planned progress; a correction, pause or failure drops the
@@ -3698,6 +4774,7 @@ private final class FirstTextStamp: Sendable {
         if problem != nil || stalePlan || isBaseless {
           planned = []
           finish = nil
+          if activeStream != nil { abortActiveStream() }
         }
         if problem != nil {
           nextRequestReason = .stepFailed
@@ -3715,14 +4792,9 @@ private final class FirstTextStamp: Sendable {
         }
         screen = next
         screenText = nextText
-        if planned.isEmpty, let ending = finish, let before = plannedOn {
+        if planned.isEmpty, activeStream == nil, let ending = finish, let before = plannedOn {
           finish = nil
-          if try await isReached(ending, from: before) {
-            lastSideEffectUnverified = false
-            if isChainPart, run == runID { activePartSideEffectUnverified = false }
-            finishPart(ending.say)
-            return
-          }
+          if try await checkFinish(ending: ending, before: before) { return }
           guard isCurrent(run) else { return }
         }
       }

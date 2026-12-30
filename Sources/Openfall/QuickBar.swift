@@ -30,6 +30,8 @@ import SwiftUI
   @ObservationIgnored var task: AgentLoop?
   /// Live observation status reported by `DesktopWorld.onStatus`.
   var observationStatus = ""
+  /// Temporary status note from `AgentLoop` (for example while waiting out a short HTTP 429).
+  var statusNote = ""
   /// Latest coherent session snapshot stored observably so overlay provider/paused phases render.
   private(set) var observedSessionSnapshot: AgentSessionSnapshot?
 
@@ -464,7 +466,7 @@ import SwiftUI
         taskCompleted: taskCompleted,
         taskCancelled: taskCancelled,
         failedCategory: failedCategory,
-        detail: observationStatus
+        detail: statusNote.isEmpty ? observationStatus : statusNote
       )
     )
   }
@@ -1040,6 +1042,8 @@ import SwiftUI
   }
 
   private var workingMessage: String {
+    if !statusNote.isEmpty { return statusNote }
+    if let note = task?.statusNote, !note.isEmpty { return note }
     if early != nil { return earlyNotice ?? "Working… I’m still listening." }
     return canSteer
       ? "Working… Type or speak to redirect, or Stop to halt."
@@ -1818,7 +1822,10 @@ import SwiftUI
     }
     if !state.isActive { forgetEarly() }
     // Words said for one thing never count for the next.
-    if !state.isActive { observationStatus = "" }
+    if !state.isActive {
+      observationStatus = ""
+      statusNote = ""
+    }
     if hasQuestion != hadQuestion || !state.isActive { mic.forget() }
     let ownsPrompt: Bool = {
       switch state {
@@ -2210,6 +2217,7 @@ import SwiftUI
     if canStartEarly {
       let isKnownRoute = BarRoute.route(
         words, installedApps: Array(Desktop.apps.keys), sites: sites()) != .agent
+        || screenOrder(for: words) != nil
       shouldStartEarly = !isKnownRoute
         && decideUtterance(
           words, utteranceID: id, isKnownCommand: false, checkGrammarOnFirst: true) == .accept
@@ -3695,7 +3703,7 @@ import SwiftUI
       message = reason
       mic.forget()
     case .preview, .draft:
-      if Self.requiresVoiceReview(words) {
+      if screenOrder(for: words) == nil && Self.requiresVoiceReview(words) {
         // Risky/uncertain final speech is reviewed with "Do it" / "Cancel" and never auto-started.
         holdForReview(words, note: "Check what I heard before running.")
         return
@@ -3741,7 +3749,9 @@ import SwiftUI
       message = state == .unfinished ? "Go on, I’m listening…" : ""
       if state != .unfinished {
         let routeMs = Self.durationMilliseconds(
-          EarlyRequest.delay(of: route(words), for: words, isPatient: isPatient))
+          screenOrder(for: words) != nil
+            ? (isPatient ? .milliseconds(1300) : .zero)
+            : EarlyRequest.delay(of: route(words), for: words, isPatient: isPatient))
         let delayMs = VoiceDispatchTiming.startDelayMs(
           routeDelayMs: routeMs,
           isComplete: state == .complete,
@@ -3888,6 +3898,11 @@ import SwiftUI
     let wasPaused = observedSessionSnapshot?.isPaused == true
     if observedSessionSnapshot != snapshot {
       observedSessionSnapshot = snapshot
+    }
+    let nextNote = snapshot.phase.isActive ? (task?.statusNote ?? "") : ""
+    if statusNote != nextNote {
+      statusNote = nextNote
+      if isTaskActive { message = workingMessage }
     }
     if snapshot.isPaused, !wasPaused, task?.userHasControl == true {
       message = "You have control. Press Resume or say “continue”."
@@ -4127,6 +4142,17 @@ import SwiftUI
     let app = NSWorkspace.shared.frontmostApplication
     let front = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
     let route = isTaught(request) ? .agent : route(request)
+    task?.resetClock()
+    task?.markLastWordHeard()
+    if !isTaught(request), let order = screenOrder(for: request) {
+      runScreenOrder(
+        order,
+        request: request,
+        isSpokenRequest: isSpokenRequest,
+        recordedSTTMs: recordedSTTMs,
+        recordedDelayMs: recordedDelayMs ?? 0)
+      return
+    }
     if case .agent = route, !isTaught(request), runPlainSteps(of: request) { return }
     let routeLabel = Self.routeLabel(for: route, origin: currentAgentOrigin)
     let started = ContinuousClock.now
@@ -4266,6 +4292,100 @@ import SwiftUI
 
   private func route(_ request: String) -> BarRoute {
     BarRoute.route(request, installedApps: Array(Desktop.apps.keys), sites: sites())
+  }
+
+  @ObservationIgnored private var lastScreenOrderCache: (
+    request: String, hasUndo: Bool, hasDrawing: Bool, appCount: Int, order: ScreenOrder?
+  )?
+  @ObservationIgnored private var screenOrderRequestID: UInt64 = 0
+
+  private func screenOrder(for request: String) -> ScreenOrder? {
+    let hasUndo = WindowArranger.shared.hasUndo
+    let hasDrawing = !Sketch.shared.isEmpty
+    let appCount = Desktop.apps.count
+    if let cached = lastScreenOrderCache,
+      cached.request == request,
+      cached.hasUndo == hasUndo,
+      cached.hasDrawing == hasDrawing,
+      cached.appCount == appCount
+    {
+      return cached.order
+    }
+    let installed = Array(Desktop.apps.keys)
+    let order = ScreenOrder.parse(
+      request,
+      hasUndo: hasUndo,
+      hasDrawing: hasDrawing
+    ) { raw in
+      AppNames.openTarget(raw, installedApps: installed)
+    }
+    lastScreenOrderCache = (request, hasUndo, hasDrawing, appCount, order)
+    return order
+  }
+
+  private func runScreenOrder(
+    _ order: ScreenOrder,
+    request: String,
+    isSpokenRequest: Bool,
+    recordedSTTMs: Int?,
+    recordedDelayMs: Int
+  ) {
+    screenOrderRequestID &+= 1
+    let orderID = screenOrderRequestID
+    lastLocalOutcomeOrigin = .localCommand
+    let started = ContinuousClock.now
+    runStartedAt = started
+    let perf = PerformanceFeedback(
+      routeLabel: "Local",
+      isPatient: isPatient && isSpokenRequest,
+      isActive: true,
+      sttMs: recordedSTTMs,
+      dispatchDelayMs: recordedDelayMs
+    )
+    let perfID = perf.requestID
+    performance = perf
+    opened = nil
+    text = ""
+    let working: String = switch order {
+    case .arrange: "Arranging windows…"
+    case .undoArrange: "Restoring windows…"
+    case .clearDrawing: "Clearing drawing…"
+    case .undoDrawing: "Undoing drawing…"
+    }
+    message = working
+    releaseKeyboard()
+    listenAgain()
+    Task { @MainActor in
+      let result: ScreenToolResult = switch order {
+      case .arrange(let arrangement):
+        await WindowArranger.shared.arrange(arrangement)
+      case .undoArrange:
+        await WindowArranger.shared.restore()
+      case .clearDrawing:
+        {
+          let cleared = Sketch.shared.clear()
+          return ScreenToolResult(
+            isDone: cleared,
+            text: cleared ? "Cleared the drawing." : "There is no drawing to clear.")
+        }()
+      case .undoDrawing:
+        {
+          let undone = Sketch.shared.undo()
+          return ScreenToolResult(
+            isDone: undone,
+            text: undone ? "Undid the last drawing." : "There is no drawing to undo.")
+        }()
+      }
+      self.onInstant?(request, result.text)
+      // Only the latest order may change what the bar says now.
+      guard self.screenOrderRequestID == orderID else { return }
+      let elapsed = Self.elapsedMilliseconds(since: started)
+      if self.performance?.requestID == perfID { self.performance?.firstFeedbackMs = elapsed }
+      self.finalizePerformance(
+        outcomeLabel: result.isDone ? "done" : "failed", active: false, requestID: perfID)
+      if self.message == working { self.message = result.text }
+      if !result.isDone { self.hasFailedAtOnce = true }
+    }
   }
 
   @ObservationIgnored private static var activeOpenStatus: (@MainActor (String) -> Void)?

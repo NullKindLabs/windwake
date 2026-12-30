@@ -9,6 +9,9 @@ import SwiftUI
       if ToolSmoke.isAsked { return ToolSmoke.run() }
       if LanesSmoke.isAsked { return LanesSmoke.run() }
       if ChainSmoke.isAsked { return ChainSmoke.run() }
+      if SketchSmoke.isAsked { return SketchSmoke.run() }
+      if WaitSmoke.isAsked { return WaitSmoke.run() }
+      if WindowSmoke.isAsked { return WindowSmoke.run() }
       if HomeSmoke.isUnseen { return HomeSmoke.runUnseen() }
     #endif
     Openfall.main()

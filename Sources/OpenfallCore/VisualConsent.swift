@@ -2313,7 +2313,8 @@ public enum VisualRequestBuilder {
     selection: ModelSelection,
     sessionID: UUID,
     preferredReasoning: String = "low",
-    maxTokens: Int = 4096
+    maxTokens: Int = 4096,
+    stream: Bool = false
   ) throws -> URLRequest {
     guard selection.provider.isOpenCode, selection.model.transport == .chatCompletions else {
       throw Problem("Chat Completions visual requests require an OpenCode model selection.")
@@ -2337,6 +2338,9 @@ public enum VisualRequestBuilder {
     req.setValue(sessionID.uuidString, forHTTPHeaderField: "x-opencode-session")
     req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if stream {
+      req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    }
 
     var payload: [String: Any] = [
       "model": selection.modelID,
@@ -2357,6 +2361,12 @@ public enum VisualRequestBuilder {
         ],
       ],
     ]
+    if stream {
+      payload["stream"] = true
+      if StreamOptionsSupport.isUsable(for: selection.modelID) {
+        payload["stream_options"] = ["include_usage": true]
+      }
+    }
     if let effort = selection.model.capabilities.supportedReasoningEffort(preferred: preferredReasoning) {
       payload["reasoning_effort"] = effort
     }
@@ -2432,6 +2442,8 @@ public enum VisualRequestBuilder {
     return req
   }
 
+  private struct FallbackToTextOnly: Error {}
+
   public static func complete(
     system: String,
     user: String,
@@ -2448,14 +2460,42 @@ public enum VisualRequestBuilder {
     // A picture is a good thousand tokens of its own.
     let sent = system.utf8.count + user.utf8.count + 6_000
     let last = LastUse()
-    return try await Spending.shared.metered(selection, sent: sent, wasted: { last.value }) {
-      let (text, tokens, use) = try await send(
-        system: system, user: user, visualFrame: visualFrame, credential: credential, selection: selection,
-        sessionID: sessionID, effort: effort, cacheKey: cacheKey, isFast: isFast,
-        canSendImage: canSendImage, transport: transport,
-        // Each token comes wrapped in an event many times its size.
-        onUse: { last.value = $0 ?? .estimate(sent: sent, received: $1 / 4) })
-      return ((text, tokens), use)
+    do {
+      return try await Spending.shared.metered(selection, sent: sent, wasted: { last.value }) {
+        let (text, tokens, use) = try await send(
+          system: system, user: user, visualFrame: visualFrame, credential: credential, selection: selection,
+          sessionID: sessionID, effort: effort, cacheKey: cacheKey, isFast: isFast,
+          canSendImage: canSendImage, transport: transport,
+          // Each token comes wrapped in an event many times its size.
+          onUse: { last.value = $0 ?? .estimate(sent: sent, received: $1 / 4) })
+        return ((text, tokens), use)
+      }
+    } catch is FallbackToTextOnly {
+      // Meter text-only fallback outside the visual meter so it is never counted twice.
+      switch selection.model.transport {
+      case .chatCompletions:
+        return try await Planner.complete(
+          system: system,
+          user: user,
+          credential: credential,
+          selection: selection,
+          sessionID: sessionID,
+          effort: effort ?? "low",
+          transport: transport
+        )
+      case .responses:
+        let completion = try await ResponsesClient.complete(
+          instructions: system,
+          user: user,
+          credential: credential,
+          selection: selection,
+          effort: effort,
+          cacheKey: cacheKey,
+          isFast: isFast,
+          transport: transport
+        )
+        return (completion.text, completion.tokens ?? 0)
+      }
     }
   }
 
@@ -2470,17 +2510,9 @@ public enum VisualRequestBuilder {
     case .chatCompletions:
       if !ImageInputSupport.isUsable(for: selection.modelID) {
         ResponseTimingHook.onImageSent?(false)
-        let (text, tokens) = try await Planner.complete(
-          system: system,
-          user: user,
-          credential: credential,
-          selection: selection,
-          sessionID: sessionID,
-          effort: effort ?? "low",
-          transport: transport
-        )
-        return (text, tokens, nil)
+        throw FallbackToTextOnly()
       }
+      let useStream = ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil
       let request = try chatCompletionsRequest(
         system: system,
         user: user,
@@ -2488,45 +2520,63 @@ public enum VisualRequestBuilder {
         credential: credential,
         selection: selection,
         sessionID: sessionID,
-        preferredReasoning: effort ?? "low"
+        preferredReasoning: effort ?? "low",
+        stream: useStream
       )
       try Task.checkCancellation()
       // Check image permission at the very last moment after encoding/building the request.
       if let canSendImage, !canSendImage() {
         ResponseTimingHook.onImageSent?(false)
-        let (text, tokens) = try await Planner.complete(
-          system: system,
-          user: user,
-          credential: credential,
-          selection: selection,
-          sessionID: sessionID,
-          effort: effort ?? "low",
-          transport: transport
-        )
-        return (text, tokens, nil)
+        throw FallbackToTextOnly()
       }
       ResponseTimingHook.onImageSent?(true)
+      if useStream {
+        let result = try await Planner.readChatCompletionsStream(
+          request, selection, secrets: [token], transport: transport, limits: .default,
+          onUse: { if let use = $0 { onUse(use, 0) } },
+          onHTTPError: { status, errorBody, _ in
+            if ImageInputSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID) {
+              ResponseTimingHook.onImageSent?(false)
+              throw FallbackToTextOnly()
+            }
+            if StreamOptionsSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID) {
+              // Never resend a `.once` frame after an HTTP 400; fall back to text-only instead.
+              if visualFrame.isOneTime || (canSendImage.map { !$0() } ?? false) {
+                ResponseTimingHook.onImageSent?(false)
+                throw FallbackToTextOnly()
+              }
+              let retryReq = try chatCompletionsRequest(
+                system: system,
+                user: user,
+                visualFrame: visualFrame,
+                credential: credential,
+                selection: selection,
+                sessionID: sessionID,
+                preferredReasoning: effort ?? "low",
+                stream: true
+              )
+              return try await Planner.readChatCompletionsStream(
+                retryReq, selection, secrets: [token], transport: transport, limits: .default,
+                onUse: { if let use = $0 { onUse(use, 0) } })
+            }
+            return nil
+          })
+        onUse(result.use, 0)
+        return (result.0, result.tokens, result.use)
+      }
       let (data, http) = try await transport.data(for: request)
       guard http.statusCode == 200 else {
         if ImageInputSupport.noteRefusal(status: http.statusCode, body: data, of: selection.modelID) {
           ResponseTimingHook.onImageSent?(false)
-          let (text, tokens) = try await Planner.complete(
-            system: system,
-            user: user,
-            credential: credential,
-            selection: selection,
-            sessionID: sessionID,
-            effort: effort ?? "low",
-            transport: transport
-          )
-          return (text, tokens, nil)
+          throw FallbackToTextOnly()
         }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,
           data: data,
           provider: selection.provider,
           modelID: selection.modelID,
-          secrets: [token]
+          secrets: [token],
+          retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
         )
       }
       onUse(Planner.use(in: data), 0)
@@ -2541,22 +2591,7 @@ public enum VisualRequestBuilder {
       // or if the model rejects image input itself (400/415/422).
       if !ImageInputSupport.isUsable(for: selection.modelID) {
         ResponseTimingHook.onImageSent?(false)
-        let result = try await ResponsesClient.completeWithDiagnostics(
-          instructions: system,
-          user: user,
-          credential: credential,
-          selection: selection,
-          effort: effort,
-          cacheKey: cacheKey,
-          isFast: isFast,
-          transport: transport,
-          onDiagnostics: { diag in
-            if diag.eventCount > 0 || diag.lineCount > 0 {
-              onUse(diag.usage?.use, diag.bytesReceived)
-            }
-          }
-        )
-        return (result.completion.text, result.completion.tokens ?? 0, result.diagnostics.usage?.use)
+        throw FallbackToTextOnly()
       }
       do {
         let result = try await ResponsesClient.streamRequest(
@@ -2590,22 +2625,7 @@ public enum VisualRequestBuilder {
         return (result.completion.text, result.completion.tokens ?? 0, result.diagnostics.usage?.use)
       } catch is ImageSendWithdrawn {
         ResponseTimingHook.onImageSent?(false)
-        let result = try await ResponsesClient.completeWithDiagnostics(
-          instructions: system,
-          user: user,
-          credential: credential,
-          selection: selection,
-          effort: effort,
-          cacheKey: cacheKey,
-          isFast: isFast,
-          transport: transport,
-          onDiagnostics: { diag in
-            if diag.eventCount > 0 || diag.lineCount > 0 {
-              onUse(diag.usage?.use, diag.bytesReceived)
-            }
-          }
-        )
-        return (result.completion.text, result.completion.tokens ?? 0, result.diagnostics.usage?.use)
+        throw FallbackToTextOnly()
       }
     }
   }

@@ -228,7 +228,7 @@ actor AgentScriptedBrain: AgentBrain {
       } else {
         scrollOffset = max(0, scrollOffset - 1)
       }
-    case .press, .wait, .ask, .answer, .find, .clickText, .openItem, .keep, .menu, .show, .showMenu:
+    case .press, .wait, .ask, .answer, .find, .clickText, .openItem, .keep, .menu, .show, .showMenu, .arrange, .draw:
       break
     }
   }

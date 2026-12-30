@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// One control the agent may address by id. Ids are valid for one observation only.
@@ -494,11 +495,31 @@ public enum AgentStep: Equatable, Sendable {
   case show(id: Int, text: String, waits: Bool)
   /// The same for a command of the menu bar, from the menu down.
   case showMenu([String], text: String)
+  /// Places windows on the screen and reads back where they stand.
+  case arrange(WindowArrangement)
+  /// Draws shapes over every app without taking a click, or clears the drawing.
+  case draw([SketchShape], clear: Bool = false)
+
+  /// True for steps that need no front app, screen read, or picture.
+  public var isScreenless: Bool {
+    switch self {
+    case .arrange, .draw: true
+    default: false
+    }
+  }
+
+  /// Effects recorded in `AgentActionDeduplicator` so they never run twice after a later failure.
+  var isRecordedOnce: Bool {
+    switch self {
+    case .arrange, .draw: true
+    default: false
+    }
+  }
 
   /// May come after another step of the same reply, without a new decision.
   var canFollow: Bool {
     switch self {
-    case .click, .clickText, .openItem, .menu, .type, .press, .scroll, .find, .keep, .show, .showMenu: true
+    case .click, .clickText, .openItem, .menu, .type, .press, .scroll, .find, .keep, .show, .showMenu, .arrange, .draw: true
     default: false
     }
   }
@@ -639,6 +660,37 @@ public enum AgentStep: Equatable, Sendable {
     case .show(_, let text, let waits): return (waits ? "You: " : "Point out: ") + ScreenState.clean(text, 120)
     case .menu(let path): return "Choose “\(ScreenState.clean(path.joined(separator: " → "), 100))”"
     case .showMenu(let path, _): return "You: choose “\(ScreenState.clean(path.joined(separator: " → "), 100))” in the menu bar"
+    case .arrange(.all(let pattern)): return "Arrange all windows in \(pattern.rawValue)"
+    case .arrange(.these(let list)):
+      let items = list.map { placement -> String in
+        let who = placement.app ?? "front window"
+        return "\(who) \(Self.placeLabel(placement.place))"
+      }
+      return "Arrange " + items.joined(separator: ", ")
+    case .draw(let shapes, let clear):
+      if shapes.isEmpty { return clear ? "Clear drawing" : "Draw nothing" }
+      let noun = shapes.count == 1 ? "shape" : "shapes"
+      return (clear ? "Clear and draw" : "Draw") + " \(shapes.count) \(noun)"
+    }
+  }
+
+  private static func placeLabel(_ place: WindowPlacement.Place) -> String {
+    switch place {
+    case .left: "left"
+    case .right: "right"
+    case .top: "top"
+    case .bottom: "bottom"
+    case .topLeft: "top left"
+    case .topRight: "top right"
+    case .bottomLeft: "bottom left"
+    case .bottomRight: "bottom right"
+    case .leftThird: "left third"
+    case .middleThird: "middle third"
+    case .rightThird: "right third"
+    case .full: "full"
+    case .center: "center"
+    case .part(let r):
+      "\(Int((r.minX * 100).rounded())),\(Int((r.minY * 100).rounded())),\(Int((r.width * 100).rounded()))x\(Int((r.height * 100).rounded()))%"
     }
   }
 }
@@ -688,10 +740,39 @@ public struct FieldMoved: Error, LocalizedError {
   func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String]
   /// Ends the wait of a step that shows something: the user says that it is done, or wants something else.
   func endShow(isDone: Bool)
+  /// The drawing canvas size in its own units (1000 wide).
+  var canvas: CGSize { get }
+  /// True when the world accepts incremental `addSketch`/`finishSketch` calls per shape.
+  var streamsSketch: Bool { get }
+  /// Streams shapes into an in-progress drawing without waiting for the pen.
+  func addSketch(_ shapes: [SketchShape], to id: String)
+  /// Removes a previously streamed drawing (for example when final JSON disagrees with what streamed).
+  func removeSketch(_ id: String)
+  /// Clears the overlay drawing immediately.
+  func clearSketch(except id: String?)
+  /// Waits until a streamed drawing finishes.
+  func finishSketch(_ id: String) async -> ScreenToolResult
+  /// Hints before `observe()` whether another step is already planned.
+  func setNextIsPlanned(_ isPlanned: Bool)
+  /// Sets a predicate returning the control id of a planned next target, cleared after `observe()`.
+  func setPlannedTargetCheck(_ check: ((ScreenState) -> Int?)?)
+  /// Sets a predicate returning true when a planned finish proof text is newly visible, cleared after `observe()`.
+  func setFinishCheck(_ check: ((ScreenState) -> Bool)?)
 }
 
 extension AgentWorld {
   public func endShow(isDone: Bool) {}
+  public var canvas: CGSize { CGSize(width: 1000, height: 625) }
+  public var streamsSketch: Bool { false }
+  public func addSketch(_ shapes: [SketchShape], to id: String) {}
+  public func removeSketch(_ id: String) {}
+  public func clearSketch(except id: String?) {}
+  public func finishSketch(_ id: String) async -> ScreenToolResult {
+    ScreenToolResult(isDone: false, text: "Drawing is not possible here.")
+  }
+  public func setNextIsPlanned(_ isPlanned: Bool) {}
+  public func setPlannedTargetCheck(_ check: ((ScreenState) -> Int?)?) {}
+  public func setFinishCheck(_ check: ((ScreenState) -> Bool)?) {}
   public func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String] { path }
   public func setUserHasControl(_ hasControl: Bool) {}
   public func installedApps() -> [String] { [] }

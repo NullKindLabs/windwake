@@ -169,6 +169,8 @@ enum PlanAhead {
   /// `step` was made for `shown`. Typing into a form or opening a list adds and removes controls and
   /// so moves the numbers; the control that was meant is still the same one.
   private static func carry(_ step: AgentStep, from shown: ScreenState, to screen: ScreenState) -> Found {
+    // Drawing and placing windows need no screen controls and survive app changes.
+    if step.isScreenless { return .step(step) }
     guard screen.app == shown.app else { return .drop("another app is in front") }
     func same(_ id: Int, _ make: (Int) -> AgentStep) -> Found {
       guard let old = shown.control(id) else { return .drop("it is not on screen") }
