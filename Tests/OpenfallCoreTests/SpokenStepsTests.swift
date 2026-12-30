@@ -170,6 +170,138 @@ struct SpokenStepsTests {
     }
     expect(time < .milliseconds(400), "\(time)")
   }
+
+  func marksCertainAndGrowingNames() {
+    let apps = SpokenNames(
+      apps: ["Brave Browser", "Google Chrome", "Visual Studio Code", "Notes", "Wikipedia"],
+      browsers: ["Brave Browser", "Google Chrome"])
+    // Full unambiguous .open app name is certain and not growing.
+    let brave = SpokenSteps("open Brave Browser", names: apps).items
+    expect(brave.count == 1 && brave[0].isCertain && !brave[0].mayGrow, "Brave Browser certain")
+    // Single word app name is never certain.
+    let notes = SpokenSteps("open Notes", names: apps).items
+    expect(notes.count == 1 && !notes[0].isCertain, "Notes single word not certain")
+    // Site visit is never certain, even when multi-word or matching an app name.
+    let wikiVisit = SpokenSteps("go to Wikipedia", names: apps).items
+    expect(wikiVisit.count == 1 && !wikiVisit[0].isCertain, "visit never certain")
+    let googleVisit = SpokenSteps("go to Google", names: apps).items
+    expect(googleVisit.count == 1 && !googleVisit[0].isCertain && googleVisit[0].mayGrow, "Google grows")
+    // Prefix of a longer name mayGrow and is never certain.
+    let studioNames = SpokenNames(apps: ["Visual Studio", "Visual Studio Code"])
+    let vs = SpokenSteps("open Visual Studio", names: studioNames).items
+    expect(vs.count == 1 && !vs[0].isCertain && vs[0].mayGrow, "Visual Studio grows")
+    let vsc = SpokenSteps("open Visual Studio Code", names: studioNames).items
+    expect(vsc.count == 1 && vsc[0].isCertain && !vsc[0].mayGrow, "Visual Studio Code certain")
+    // Correction cancels earlier steps.
+    let revised = SpokenSteps("open Brave Browser, actually Safari", names: apps)
+    expect(revised.isRevised && revised.items.isEmpty)
+  }
+
+  func ignoresLateMisheardFinal() {
+    let done: [SpokenStep] = [.open("Brave Browser")]
+    let misheard = read("Open grade browser")
+    // Same/misheard command is ignored both when turnIsWhole is true and false.
+    expect(
+      SpokenSteps.compareLateFinal(
+        turnWasClear: true, turnIsWhole: true, done: done, finalSteps: misheard,
+        finalText: "Open grade browser") == .ignore)
+    expect(
+      SpokenSteps.compareLateFinal(
+        turnWasClear: true, turnIsWhole: false, done: done, finalSteps: misheard,
+        finalText: "Open grade browser") == .ignore)
+    // Echo prefix fragment ("Browser bro") is stripped, while real short words ("no", "go") stay.
+    let echo = read("Open Brave Browser bro")
+    expect(echo.items.map(\.step) == [.open("Brave Browser")] && echo.rest == nil, "strips echo bro")
+    let withNo = SpokenSteps.tokens("Open Brave, no")
+    expect(SpokenSteps.strippingEchoFragment(withNo).last?.key == "no", "keeps no")
+    // Executed prefix + genuine continuation runs ONLY the continuation, even when turn was clear and whole.
+    let followUp = read("Open Brave Browser and check my email")
+    let cont = SpokenSteps.compareLateFinal(
+      turnWasClear: true, turnIsWhole: true, done: done, finalSteps: followUp,
+      finalText: "Open Brave Browser and check my email")
+    if case .continueWith(let remaining, let rest) = cont {
+      expect(remaining.isEmpty && rest == "and check my email", "continuation kept: \(cont)")
+    } else {
+      expect(false, "expected .continueWith, got \(cont)")
+    }
+    // Conflicting target does NOT run automatically: asks with "Do it", even with a rest or shared later step.
+    let otherApp = read("Open Google Chrome")
+    let conflict = SpokenSteps.compareLateFinal(
+      turnWasClear: true, turnIsWhole: true, done: done, finalSteps: otherApp,
+      finalText: "Open Google Chrome")
+    if case .confirmConflict(let newText, let prompt) = conflict {
+      expect(newText == "Open Google Chrome" && prompt.contains("Brave Browser") && prompt.contains("Google Chrome"))
+    } else {
+      expect(false, "expected .confirmConflict, got \(conflict)")
+    }
+    let conflictWithRest = read("Open Google Chrome and check my email")
+    if case .confirmConflict = SpokenSteps.compareLateFinal(
+      turnWasClear: true, turnIsWhole: true, done: done, finalSteps: conflictWithRest,
+      finalText: "Open Google Chrome and check my email")
+    {
+    } else {
+      expect(false, "expected .confirmConflict even with rest")
+    }
+    let conflictSharedLater = read("Open Notes and open Brave Browser")
+    if case .confirmConflict = SpokenSteps.compareLateFinal(
+      turnWasClear: true, turnIsWhole: true, done: done, finalSteps: conflictSharedLater,
+      finalText: "Open Notes and open Brave Browser")
+    {
+    } else {
+      expect(false, "expected .confirmConflict even with shared later step")
+    }
+    // Completely unrelated risky command is NOT ignored when !turnIsWhole.
+    let unrelated = read("Delete all files")
+    expect(
+      SpokenSteps.compareLateFinal(
+        turnWasClear: true, turnIsWhole: false, done: done, finalSteps: unrelated,
+        finalText: "Delete all files") != .ignore)
+    // Incomplete tail is NOT ignored.
+    let openEnded = read("Open Brave Browser and")
+    expect(
+      SpokenSteps.compareLateFinal(
+        turnWasClear: true, turnIsWhole: true, done: done, finalSteps: openEnded,
+        finalText: "Open Brave Browser and") != .ignore)
+    // Misheard non-step rewrites after a clear, whole local turn are ignored.
+    let notesDone = [SpokenStep.open("Notes")]
+    let nose = read("Open nose")
+    expect(
+      SpokenSteps.compareLateFinal(
+        turnWasClear: true, turnIsWhole: true, done: notesDone, finalSteps: nose,
+        finalText: "Open nose") == .ignore)
+    let north = read("Open North")
+    expect(
+      SpokenSteps.compareLateFinal(
+        turnWasClear: true, turnIsWhole: true, done: notesDone, finalSteps: north,
+        finalText: "Open North") == .ignore)
+    // Steps before a correction word are returned so dropping "actually" cannot resurrect them.
+    let retracted = SpokenSteps.beforeRevision(
+      "Open Notes, actually open Calculator", names: names)
+    expect(retracted == [.open("Notes")], "expected [.open(Notes)], got \(retracted)")
+    let multiRetracted = SpokenSteps.beforeRevision(
+      "Open Notes, no, Safari, actually open Calculator", names: names)
+    expect(multiRetracted.count == 2 && multiRetracted[0] == .open("Notes"))
+  }
+
+  func judgesIndirectQuestionsComplete() {
+    expect(
+      SpeechClauseSafetyClassifier.classify(
+        "tell me what 7 times 9 is", isUncertain: false, isFinal: true) == .safe)
+    expect(
+      SpeechClauseSafetyClassifier.classify(
+        "Open Calculator, and then tell me what 7 times 9 is", isUncertain: false, isFinal: true)
+        == .safe)
+    expect(
+      SpeechClauseSafetyClassifier.classify(
+        "find out where the nearest cafe is", isUncertain: false, isFinal: true) == .safe)
+    // Genuinely unfinished phrases stay incomplete.
+    if case .incomplete = SpeechClauseSafetyClassifier.classify(
+      "open the", isUncertain: false, isFinal: true) {} else { expect(false, "open the incomplete") }
+    if case .incomplete = SpeechClauseSafetyClassifier.classify(
+      "tell me what is", isUncertain: false, isFinal: true) {} else {
+      expect(false, "tell me what is incomplete")
+    }
+  }
 }
 
 struct PointerPathTests {

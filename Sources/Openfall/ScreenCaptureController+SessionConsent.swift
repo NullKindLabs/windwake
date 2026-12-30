@@ -43,7 +43,7 @@ import OpenfallCore
       consent: consentStore.current(),
       status: status,
       policy: policy,
-      hasPendingPrompt: pendingConsentRequestID != nil || (showsConsentSheet && pendingPreviewFrame != nil),
+      hasPendingPrompt: false,
       lastExpiration: consentStore.lastExpirationReason()
     )
   }
@@ -155,7 +155,7 @@ import OpenfallCore
     approveCurrentDisplay: Bool = false,
     now: Date = Date()
   ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? pendingConsentSelection ?? currentSelection() else {
+    guard let resolved = selection ?? currentSelection() else {
       return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
     }
     var displayScopes: Set<String> = []
@@ -179,7 +179,7 @@ import OpenfallCore
     additionalApps: [VisualApprovedApp],
     now: Date = Date()
   ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? pendingConsentSelection ?? currentSelection() else {
+    guard let resolved = selection ?? currentSelection() else {
       return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
     }
     return consentStore.approveAppsInPersistent(
@@ -213,7 +213,7 @@ import OpenfallCore
     approveCurrentDisplay: Bool = false,
     now: Date = Date()
   ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? pendingConsentSelection ?? currentSelection() else {
+    guard let resolved = selection ?? currentSelection() else {
       return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
     }
     var displayScopes: Set<String> = []
@@ -239,7 +239,7 @@ import OpenfallCore
     additionalApps: [VisualApprovedApp],
     now: Date = Date()
   ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? pendingConsentSelection ?? currentSelection() else {
+    guard let resolved = selection ?? currentSelection() else {
       return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
     }
     return consentStore.approveAppsInSession(

@@ -222,6 +222,90 @@ public struct ProviderAccountRef: Equatable, Hashable, Codable, Identifiable, Se
       planLabel: provider.planLabel
     )
   }
+
+  /// Stable hashed key for the person behind this account, or `nil` when identity parts are missing.
+  /// For ChatGPT, requires a person-identifying pair (never the workspace account ID alone and never
+  /// the per-sign-in `clientID`). For other providers, hashes the provider and account ID.
+  public func visualPersonHash(
+    chatGPTAccountID: String? = nil,
+    email: String? = nil,
+    issuer: String? = nil,
+    subject: String? = nil
+  ) -> String? {
+    var resolvedAccountID = chatGPTAccountID
+    var resolvedIssuer = issuer
+    var resolvedSubject = subject
+    if provider == .chatGPT, resolvedAccountID == nil, resolvedIssuer == nil, resolvedSubject == nil {
+      let pipeParts = accountID.split(separator: "|", omittingEmptySubsequences: false)
+      if pipeParts.count >= 3 {
+        resolvedIssuer = String(pipeParts[0])
+        resolvedSubject = pipeParts.dropFirst(2).joined(separator: "|")
+      } else {
+        let colonParts = accountID.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        if colonParts.count == 2 {
+          resolvedSubject = String(colonParts[0])
+          resolvedAccountID = String(colonParts[1])
+        }
+      }
+    }
+    return VisualPersonIdentity.hash(
+      provider: provider,
+      accountID: accountID,
+      chatGPTAccountID: resolvedAccountID,
+      email: email,
+      issuer: resolvedIssuer,
+      subject: resolvedSubject
+    )
+  }
+}
+
+/// Standing permission choice for whether a provider may receive sampled still frames.
+public enum VisualPermissionChoice: String, Codable, Equatable, Sendable {
+  case undecided
+  case yes
+  case no
+}
+
+/// Computes a privacy-safe SHA-256 hex digest representing the person behind an account.
+/// Only the digest is stored; emails, account IDs, client IDs, and subjects are never persisted here.
+/// Returns `nil` when a ChatGPT profile lacks enough identity to distinguish team members safely.
+public enum VisualPersonIdentity {
+  public static func hash(
+    provider: Provider,
+    accountID: String,
+    chatGPTAccountID: String? = nil,
+    email: String? = nil,
+    issuer: String? = nil,
+    subject: String? = nil
+  ) -> String? {
+    let raw: String
+    if provider == .chatGPT {
+      let acct = normalized(chatGPTAccountID)
+      let mail = normalized(email)?.lowercased()
+      let iss = normalized(issuer)?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      let sub = normalized(subject)
+      // Workspace account ID alone is shared by a team, so always pair it with email or issuer+subject.
+      // Never use issuer+email alone.
+      if let acct, let mail {
+        raw = "chatgpt:acct-email:\(acct)|\(mail)"
+      } else if let acct, let iss, let sub {
+        raw = "chatgpt:acct-oidc:\(acct)|\(iss)|\(sub)"
+      } else if let iss, let sub {
+        raw = "chatgpt:iss-sub:\(iss)|\(sub)"
+      } else {
+        return nil
+      }
+    } else {
+      raw = "\(provider.rawValue):\(accountID)"
+    }
+    return PKCE.sha256Hex(raw)
+  }
+
+  private static func normalized(_ value: String?) -> String? {
+    guard let value else { return nil }
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
 }
 
 /// Provider model descriptor keeping the upstream ID opaque and intact.
@@ -362,6 +446,7 @@ public enum CatalogError: LocalizedError, Equatable, Sendable {
   case unauthorized(Provider)
   case planDenied(Provider, String?)
   case quotaExhausted(Provider, String?)
+  case rateLimited(Provider, retryAfter: TimeInterval?, detail: String?)
   case unavailableModel(String, Provider)
   case malformedCatalog(Provider, String)
   case untrustedEndpoint(String)
@@ -389,6 +474,8 @@ public enum CatalogError: LocalizedError, Equatable, Sendable {
       } else {
         "\(provider.shortName) usage limit reached."
       }
+    case .rateLimited(let provider, _, _):
+      "\(provider.shortName) is busy, going on in a moment."
     case .unavailableModel(let id, let provider):
       "Model “\(id)” is unavailable on \(provider.shortName). Choose another model."
     case .malformedCatalog(let provider, let reason):
@@ -413,12 +500,59 @@ public enum ProviderHTTPErrorClassifier {
     let error_description: String?
   }
 
+  /// Maximum wait honored for a short HTTP 429 rate-limit pause.
+  public static let maxShortRateLimitWait: TimeInterval = 20
+
+  /// Parses a numeric-seconds or HTTP-date `Retry-After` header into seconds from `now`.
+  public static func parseRetryAfter(_ header: String?, now: Date = Date()) -> TimeInterval? {
+    guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    if let seconds = Double(raw), seconds.isFinite, seconds >= 0 {
+      return seconds
+    }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    for format in [
+      "EEE, dd MMM yyyy HH:mm:ss zzz",
+      "EEEE, dd-MMM-yy HH:mm:ss zzz",
+      "EEE MMM d HH:mm:ss yyyy",
+    ] {
+      formatter.dateFormat = format
+      if let date = formatter.date(from: raw) {
+        return max(0, date.timeIntervalSince(now))
+      }
+    }
+    return nil
+  }
+
+  /// Extracts a short wait in seconds from error prose like "Please try again in 3.5s".
+  private static func parseMessageRetryWait(_ message: String?) -> TimeInterval? {
+    guard let message else { return nil }
+    let pattern = #"(?i)(?:try again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:onds?)?)?"#
+    guard let regex = try? NSRegularExpression(pattern: pattern),
+      let match = regex.firstMatch(in: message, range: NSRange(message.startIndex..<message.endIndex, in: message)),
+      let valueRange = Range(match.range(at: 1), in: message),
+      let value = Double(message[valueRange]), value.isFinite, value >= 0
+    else { return nil }
+    let unit: String
+    if let unitRange = Range(match.range(at: 2), in: message) {
+      unit = message[unitRange].lowercased()
+    } else {
+      unit = "s"
+    }
+    let seconds = unit.hasPrefix("ms") || unit.hasPrefix("milli") ? value / 1000.0 : value
+    return seconds <= maxShortRateLimitWait ? seconds : nil
+  }
+
   public static func classify(
     statusCode: Int,
     data: Data,
     provider: Provider,
     modelID: String? = nil,
-    secrets: [String] = []
+    secrets: [String] = [],
+    retryAfterHeader: String? = nil
   ) -> CatalogError? {
     let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
     let code = (envelope?.error?.code ?? envelope?.error?.type ?? "").lowercased()
@@ -429,9 +563,19 @@ public enum ProviderHTTPErrorClassifier {
       return trimmed.count > 180 ? String(trimmed.prefix(179)) + "…" : trimmed
     }
 
-    if code == "subscription_sharing_usage_limit_exceeded"
+    let isExhaustedQuotaCode = code == "subscription_sharing_usage_limit_exceeded"
       || code == "insufficient_quota"
       || code == "quota_exceeded"
+    if statusCode == 429 && !isExhaustedQuotaCode {
+      if let wait = parseRetryAfter(retryAfterHeader), wait <= maxShortRateLimitWait {
+        return .rateLimited(provider, retryAfter: wait, detail: shortMessage)
+      }
+      if retryAfterHeader == nil, let wait = parseMessageRetryWait(shortMessage) {
+        return .rateLimited(provider, retryAfter: wait, detail: shortMessage)
+      }
+    }
+
+    if isExhaustedQuotaCode
       || code == "rate_limit_exceeded"
       || statusCode == 402
       || statusCode == 429
@@ -458,10 +602,12 @@ public enum ProviderHTTPErrorClassifier {
     data: Data,
     provider: Provider,
     modelID: String? = nil,
-    secrets: [String] = []
+    secrets: [String] = [],
+    retryAfterHeader: String? = nil
   ) -> Error {
     if let typed = classify(
-      statusCode: statusCode, data: data, provider: provider, modelID: modelID, secrets: secrets)
+      statusCode: statusCode, data: data, provider: provider, modelID: modelID,
+      secrets: secrets, retryAfterHeader: retryAfterHeader)
     {
       return typed
     }
@@ -1036,6 +1182,8 @@ public enum ProviderInference {
     selection: ModelSelection,
     sessionID: UUID,
     effort: String = "low",
+    isFast: Bool = false,
+    canSendImage: (@Sendable () -> Bool)? = nil,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     try await VisualRequestBuilder.complete(
@@ -1045,6 +1193,10 @@ public enum ProviderInference {
       credential: credential,
       selection: selection,
       sessionID: sessionID,
+      effort: effort,
+      cacheKey: sessionID.uuidString.lowercased(),
+      isFast: isFast,
+      canSendImage: canSendImage,
       transport: transport
     )
   }
@@ -1056,6 +1208,8 @@ public enum ProviderInference {
     selection: ModelSelection,
     sessionID: UUID,
     effort: String = "low",
+    isFast: Bool = false,
+    isLong: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     switch selection.model.transport {
@@ -1067,6 +1221,7 @@ public enum ProviderInference {
         selection: selection,
         sessionID: sessionID,
         effort: effort,
+        isLong: isLong,
         transport: transport
       )
     case .responses:
@@ -1076,7 +1231,10 @@ public enum ProviderInference {
         credential: credential,
         selection: selection,
         effort: effort,
-        transport: transport
+        cacheKey: sessionID.uuidString.lowercased(),
+        isFast: isFast,
+        transport: transport,
+        limits: isLong ? ResponsesStreamLimits(requestTimeout: 120, resourceTimeout: 300) : .default
       )
       return (result.text, result.tokens ?? 0)
     }

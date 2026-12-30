@@ -409,6 +409,21 @@ def main() -> None:
         check(plist["CFBundleIdentifier"] == "app.openfall.desktop", "build-app preserves CFBundleIdentifier")
         check(plist["CFBundleExecutable"] == "Openfall", "build-app preserves CFBundleExecutable")
         check(plist["CFBundleName"] == "Windwake" and plist["CFBundleDisplayName"] == "Windwake", "build-app sets Windwake bundle names")
+        for key in (
+            "NSRemindersFullAccessUsageDescription",
+            "NSCalendarsFullAccessUsageDescription",
+            "NSAppleEventsUsageDescription",
+        ):
+            check(bool(plist.get(key)), f"build-app declares {key}")
+            saved_val = plist.pop(key)
+            plist_path.write_bytes(plistlib.dumps(plist))
+            r_missing = subprocess.run(
+                [str(repo / "scripts/build-dmg.sh")],
+                env=run_env(stubs, state, {"MOCK_UNAME": "Darwin", "DIST_DIR": str(dist)}),
+                capture_output=True, text=True,
+            )
+            check(r_missing.returncode != 0, f"build-dmg rejects missing {key}")
+            plist[key] = saved_val
         plist["NSScreenCaptureUsageDescription"] = "Optional live capture when explicitly approved."
         plist_path.write_bytes(plistlib.dumps(plist))
         r = subprocess.run(

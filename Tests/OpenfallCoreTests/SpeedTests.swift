@@ -136,21 +136,21 @@ struct SpeedTests {
   }
 
   func readsSeveralSteps() throws {
-    let form = try AgentPrompt.parseAll(
+    let form = try AgentPrompt.parsePlan(
       #"{"steps":[{"do":"type","id":3,"text":"Sam"},{"do":"press","key":"tab","note":"a"},{"do":"click","id":9}]}"#)
-    expect(form.steps == [.type(id: 3, text: "Sam", submit: false), .press(.tab), .click(9)])
+    expect(form.items == [.now(.type(id: 3, text: "Sam", submit: false)), .now(.press(.tab)), .now(.click(9))])
     expect(form.note == "a")
     // Anything that needs a new look ends the list; alone or in front it is still one step.
-    let mixed = try AgentPrompt.parseAll(
+    let mixed = try AgentPrompt.parsePlan(
       #"{"steps":[{"do":"click","id":1},{"do":"answer","text":"done"},{"do":"click","id":2}]}"#)
-    expect(mixed.steps == [.click(1)])
-    let first = try AgentPrompt.parseAll(
+    expect(mixed.items == [.now(.click(1))])
+    let first = try AgentPrompt.parsePlan(
       #"{"steps":[{"do":"open","app":"Notes"},{"do":"click","id":2}]}"#)
-    expect(first.steps == [.open("Notes")])
+    expect(first.items == [.now(.open("Notes"))])
     for bad in [
       #"{"steps":[]}"#, #"{"steps":[{"do":"launch"}]}"#, #"{"steps":[{"do":"click"}]}"#,
-      #"{"steps":[\#(Array(repeating: #"{"do":"click","id":1}"#, count: 6).joined(separator: ","))]}"#,
-    ] { expect(throws: Problem.self) { _ = try AgentPrompt.parseAll(bad) } }
+      #"{"steps":[\#(Array(repeating: #"{"do":"click","id":1}"#, count: 9).joined(separator: ","))]}"#,
+    ] { expect(throws: Problem.self) { _ = try AgentPrompt.parsePlan(bad) } }
   }
 
   /// Answers with a list first, then ends.
@@ -167,6 +167,7 @@ struct SpeedTests {
     var steps: [AgentStep] = []
     var values = ["", ""]
     var button = "Next"
+    var losesLastName = false
     /// After this many steps the page looks different.
     let changesAfter: Int
     init(button: String = "Next", changesAfter: Int = .max) {
@@ -182,6 +183,7 @@ struct SpeedTests {
       ]
       if steps.count >= changesAfter {
         lines.insert(.control(ScreenControl(id: 4, kind: .button, label: "Delete account")), at: 0)
+        if losesLastName { lines.remove(at: 2) }
       }
       return ScreenState(app: "Forms", window: "Sign up", lines: lines)
     }
@@ -212,13 +214,17 @@ struct SpeedTests {
     expect(brain.prompts.count == 2 && loop.log.count == 3)
   }
 
-  @MainActor func dropsThePlanWhenTheScreenChanges() async throws {
-    let (world, brain) = (FormWorld(changesAfter: 1), FormBrain(Self.form))
-    let loop = AgentLoop(world: world)
-    loop.start(goal: "in Forms enter Sam Lee", granted: ["Forms"], brain: brain)
-    try await finish(loop)
-    expect(world.steps == [.type(id: 1, text: "Sam", submit: false)])
-    expect(brain.prompts.last?.contains("Not done, because the screen changed: 2 more planned") == true)
+  /// More controls on screen move the numbers, not what was meant. A field that is gone ends the list.
+  @MainActor func keepsThePlanWhileItsControlsAreThere() async throws {
+    for loses in [false, true] {
+      let (world, brain) = (FormWorld(changesAfter: 1), FormBrain(Self.form))
+      world.losesLastName = loses
+      let loop = AgentLoop(world: world)
+      loop.start(goal: "in Forms enter Sam Lee", granted: ["Forms"], brain: brain)
+      try await finish(loop)
+      expect(world.steps.count == (loses ? 1 : 3))
+      expect((brain.prompts.last?.contains("1 more after it, because it is not there any more") == true) == loses)
+    }
   }
 
   /// A later step of a list is asked about like a single one, and "no" drops what follows.
@@ -256,13 +262,39 @@ struct SpeedTests {
     }
   }
 
+  /// The final pass begun in a pause counts only when silence is all that came after it.
+  func knowsWhenOnlyQuietFollowed() {
+    func sound(_ level: Float, _ seconds: Double) -> [Float] {
+      (0..<Int(seconds * 16_000)).map { level * sin(Float($0) * 0.3) }
+    }
+    let part = sound(0.2, 1) + sound(0.001, 0.2)
+    func same(_ whole: [Float]) -> Bool { SpeechSegmenter.onlyAddsQuiet(whole, to: part, quiet: 0.2) }
+    expect(same(part) && same(part + sound(0.001, 0.4)) && same(part + sound(0, 0.4)))
+    expect(!same(part + sound(0.2, 0.1) + sound(0.001, 0.4)), "more was said")
+    expect(!same(part + sound(0.004, 0.4)), "something soft was said")
+    let ringing = sound(0.001, 0.5) + sound(0.2, 1) + sound(0.01, 0.1) + sound(0.001, 0.1)
+    expect(SpeechSegmenter.onlyAddsQuiet(ringing + sound(0.001, 0.4), to: ringing, quiet: 0.2))
+    expect(!SpeechSegmenter.onlyAddsQuiet(ringing + sound(0.008, 0.2) + sound(0.001, 0.2), to: ringing, quiet: 0.2), "a soft last word")
+    expect(!same(sound(0.1, 1.6)) && !same(sound(0.2, 0.5)), "another recording")
+    // The segmenter hears it too, even when it is no louder than the room was before.
+    var segmenter = SpeechSegmenter(pause: 0.8)
+    _ = segmenter.process(sound(0.001, 0.5) + sound(0.2, 0.6) + sound(0.0005, 0.3))
+    let before = segmenter.pausesEnded
+    expect(segmenter.quietSeconds > 0.2)
+    _ = segmenter.process(sound(0.0005, 0.1))
+    expect(segmenter.pausesEnded == before, "still quiet")
+    _ = segmenter.process(sound(0.05, 0.1) + sound(0.0005, 0.1))
+    expect(segmenter.pausesEnded > before, "someone went on")
+  }
+
   @MainActor func all() async throws {
+    knowsWhenOnlyQuietFollowed()
     startsHarmlessRequestsAtOnce()
     writesTheSameScreen()
     likensTheSameWords()
     try readsSeveralSteps()
     try await fillsAFormInOneTurn()
-    try await dropsThePlanWhenTheScreenChanges()
+    try await keepsThePlanWhileItsControlsAreThere()
     try await checksEveryPlannedStep()
   }
 }

@@ -133,19 +133,33 @@ The checklist shows completed, current and upcoming steps with an approval butto
 
 Run `swift run Openfall --check-sequence` in a debug build to preview `open Safari then open Calculator`, approve each step separately, verify no second action runs early, check history and Calculator visibility, and reset.
 
+### The strip, planning ahead and fewer questions
+
+**The strip.** `RailStrip` is a 14 × 124 pt line at the edge of the screen, drawn with Core Animation so that it costs nothing while nothing changes. Its shape says the state, never its colour alone (`RailSignal`): straight is ready, broken is microphone off, swinging is your voice, a running pulse is work, filled with a gap needs you, a tick is done, a cut is stopped; small notches count finished steps. `RailDrawer.resolve` decides in one place what is open beside it, and most of the time nothing is. An answer folds away after it could be read. The strip moves aside when a click lands under it, can be dragged to either side (`railPlace`), and ⌥Space during a task gives it the keyboard first.
+
+**Planning ahead.** A reply may hold up to eight steps, named by the words on them instead of a number, and go one page further than what is in view (`PlanAhead`). A named step waits until exactly one such control is there. A reply may also say what the page must show at the end: only when that is really there does the task end without asking the model again. Every step still passes `AgentPolicy` by itself on the screen as it is then, and a plan is dropped as soon as it no longer fits, a step fails, or a click did nothing. Replies are acted on only after they are complete. A slow or failed request is asked again by `patiently`.
+
+**Fewer questions.** Typing in a page asks only for messages, comments and other long text fields, or when the text holds something private that neither the request nor the page has: an address, a key, a long number, or three words and more read in another app or site, also when they come in pieces. One yes holds for the rest of the form on that site. Return asks only when it would send a draft. Paying, sending, deleting, resetting, running and installing ask as before, and web pages cannot talk their way around it: the check is in code.
+
+**No dead ends.** A question can be answered with *You decide*. When you touch the mouse or keyboard the task waits, and `TakeoverReturn` lets it go on after 1.2 s of quiet (3.5 s after clicks or typing) if its app is still in front with the same window or page; anywhere else it asks once whether to go on from there.
+
+**At once.** `QuickCommand` knows exact phrases such as "undo", "new tab" or "volume down" and presses the key without a model. Apps on the blocked list are refused. Keys that switch something both ways ("mute", "pause", full screen) are pressed only when it is known not to be as wanted already (`SwitchState`). "Find" that reached the end of a page looks upwards the next time. Whisper starts on a phrase 0.2 s into the pause (`EarlyFinal`); its text is used only if nothing but quiet followed.
+
+**Idle.** Views that own controllers are built inside their window, never in the `Scene` body: there they were made again on every pass, which called for the next pass, about 100 times a second.
+
 ### Speed and one bar, after 0.0.1
 
 **Starting.** What a request is decides how long it waits: apps and known sites start at once, web searches and unknown addresses after 0.45 s, tasks after 0.65 s, and an unfinished sentence after 1.3 s (`BarRoute.delay`). A phrase ends after 0.35 s of quiet while the bar waits for a request, 0.5 s during a task and 0.8 s for an answer. "And search for…" within 8 seconds joins the request before it. *Wait longer before starting* in Settings brings the long pauses back.
 
 **Looking.** `ScreenChanges` listens for the changes an app announces, so `DesktopWorld.observe` goes on when the window has settled instead of after a fixed time. The old times are now the longest it waits. Apps that announce nothing are read twice, as before. Only the visible rows of long tables are read.
 
-**Thinking.** The model may answer with up to five steps, `{"steps":[…]}`, of clicking, typing and pressing. Each one passes `AgentPolicy`, the popups and the attempt limit on its own, just before it happens, on the screen as it is then. The rest of a plan is dropped when the controls change, a step fails or you decline one. The connection to the provider is opened when the bar opens and is kept.
+**Thinking.** The model may answer with several steps, `{"steps":[…]}`, of clicking, typing and pressing. Each one passes `AgentPolicy`, the popups and the attempt limit on its own, just before it happens, on the screen as it is then. The rest of a plan is dropped when the controls change, a step fails or you decline one. The connection to the provider is opened when the bar opens and is kept.
 
 **Computing.** `ScreenState.rendered` is one pass over the page and runs once for each look. `SiteBook` compares words as bytes and remembers the last request. The history is not sorted again when no browser has written to its file. Nothing polls: permissions are looked at when macOS or the app says so.
 
 **The bar is the task.** Steps, questions and the answer show in the bar you asked from; the card in the corner is only for tasks started elsewhere. Your words are set in New York, Openfall's in San Francisco, and color means state only (`Look.swift`). Settings are the standard window, ⌘,.
 
-`Tests/OpenfallCoreTests/SpeedTests.swift` compares the new page text and word matching with the old code on random input. `Openfall --home-pictures FOLDER` draws the window, the settings and the bar in every state, light and dark.
+`Tests/OpenfallCoreTests/SpeedTests.swift` compares the new page text and word matching with the old code on random input. `Openfall --home-pictures FOLDER` draws the window, the settings and the bar in every state, light and dark, and `--marks-picture FILE` the rings that show the user where to click. `--door-check` lets a made-up coding agent use a made-up app through the real small program and socket, and prints what a call costs.
 
 ### Home window, popups off and a DMG in 0.18
 

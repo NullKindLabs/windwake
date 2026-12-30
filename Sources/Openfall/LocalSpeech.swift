@@ -5026,7 +5026,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
   /// The microphone is off: the model may go, but not between two requests in a row.
   func releaseWarmWorkersSoon() {
-    warmWorkerPool.release(after: .seconds(20))
+    warmWorkerPool.release(after: .seconds(90))
   }
 
   /// Releases any idle warm Whisper helper process (for example after removing or switching models).

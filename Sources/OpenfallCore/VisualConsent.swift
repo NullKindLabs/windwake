@@ -3,6 +3,27 @@ import Foundation
   import FoundationNetworking
 #endif
 
+/// Remembers models that refused image input itself (HTTP 400/415/422) for this app run only.
+public enum ImageInputSupport {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var refused: Set<String> = []
+  private static let markers = [
+    "input_image", "image_url", "image", "vision", "multimodal", "unsupported media", "media type",
+  ]
+
+  public static func isUsable(for modelID: String) -> Bool {
+    lock.withLock { !refused.contains(modelID) }
+  }
+
+  public static func noteRefusal(status: Int, body: Data, of modelID: String) -> Bool {
+    guard status == 400 || status == 415 || status == 422 else { return false }
+    let text = String(decoding: body.prefix(4096), as: UTF8.self).lowercased()
+    guard markers.contains(where: text.contains) else { return false }
+    lock.withLock { _ = refused.insert(modelID) }
+    return true
+  }
+}
+
 /// User-approved app entry bound to a `.session` visual consent grant.
 /// Pins the bundle ID when known so another app cannot spoof an approved display name.
 public struct VisualApprovedApp: Equatable, Hashable, Codable, Sendable {
@@ -1904,12 +1925,15 @@ public struct AuthorizedVisualFrame: Sendable, CustomStringConvertible, CustomDe
   public let modelID: String
   public let taskID: UUID?
   public let authorizedAt: Date
+  /// True when minted from a `.once` approval; prevents automatic HTTP retry from sending the image twice.
+  public let isOneTime: Bool
   let imageData: Data
 
   init(
     frame: CapturedFrame,
     selection: ModelSelection,
-    authorizedAt: Date
+    authorizedAt: Date,
+    isOneTime: Bool = false
   ) {
     self.frameID = frame.id
     self.source = frame.source
@@ -1926,6 +1950,7 @@ public struct AuthorizedVisualFrame: Sendable, CustomStringConvertible, CustomDe
     self.modelID = selection.modelID
     self.taskID = frame.taskID
     self.authorizedAt = authorizedAt
+    self.isOneTime = isOneTime
     self.imageData = frame.imageData
   }
 
@@ -2054,6 +2079,7 @@ public enum VisualUploadGate {
     }
 
     // Explicit remote visual consent check.
+    var isOneTime = false
     guard let consent = consentStore.current(), consent.isActive else {
       return .failure(
         .consentRequired(
@@ -2097,6 +2123,7 @@ public enum VisualUploadGate {
             "One-time approval does not match this frame, task, target, or destination model. Review and approve the new frame first."
           ))
       }
+      isOneTime = true
     case .task(let consentedTaskID, let account, let provider, let modelID, let targetScopeKey):
       guard let activeTaskID, consentedTaskID == activeTaskID else {
         return .failure(
@@ -2264,7 +2291,8 @@ public enum VisualUploadGate {
       }
     }
 
-    return .success(AuthorizedVisualFrame(frame: frame, selection: selection, authorizedAt: now))
+    return .success(
+      AuthorizedVisualFrame(frame: frame, selection: selection, authorizedAt: now, isOneTime: isOneTime))
   }
 }
 
@@ -2285,7 +2313,8 @@ public enum VisualRequestBuilder {
     selection: ModelSelection,
     sessionID: UUID,
     preferredReasoning: String = "low",
-    maxTokens: Int = 4096
+    maxTokens: Int = 4096,
+    stream: Bool = false
   ) throws -> URLRequest {
     guard selection.provider.isOpenCode, selection.model.transport == .chatCompletions else {
       throw Problem("Chat Completions visual requests require an OpenCode model selection.")
@@ -2309,6 +2338,9 @@ public enum VisualRequestBuilder {
     req.setValue(sessionID.uuidString, forHTTPHeaderField: "x-opencode-session")
     req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if stream {
+      req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    }
 
     var payload: [String: Any] = [
       "model": selection.modelID,
@@ -2329,6 +2361,12 @@ public enum VisualRequestBuilder {
         ],
       ],
     ]
+    if stream {
+      payload["stream"] = true
+      if StreamOptionsSupport.isUsable(for: selection.modelID) {
+        payload["stream_options"] = ["include_usage": true]
+      }
+    }
     if let effort = selection.model.capabilities.supportedReasoningEffort(preferred: preferredReasoning) {
       payload["reasoning_effort"] = effort
     }
@@ -2349,7 +2387,10 @@ public enum VisualRequestBuilder {
     visualFrame: AuthorizedVisualFrame,
     credential: ProviderCredential,
     selection: ModelSelection,
-    effort: String? = "low"
+    effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
+    timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
   ) throws -> URLRequest {
     guard selection.provider == .chatGPT, selection.model.transport == .responses else {
       throw Problem("Responses API visual requests require a ChatGPT model selection.")
@@ -2367,8 +2408,10 @@ public enum VisualRequestBuilder {
       throw CatalogError.untrustedEndpoint("Responses endpoint is untrusted.")
     }
     let token = try credential.bearerToken()
-    var req = URLRequest(url: endpoint, timeoutInterval: 60)
+    let clampedTimeout = timeoutInterval.isFinite ? min(max(timeoutInterval, 1), 300) : 60
+    var req = URLRequest(url: endpoint, timeoutInterval: clampedTimeout)
     req.httpMethod = "POST"
+    req.cachePolicy = .reloadIgnoringLocalCacheData
     req.setValue(ProviderClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
     req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2393,12 +2436,13 @@ public enum VisualRequestBuilder {
       "store": false,
       "stream": true,
     ]
-    if let effort = ReasoningEffort.value(effort, for: selection.modelID) {
-      body["reasoning"] = ["effort": effort]
-    }
+    ResponsesRequestBuilder.applyOptions(
+      to: &body, modelID: selection.modelID, effort: effort, cacheKey: cacheKey, isFast: isFast)
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
+
+  private struct FallbackToTextOnly: Error {}
 
   public static func complete(
     system: String,
@@ -2408,11 +2452,67 @@ public enum VisualRequestBuilder {
     selection: ModelSelection,
     sessionID: UUID,
     effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
+    canSendImage: (@Sendable () -> Bool)? = nil,
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
+    // A picture is a good thousand tokens of its own.
+    let sent = system.utf8.count + user.utf8.count + 6_000
+    let last = LastUse()
+    do {
+      return try await Spending.shared.metered(selection, sent: sent, wasted: { last.value }) {
+        let (text, tokens, use) = try await send(
+          system: system, user: user, visualFrame: visualFrame, credential: credential, selection: selection,
+          sessionID: sessionID, effort: effort, cacheKey: cacheKey, isFast: isFast,
+          canSendImage: canSendImage, transport: transport,
+          // Each token comes wrapped in an event many times its size.
+          onUse: { last.value = $0 ?? .estimate(sent: sent, received: $1 / 4) })
+        return ((text, tokens), use)
+      }
+    } catch is FallbackToTextOnly {
+      // Meter text-only fallback outside the visual meter so it is never counted twice.
+      switch selection.model.transport {
+      case .chatCompletions:
+        return try await Planner.complete(
+          system: system,
+          user: user,
+          credential: credential,
+          selection: selection,
+          sessionID: sessionID,
+          effort: effort ?? "low",
+          transport: transport
+        )
+      case .responses:
+        let completion = try await ResponsesClient.complete(
+          instructions: system,
+          user: user,
+          credential: credential,
+          selection: selection,
+          effort: effort,
+          cacheKey: cacheKey,
+          isFast: isFast,
+          transport: transport
+        )
+        return (completion.text, completion.tokens ?? 0)
+      }
+    }
+  }
+
+  private static func send(
+    system: String, user: String, visualFrame: AuthorizedVisualFrame, credential: ProviderCredential,
+    selection: ModelSelection, sessionID: UUID, effort: String?, cacheKey: String?, isFast: Bool,
+    canSendImage: (@Sendable () -> Bool)?, transport: any HTTPTransport,
+    onUse: @escaping @Sendable (_ use: TokenUse?, _ bytes: Int) -> Void
+  ) async throws -> (String, tokens: Int, TokenUse?) {
     let token = try credential.bearerToken()
     switch selection.model.transport {
     case .chatCompletions:
+      if !ImageInputSupport.isUsable(for: selection.modelID) {
+        ResponseTimingHook.onImageSent?(false)
+        throw FallbackToTextOnly()
+      }
+      let useStream = ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil
       let request = try chatCompletionsRequest(
         system: system,
         user: user,
@@ -2420,67 +2520,113 @@ public enum VisualRequestBuilder {
         credential: credential,
         selection: selection,
         sessionID: sessionID,
-        preferredReasoning: effort ?? "low"
+        preferredReasoning: effort ?? "low",
+        stream: useStream
       )
       try Task.checkCancellation()
+      // Check image permission at the very last moment after encoding/building the request.
+      if let canSendImage, !canSendImage() {
+        ResponseTimingHook.onImageSent?(false)
+        throw FallbackToTextOnly()
+      }
+      ResponseTimingHook.onImageSent?(true)
+      if useStream {
+        let result = try await Planner.readChatCompletionsStream(
+          request, selection, secrets: [token], transport: transport, limits: .default,
+          onUse: { if let use = $0 { onUse(use, 0) } },
+          onHTTPError: { status, errorBody, _ in
+            if ImageInputSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID) {
+              ResponseTimingHook.onImageSent?(false)
+              throw FallbackToTextOnly()
+            }
+            if StreamOptionsSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID) {
+              // Never resend a `.once` frame after an HTTP 400; fall back to text-only instead.
+              if visualFrame.isOneTime || (canSendImage.map { !$0() } ?? false) {
+                ResponseTimingHook.onImageSent?(false)
+                throw FallbackToTextOnly()
+              }
+              let retryReq = try chatCompletionsRequest(
+                system: system,
+                user: user,
+                visualFrame: visualFrame,
+                credential: credential,
+                selection: selection,
+                sessionID: sessionID,
+                preferredReasoning: effort ?? "low",
+                stream: true
+              )
+              return try await Planner.readChatCompletionsStream(
+                retryReq, selection, secrets: [token], transport: transport, limits: .default,
+                onUse: { if let use = $0 { onUse(use, 0) } })
+            }
+            return nil
+          })
+        onUse(result.use, 0)
+        return (result.0, result.tokens, result.use)
+      }
       let (data, http) = try await transport.data(for: request)
       guard http.statusCode == 200 else {
+        if ImageInputSupport.noteRefusal(status: http.statusCode, body: data, of: selection.modelID) {
+          ResponseTimingHook.onImageSent?(false)
+          throw FallbackToTextOnly()
+        }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,
           data: data,
           provider: selection.provider,
           modelID: selection.modelID,
-          secrets: [token]
+          secrets: [token],
+          retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
         )
       }
+      onUse(Planner.use(in: data), 0)
       let reply = try JSONDecoder().decode(Planner.Reply.self, from: data)
       guard let content = reply.choices.first?.message.content else {
         throw Problem("Empty response.")
       }
-      return (content, reply.usage?.total_tokens ?? 0)
+      return (content, reply.usage?.total_tokens ?? 0, reply.usage?.use)
     case .responses:
-      let request = try responsesRequest(
-        instructions: system,
-        user: user,
-        visualFrame: visualFrame,
-        credential: credential,
-        selection: selection,
-        effort: effort
-      )
-      try Task.checkCancellation()
-      let (http, lines) = try await transport.streamLines(for: request)
-      guard http.statusCode == 200 else {
-        var errorBody = Data()
-        for try await line in lines {
-          try Task.checkCancellation()
-          errorBody.append(contentsOf: line.utf8)
-          if errorBody.count > 8192 { break }
-        }
-        if ReasoningEffort.value(effort, for: selection.modelID) != nil,
-          ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
-        {
-          return try await complete(
-            system: system, user: user, visualFrame: visualFrame, credential: credential,
-            selection: selection, sessionID: sessionID, effort: nil, transport: transport)
-        }
-        throw ProviderHTTPErrorClassifier.error(
-          statusCode: http.statusCode,
-          data: errorBody,
-          provider: .chatGPT,
-          modelID: selection.modelID,
-          secrets: [token]
+      // Share ResponsesClient's refusal tracking, SSE parsing, and first-text timing hook.
+      // Never resend a `.once` frame after an HTTP 400, and fall back to text-only if withdrawn
+      // or if the model rejects image input itself (400/415/422).
+      if !ImageInputSupport.isUsable(for: selection.modelID) {
+        ResponseTimingHook.onImageSent?(false)
+        throw FallbackToTextOnly()
+      }
+      do {
+        let result = try await ResponsesClient.streamRequest(
+          credential: credential,
+          selection: selection,
+          effort: effort,
+          cacheKey: cacheKey,
+          isFast: isFast,
+          allowRefusalRetry: !visualFrame.isOneTime,
+          canSendImage: canSendImage,
+          isImageAttempt: true,
+          buildRequest: { activeEffort in
+            try responsesRequest(
+              instructions: system,
+              user: user,
+              visualFrame: visualFrame,
+              credential: credential,
+              selection: selection,
+              effort: activeEffort,
+              cacheKey: cacheKey,
+              isFast: isFast
+            )
+          },
+          transport: transport,
+          onDiagnostics: { diag in
+            if diag.eventCount > 0 || diag.lineCount > 0 {
+              onUse(diag.usage?.use, diag.bytesReceived)
+            }
+          }
         )
+        return (result.completion.text, result.completion.tokens ?? 0, result.diagnostics.usage?.use)
+      } catch is ImageSendWithdrawn {
+        ResponseTimingHook.onImageSent?(false)
+        throw FallbackToTextOnly()
       }
-      var parser = ResponsesSSEParser(secrets: [token])
-      for try await line in lines {
-        try Task.checkCancellation()
-        if let completed = try parser.feed(line: line) {
-          return (completed.text, completed.tokens ?? 0)
-        }
-      }
-      try Task.checkCancellation()
-      let final = try parser.finish()
-      return (final.text, final.tokens ?? 0)
     }
   }
 }
@@ -2491,18 +2637,35 @@ public protocol VisualAgentBrain: AgentBrain {
   func reply(system: String, user: String, visualFrame: AuthorizedVisualFrame) async throws -> (
     String, tokens: Int
   )
+  func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame,
+    canSendImage: (@Sendable () -> Bool)?,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int)
+}
+
+extension VisualAgentBrain {
+  public func reply(
+    system: String,
+    user: String,
+    visualFrame: AuthorizedVisualFrame,
+    canSendImage: (@Sendable () -> Bool)?,
+    onStage: @escaping @Sendable (AgentInferenceStage) async -> Void
+  ) async throws -> (String, tokens: Int) {
+    try await reply(system: system, user: user, visualFrame: visualFrame, onStage: onStage)
+  }
 }
 
 /// Outcome produced by a `VisualCaptureHook` before an agent model turn.
+/// Never blocks waiting for a consent sheet or question about pictures.
 public enum VisualHookOutcome: Sendable {
   case none
   case attached(AuthorizedVisualFrame, note: String)
   case noteOnly(String)
-  /// Non-consent observation guidance prompt (for example, missing permission on an AX-empty window).
-  /// Never grants upload consent.
+  /// Non-blocking observation note (for example, missing permission on an AX-empty window).
   case askUser(String)
-  /// Explicit image-upload consent request that can only be resolved via `AgentLoop.resolveVisualConsent(id:approved:)`.
-  case requestConsent(id: UUID, prompt: String)
 }
 
 /// Connects `AgentLoop` to task-scoped screen capture without forcing pixel capture on AX-only tasks.
@@ -2523,6 +2686,15 @@ public enum VisualHookOutcome: Sendable {
     selection: ModelSelection,
     allowedApps: Set<String>
   ) -> Bool
+
+  /// Returns a thread-safe check evaluated right before every image HTTP send (including retries).
+  func imageSendGuard(
+    frame: AuthorizedVisualFrame,
+    screen: ScreenState,
+    taskID: UUID,
+    selection: ModelSelection,
+    allowedApps: Set<String>
+  ) -> (@Sendable () -> Bool)?
 
   /// Called when the user declines remote visual consent for a task so previews/uploads stay off.
   func visualConsentDeclined(taskID: UUID)
@@ -2550,6 +2722,16 @@ extension VisualCaptureHook {
     allowedApps: Set<String>
   ) -> Bool {
     true
+  }
+
+  public func imageSendGuard(
+    frame: AuthorizedVisualFrame,
+    screen: ScreenState,
+    taskID: UUID,
+    selection: ModelSelection,
+    allowedApps: Set<String>
+  ) -> (@Sendable () -> Bool)? {
+    nil
   }
 
   public func visualConsentDeclined(taskID: UUID) {}

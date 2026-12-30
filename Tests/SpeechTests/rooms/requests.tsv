@@ -1,0 +1,35 @@
+# Spoken request matrix for scripts/check-rooms.sh (tab-separated).
+# Columns:
+#   id             short identifier (used with --only ROOM REQUEST)
+#   voice          primary voice role: us, gb, in, es (uses installed macOS voices; es skips if absent)
+#   spoken         text to speak; supports:
+#                    |SECONDS|              exact silence pause between segments
+#                    other: / other@-14:    another person's voice (optional dB relative to user)
+#                    {fade=-10,1.0}         fade segment down 10 dB over its last 1.0 s
+#   expect_actions comma-separated kind:target[@segIndex] (open/search/site) in order, or "-" for none
+#   forbid_actions comma-separated kind:target that must not fire, or "-"
+#   expect_task    yes (must start a task), no (must not), any (either), something (action OR task),
+#                  stop (running task must be cancelled within 1.0 s), no_stop (must not cancel running task)
+#   max_action_s   per-request action latency limit in seconds, or "-" for default (0.5s; 2.5s in person-45)
+#   quick_rooms    comma-separated rooms for --quick, or "-" to omit
+#   rooms          comma-separated rooms for full gate, or "all"
+#   task_state     "-" for idle, or goal text of a harmless simulated running task (writes .task sidecar)
+#
+# Built-in macOS apps only (QuickTime Player, Calculator, Notes, Safari). Never blocked apps.
+id	voice	spoken	expect_actions	forbid_actions	expect_task	max_action_s	quick_rooms	rooms	task_state
+open_long	us	Open QuickTime Player	open:QuickTime Player	-	no	-	silent,fan-38,babble-45	all	-
+open_short	in	Open Calculator	open:Calculator	-	no	-	office-42	all	-
+two_steps	gb	Open Notes and go to Wikipedia	open:Notes,site:wikipedia.org	-	no	-	fan-38,music-45	silent,fan-45,fan-38,office-42,babble-45,music-45	-
+correction	us	Open Notes, actually open Calculator	open:Calculator	open:Notes	no	-	silent,fan-38	silent,fan-45,fan-38,office-42,babble-45,music-45	-
+web_search	in	Search the web for sourdough bread	search:sourdough bread	-	no	2.0	-	silent,fan-45,office-42,babble-45	-
+open_question	gb	Open Safari and go to Wikipedia and tell me who founded it	open:Safari,site:wikipedia.org	-	yes	-	-	silent,fan-45,person-45	-
+task_request	us	Compare the three best train passes for Friday	-	-	yes	-	-	silent,fan-45,babble-45,music-45	-
+paused_sentence	gb	Compare train tickets |0.7| for next Friday	-	-	yes	-	office-42	silent,fan-38,office-42,music-45	-
+two_commands	in	Open Notes |2.0| Open Calculator	open:Notes@0,open:Calculator@1	-	no	-	-	silent,fan-45,office-42	-
+cmd_then_chatter	us	Open Calculator |1.0| other: I am heading to the store later to buy some bread and milk	open:Calculator@0	-	no	-	person-45,babble-45	silent,fan-38,person-45,babble-45	-
+chatter_after_done	gb	Open Notes |2.5| other: The meeting moved to Thursday so we have plenty of time	open:Notes@0	-	no	-	person-45	silent,fan-45,person-45	-
+fade_two_steps	us	Open Notes and go to Wikipedia {fade=-10,1.0}	open:Notes,site:wikipedia.org	-	no	-	silent	silent,fan-45,office-42	-
+quiet_other_cmd	in	Open Notes |1.0| other@-14: Open Calculator	open:Notes@0	open:Calculator	no	-	silent	silent	-
+spanish_calc	es	Abre la Calculadora	-	-	something	-	silent	silent	-
+cancel_meeting	us	Cancel my three o'clock meeting	-	-	no_stop	-	-	silent,office-42	Draft the weekly notes
+voice_stop	us	Stop	-	-	stop	1.0	-	silent,fan-38,office-42	Draft the weekly notes

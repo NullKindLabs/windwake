@@ -187,13 +187,16 @@ if [[ "$(grep -c "whisper_init_from_file_with_params_no_state(" "$HELPER_CPP")" 
 fi
 # Lets the helper map a prepared copy of the weights instead of holding them in memory of its own. The
 # file is taken from the verified archive each time, so the patch is never applied twice.
-WHISPER_PATCH="$ROOT/scripts/patches/whisper-map-weights.patch"
+# The second patch saves encoding the first window twice when the language is not given.
+WHISPER_PATCHES=("$ROOT/scripts/patches/whisper-map-weights.patch" "$ROOT/scripts/patches/whisper-encode-once.patch")
 if [[ ! -f "$SRC/whisper.tar.gz" ]]; then
   echo "error: the whisper.cpp archive is gone; remove $SRC and build again" >&2
   exit 1
 fi
 tar -xzf "$SRC/whisper.tar.gz" -C "$SRC/whisper" --strip-components=1 "whisper.cpp-$WHISPER_COMMIT/src/whisper.cpp"
-patch -s -p1 --fuzz=0 -d "$SRC/whisper" < "$WHISPER_PATCH"
+for whisper_patch in "${WHISPER_PATCHES[@]}"; do
+  patch -s -p1 --fuzz=0 -d "$SRC/whisper" < "$whisper_patch"
+done
 if ! grep -q "add_subdirectory(hewn-whisper-helper)" "$SRC/whisper/examples/CMakeLists.txt"; then
   printf '\n# Afterquill warm speech helper\nadd_subdirectory(hewn-whisper-helper)\n' >> "$SRC/whisper/examples/CMakeLists.txt"
 fi
@@ -367,6 +370,7 @@ fi
   echo "   Tarball SHA-256: $WHISPER_TAR_SHA"
   echo "   License: MIT (reproduced below)"
   echo "   Changed for Windwake: scripts/patches/whisper-map-weights.patch (weights can be mapped from a file)"
+  echo "   and scripts/patches/whisper-encode-once.patch (the first window is encoded once when the language is detected)"
   echo
   echo "3. parakeet.cpp (parakeet-cli, GGUF Parakeet runtime) — $PARAKEET_TAG ($PARAKEET_COMMIT)"
   echo "   Source: https://github.com/$PARAKEET_REPO/tree/$PARAKEET_COMMIT"

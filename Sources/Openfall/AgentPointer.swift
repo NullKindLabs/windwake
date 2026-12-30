@@ -17,6 +17,9 @@ import QuartzCore
     }
   }
 
+  /// Told where the next step happens, before it does, in AppKit's global coordinates.
+  var onTarget: ((CGPoint) -> Void)?
+
   private var panel: NSPanel?
   private var arrow: PointerLayer?
   /// Where it is, in AppKit's global coordinates.
@@ -32,8 +35,10 @@ import QuartzCore
 
   /// Goes to a point given in Accessibility coordinates; with `presses` it shows a click there.
   func point(at spot: CGPoint, doing label: String, presses: Bool = false) {
-    guard isOn, let main = NSScreen.screens.first else { return }
+    guard let main = NSScreen.screens.first else { return }
     let target = PointerPath.flipped(spot, mainHeight: main.frame.height)
+    onTarget?(target)
+    guard isOn else { return }
     guard let screen = NSScreen.screens.first(where: { $0.frame.contains(target) }) else { return }
     leaving?.cancel()
     leaving = nil
@@ -132,6 +137,17 @@ import QuartzCore
       arrow.contentsScale = screen.backingScaleFactor
       return arrow
     }
+    let panel = Self.overlay(on: screen)
+    let arrow = PointerLayer(scale: screen.backingScaleFactor)
+    panel.contentView?.layer?.addSublayer(arrow)
+    panel.orderFrontRegardless()
+    self.panel = panel
+    self.arrow = arrow
+    return arrow
+  }
+
+  /// A window over everything on `screen` that only shows: it takes no click and no focus.
+  static func overlay(on screen: NSScreen) -> NSPanel {
     let panel = NSPanel(
       contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
@@ -152,14 +168,9 @@ import QuartzCore
     let view = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
     view.wantsLayer = true
     view.setAccessibilityElement(false)
-    let arrow = PointerLayer(scale: screen.backingScaleFactor)
-    view.layer?.addSublayer(arrow)
     panel.contentView = view
     panel.setFrame(screen.frame, display: false)
-    panel.orderFrontRegardless()
-    self.panel = panel
-    self.arrow = arrow
-    return arrow
+    return panel
   }
 }
 

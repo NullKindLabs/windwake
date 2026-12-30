@@ -523,7 +523,6 @@ struct ConversationRegressionTests {
     expect(loop.state == .stopped("Stopped by voice."))
     expect(loop.pendingConfirmationID == nil)
     expect(loop.pendingQuestionID == nil)
-    expect(loop.pendingVisualConsentID == nil)
 
     try await waitUntil("late model reply delivered") { await brain.completed == 1 }
     try await Task.sleep(for: .milliseconds(30))

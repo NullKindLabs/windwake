@@ -39,7 +39,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           set -euo pipefail
-          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh scripts/check-capture-offline.sh scripts/check-v005-ui.sh
+          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh scripts/check-capture-offline.sh scripts/check-v005-ui.sh scripts/check-rooms.sh
           for script in scripts/build-speech-helper.sh scripts/verify-speech-bundle.sh scripts/check-speech-bundle-smoke.sh scripts/check-voice*.sh; do
             if [ -f "$script" ]; then
               bash -n "$script"
@@ -51,6 +51,9 @@ jobs:
 
       - name: Self-test CI artifact verification helper
         run: python3 scripts/ci/verify-build-artifacts.py --self-test
+
+      - name: Self-test the noisy-room voice gate
+        run: ./scripts/check-rooms.sh --self-test
 
       - name: Run offline privacy audit
         run: ./scripts/check-privacy.sh

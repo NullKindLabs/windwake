@@ -48,6 +48,39 @@ public struct ResponsesTokenUsage: Equatable, Sendable {
   }
 }
 
+extension ResponsesTokenUsage {
+  /// As it is priced; nil when it does not say what was sent.
+  var use: TokenUse? {
+    inputTokens.map { TokenUse(input: $0, cached: cachedInputTokens ?? 0, output: outputTokens ?? max(0, (totalTokens ?? $0) - $0)) }
+  }
+}
+
+/// What a request had used when it failed.
+final class LastUse: @unchecked Sendable {
+  private let lock = NSLock()
+  private var last: TokenUse?
+  var value: TokenUse? {
+    get { lock.withLock { last } }
+    set { lock.withLock { last = newValue } }
+  }
+}
+
+/// How a stream ended, for one that threw.
+private final class LastDiagnostics: @unchecked Sendable {
+  private let lock = NSLock()
+  private var last: ResponsesStreamDiagnostics?
+  var value: ResponsesStreamDiagnostics? {
+    get { lock.withLock { last } }
+    set { lock.withLock { last = newValue } }
+  }
+  /// An answer that began was paid for, however it ended.
+  func wasted(sent: Int) -> TokenUse? {
+    guard let value, value.eventCount > 0 else { return nil }
+    // Each token comes wrapped in an event many times its size.
+    return value.usage?.use ?? .estimate(sent: sent, received: value.bytesReceived / 4)
+  }
+}
+
 /// Bounds applied across the HTTP transport and SSE parser for Responses streaming.
 public struct ResponsesStreamLimits: Equatable, Sendable {
   public static let defaultMaxEventNameBytes = 128
@@ -232,6 +265,80 @@ public enum ReasoningEffort {
   }
 }
 
+public struct WebSearchCitation: Equatable, Sendable {
+  public let title: String?
+  public let url: URL
+  public init(title: String?, url: URL) { self.title = title; self.url = url }
+}
+
+public struct WebSearchOutcome: Equatable, Sendable {
+  public let text: String
+  public let didCompleteSearch: Bool
+  public let sources: [String]
+  public let citations: [WebSearchCitation]
+  public let usage: ResponsesTokenUsage?
+  public let diagnostics: ResponsesStreamDiagnostics
+  public init(
+    text: String, didCompleteSearch: Bool, sources: [String], citations: [WebSearchCitation],
+    usage: ResponsesTokenUsage? = nil, diagnostics: ResponsesStreamDiagnostics
+  ) {
+    self.text = text; self.didCompleteSearch = didCompleteSearch; self.sources = sources
+    self.citations = citations; self.usage = usage; self.diagnostics = diagnostics
+  }
+}
+
+public struct WebSearchRefused: Error, Equatable, Sendable {
+  public let statusCode: Int
+  public init(statusCode: Int) { self.statusCode = statusCode }
+}
+
+/// Remembers models that refused the hosted `web_search` tool for this app run only (never persisted).
+public enum WebSearchToolFlag {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var refused: Set<String> = []
+  public static func isUsable(for modelID: String) -> Bool {
+    lock.withLock { !refused.contains(modelID) }
+  }
+  public static func noteRefusal(status: Int, body: Data, of modelID: String) -> Bool {
+    guard status == 400 || status == 403 || status == 404 || status == 422 else { return false }
+    return noteRefusalMessage(String(decoding: body.prefix(4096), as: UTF8.self), of: modelID)
+  }
+  public static func noteRefusalMessage(_ message: String, of modelID: String) -> Bool {
+    let text = message.lowercased()
+    let mentionsTool = text.contains("web_search") || text.contains("tool_choice")
+      || text.contains("\"tools\"") || text.contains("hosted tool")
+    let saysUnsupported = text.contains("unsupported") || text.contains("not supported")
+      || text.contains("not available") || text.contains("not allowed") || text.contains("unknown tool")
+    guard mentionsTool || (text.contains("tool") && saysUnsupported) else { return false }
+    lock.withLock { _ = refused.insert(modelID) }
+    return true
+  }
+  public static func resetForTests() { lock.withLock { refused.removeAll() } }
+}
+
+/// Settings that only make a ChatGPT request faster. They are not promised for every plan and model,
+/// so a request that is turned down for one is asked again without it, and it is left out from then on.
+public enum SpeedField: String, CaseIterable, Sendable {
+  /// Lets OpenAI find what it has cached of the task's last request.
+  case cacheKey = "prompt_cache_key"
+  /// "Fast": answers sooner and uses the plan faster. Only when the user switched it on.
+  case tier = "service_tier"
+
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var refused: Set<String> = []
+  func isUsable(for modelID: String) -> Bool {
+    Self.lock.withLock { !Self.refused.contains(rawValue + "|" + modelID) }
+  }
+  /// Remembers what this answer turned down. False when it was about something else.
+  static func noteRefusal(status: Int, body: Data, of modelID: String, used: [SpeedField]) -> Bool {
+    guard status == 400 else { return false }
+    let text = String(decoding: body.prefix(4096), as: UTF8.self).lowercased()
+    let named = used.filter { text.contains($0.rawValue) }
+    lock.withLock { for field in named { refused.insert(field.rawValue + "|" + modelID) } }
+    return !named.isEmpty
+  }
+}
+
 /// Builds OpenAI Responses API requests per SIWC open-source preview contract.
 /// Explicitly omits Chat Completions fields, SIWC-unsupported fields, and system-role items in `input`.
 public enum ResponsesRequestBuilder {
@@ -243,6 +350,8 @@ public enum ResponsesRequestBuilder {
     credential: ProviderCredential,
     selection: ModelSelection,
     effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
     timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
   ) throws -> URLRequest {
     guard selection.provider == .chatGPT, selection.model.transport == .responses else {
@@ -272,11 +381,50 @@ public enum ResponsesRequestBuilder {
       "store": false,
       "stream": true,
     ]
-    if let effort = ReasoningEffort.value(effort, for: selection.modelID) {
-      body["reasoning"] = ["effort": effort]
-    }
+    applyOptions(to: &body, modelID: selection.modelID, effort: effort, cacheKey: cacheKey, isFast: isFast)
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
+  }
+
+  public static func webSearchRequest(
+    instructions: String,
+    user: String,
+    credential: ProviderCredential,
+    selection: ModelSelection,
+    cacheKey: String? = nil,
+    isFast: Bool = false,
+    timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
+  ) throws -> URLRequest {
+    var req = try request(
+      instructions: instructions, user: user, credential: credential, selection: selection,
+      effort: "low", cacheKey: cacheKey, isFast: isFast, timeoutInterval: timeoutInterval)
+    guard let raw = req.httpBody,
+      var body = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]
+    else { return req }
+    body["tools"] = [["type": "web_search"]]
+    body["tool_choice"] = "required"
+    body["include"] = ["web_search_call.action.sources"]
+    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    return req
+  }
+
+  /// Applies shared reasoning-effort and speed settings, omitting any field already refused by this model.
+  static func applyOptions(
+    to body: inout [String: Any],
+    modelID: String,
+    effort: String?,
+    cacheKey: String?,
+    isFast: Bool
+  ) {
+    if let effort = ReasoningEffort.value(effort, for: modelID) {
+      body["reasoning"] = ["effort": effort]
+    }
+    if let cacheKey, SpeedField.cacheKey.isUsable(for: modelID) {
+      body["prompt_cache_key"] = cacheKey
+    }
+    if isFast, SpeedField.tier.isUsable(for: modelID) {
+      body["service_tier"] = "priority"
+    }
   }
 }
 
@@ -333,8 +481,18 @@ public struct ResponsesSSEParser: Sendable {
   private let maxEvents: Int
 
   public private(set) var sawFirstTextDelta = false
+  /// Text that `takeNewText` has not handed out yet; collected only when somebody asks for it.
+  var passesDeltasOn = false
+  private var newText = ""
+  mutating func takeNewText() -> String {
+    defer { newText = "" }
+    return newText
+  }
   public private(set) var lastUsage: ResponsesTokenUsage?
   public private(set) var lastOutcome: ResponsesStreamOutcome?
+  public private(set) var completedWebSearchCall = false
+  public private(set) var webSearchSources: [String] = []
+  public private(set) var citations: [WebSearchCitation] = []
 
   public var stats: ParserStats {
     ParserStats(
@@ -595,6 +753,7 @@ public struct ResponsesSSEParser: Sendable {
           sawFirstTextDelta = true
         }
         deltaBuffer += delta
+        if passesDeltasOn { newText += delta }
       }
       return nil
 
@@ -635,10 +794,30 @@ public struct ResponsesSSEParser: Sendable {
       return nil
 
     case "response.output_item.added", "response.output_item.done":
-      if let item = object["item"] as? [String: Any], containsRefusal(inItem: item) {
-        sawRefusal = true
-        lastOutcome = .refused
-        throw Problem("The model refused this request. Nothing was executed.")
+      if let item = object["item"] as? [String: Any] {
+        if containsRefusal(inItem: item) {
+          sawRefusal = true
+          lastOutcome = .refused
+          throw Problem("The model refused this request. Nothing was executed.")
+        }
+        if effectiveType == "response.output_item.done" {
+          recordWebSearchMetadata(fromItem: item)
+        }
+      }
+      return nil
+
+    case "response.web_search_call.completed":
+      if let item = object["item"] as? [String: Any] {
+        recordWebSearchMetadata(fromItem: item)
+      } else if let action = object["action"] as? [String: Any] {
+        recordSearchCallAction(action, status: "completed")
+      }
+      // Without either, `response.output_item.done` says what kind of call it was.
+      return nil
+
+    case "response.output_text.annotation.added":
+      if let ann = object["annotation"] as? [String: Any] {
+        recordCitation(ann)
       }
       return nil
 
@@ -650,6 +829,7 @@ public struct ResponsesSSEParser: Sendable {
     case "response.incomplete":
       lastOutcome = .incomplete
       let responseObj = object["response"] as? [String: Any]
+      noteUsage(responseObj)
       let details = responseObj?["incomplete_details"] as? [String: Any]
       let reason = Self.sanitizedMessage(
         details?["reason"] as? String, maxLength: 160, secrets: secrets) ?? "unknown reason"
@@ -658,6 +838,7 @@ public struct ResponsesSSEParser: Sendable {
     case "response.failed":
       lastOutcome = .streamError
       let responseObj = object["response"] as? [String: Any]
+      noteUsage(responseObj)
       let errorObj = (responseObj?["error"] as? [String: Any]) ?? (object["error"] as? [String: Any])
       throw errorFromObject(errorObj, fallbackPrefix: "Response failed")
 
@@ -678,6 +859,7 @@ public struct ResponsesSSEParser: Sendable {
         )
         throw Problem("Incomplete response.completed payload (\(diag)). Nothing was executed.")
       }
+      noteUsage(responseObj)
       if let rawError = responseObj["error"], !(rawError is NSNull) {
         lastOutcome = .streamError
         throw errorFromObject(rawError as? [String: Any], fallbackPrefix: "Response completed with error")
@@ -708,6 +890,9 @@ public struct ResponsesSSEParser: Sendable {
         lastOutcome = .incomplete
         throw Problem("Response contained an incomplete or failed output item. Nothing was executed.")
       }
+      if let output = responseObj["output"] as? [[String: Any]] {
+        for item in output { recordWebSearchMetadata(fromItem: item) }
+      }
       let canonical = extractOutputText(from: responseObj)
       let buffered = doneTexts.isEmpty ? deltaBuffer : doneTexts.joined()
       let text = !canonical.isEmpty ? canonical : buffered
@@ -715,16 +900,56 @@ public struct ResponsesSSEParser: Sendable {
         lastOutcome = .malformed
         throw Problem("Empty response. Nothing was executed.")
       }
-      let usage = Self.extractUsage(from: responseObj["usage"] as? [String: Any])
-      lastUsage = usage
       lastOutcome = .completed
-      let result = ResponsesCompletion(text: text, tokens: usage?.totalTokens)
+      let result = ResponsesCompletion(text: text, tokens: lastUsage?.totalTokens)
       completed = result
       return result
 
     default:
       return nil
     }
+  }
+
+  private mutating func recordWebSearchMetadata(fromItem item: [String: Any]) {
+    let type = item["type"] as? String
+    if type == "web_search_call" {
+      let status = item["status"] as? String
+      recordSearchCallAction(item["action"] as? [String: Any], status: status)
+    } else if type == "message", let content = item["content"] as? [[String: Any]] {
+      for part in content {
+        guard let annotations = part["annotations"] as? [[String: Any]] else { continue }
+        for ann in annotations { recordCitation(ann) }
+      }
+    }
+  }
+
+  private mutating func recordSearchCallAction(_ action: [String: Any]?, status: String?) {
+    let actionType = action?["type"] as? String
+    // Missing action.type counts as "search"; other types (e.g. open_page, find_in_page) do not.
+    if status == "completed", actionType == nil || actionType == "search" {
+      completedWebSearchCall = true
+    }
+    if let sources = action?["sources"] as? [[String: Any]] {
+      for source in sources {
+        if let url = source["url"] as? String, !url.isEmpty, !webSearchSources.contains(url) {
+          webSearchSources.append(url)
+        }
+      }
+    }
+  }
+
+  private mutating func recordCitation(_ ann: [String: Any]) {
+    guard (ann["type"] as? String) == "url_citation",
+      let raw = ann["url"] as? String, let url = URL(string: raw),
+      let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
+    else { return }
+    let citation = WebSearchCitation(title: ann["title"] as? String, url: url)
+    if !citations.contains(citation) { citations.append(citation) }
+  }
+
+  /// It was used and is paid for, whether the answer is any good or not.
+  private mutating func noteUsage(_ response: [String: Any]?) {
+    lastUsage = Self.extractUsage(from: response?["usage"] as? [String: Any])
   }
 
   private func containsRefusal(inItem item: [String: Any]) -> Bool {
@@ -1017,7 +1242,102 @@ private final class TransportDiagnosticsCollector: @unchecked Sendable {
   }
 }
 
+/// Task-scoped timing hook notified once when the first non-empty streamed text delta arrives.
+/// Does not change when streamed text is considered complete.
+public enum ResponseTimingHook {
+  @TaskLocal public static var onFirstTextDelta: (@Sendable () -> Void)?
+  /// Every piece of the answer as it arrives, for whoever can use the beginning before the end is there.
+  @TaskLocal public static var onTextDelta: (@Sendable (String) -> Void)?
+  /// Notified with `true` when an image payload actually reaches transport, or `false` when it fell back to text-only.
+  @TaskLocal public static var onImageSent: (@Sendable (Bool) -> Void)?
+}
+
+/// Thrown internally when an image send is withdrawn right before transmission (revoked permission
+/// or a `.once` request rejected with HTTP 400 for an optional speed/effort field).
+struct ImageSendWithdrawn: Error {}
+
 public enum ResponsesClient {
+  /// Runs one hosted `web_search` Responses request and returns completion + search proof metadata.
+  /// Retries once if only a speed/reasoning option is rejected with HTTP 400.
+  public static func webSearch(
+    instructions: String,
+    user: String,
+    credential: ProviderCredential,
+    selection: ModelSelection,
+    cacheKey: String? = nil,
+    isFast: Bool = false,
+    transport: any HTTPTransport = Planner.defaultTransport,
+    limits: ResponsesStreamLimits = .default
+  ) async throws -> WebSearchOutcome {
+    guard WebSearchToolFlag.isUsable(for: selection.modelID) else {
+      throw WebSearchRefused(statusCode: 400)
+    }
+    return try await runWebSearch(
+      instructions: instructions, user: user, credential: credential, selection: selection,
+      cacheKey: cacheKey, isFast: isFast, allowRetry: true, transport: transport, limits: limits)
+  }
+
+  private static func runWebSearch(
+    instructions: String, user: String, credential: ProviderCredential, selection: ModelSelection,
+    cacheKey: String?, isFast: Bool, allowRetry: Bool, transport: any HTTPTransport,
+    limits: ResponsesStreamLimits
+  ) async throws -> WebSearchOutcome {
+    let clock = ContinuousClock(), started = clock.now
+    let token = try credential.bearerToken()
+    let request = try ResponsesRequestBuilder.webSearchRequest(
+      instructions: instructions, user: user, credential: credential, selection: selection,
+      cacheKey: cacheKey, isFast: isFast, timeoutInterval: limits.requestTimeout)
+    let (http, lines) = try await transport.streamLines(for: request, limits: limits.transportLimits, onEvent: { _ in })
+    guard http.statusCode == 200 else {
+      var err = Data()
+      for try await line in lines {
+        try Task.checkCancellation()
+        if err.count >= limits.maxErrorBodyBytes { break }
+        if !err.isEmpty { err.append(0x0A) }
+        err.append(contentsOf: line.utf8.prefix(limits.maxErrorBodyBytes - err.count))
+      }
+      if WebSearchToolFlag.noteRefusal(status: http.statusCode, body: err, of: selection.modelID) {
+        throw WebSearchRefused(statusCode: http.statusCode)
+      }
+      let used = SpeedField.allCases.filter {
+        $0.isUsable(for: selection.modelID) && ($0 == .tier ? isFast : cacheKey != nil)
+      }
+      let refusedSpeed = SpeedField.noteRefusal(status: http.statusCode, body: err, of: selection.modelID, used: used)
+      if allowRetry && refusedSpeed {
+        return try await runWebSearch(
+          instructions: instructions, user: user, credential: credential, selection: selection,
+          cacheKey: cacheKey, isFast: false, allowRetry: false, transport: transport, limits: limits)
+      }
+      throw ProviderHTTPErrorClassifier.error(
+        statusCode: http.statusCode, data: err, provider: .chatGPT, modelID: selection.modelID,
+        secrets: [token], retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"))
+    }
+    var parser = ResponsesSSEParser(secrets: [token], contentType: http.value(forHTTPHeaderField: "Content-Type"), limits: limits)
+    var completed: ResponsesCompletion?
+    do {
+      for try await line in lines {
+        try Task.checkCancellation()
+        if let done = try parser.feed(line: line) { completed = done; break }
+      }
+      let final = try completed ?? parser.finish()
+      let elapsed = clock.now - started
+      let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+      let diag = ResponsesStreamDiagnostics(
+        statusCode: 200, outcome: .completed, completedMs: ms,
+        eventCount: parser.stats.eventsDispatched, lineCount: parser.stats.linesReceived,
+        bytesReceived: parser.stats.bytesReceived, usage: parser.lastUsage)
+      return WebSearchOutcome(
+        text: final.text, didCompleteSearch: parser.completedWebSearchCall,
+        sources: parser.webSearchSources, citations: parser.citations,
+        usage: parser.lastUsage, diagnostics: diag)
+    } catch {
+      if WebSearchToolFlag.noteRefusalMessage(error.localizedDescription, of: selection.modelID) {
+        throw WebSearchRefused(statusCode: 400)
+      }
+      throw error
+    }
+  }
+
   /// Executes exactly one streaming Responses request; never retries after uncertain execution.
   public static func complete(
     instructions: String,
@@ -1025,7 +1345,10 @@ public enum ResponsesClient {
     credential: ProviderCredential,
     selection: ModelSelection,
     effort: String? = "low",
-    transport: any HTTPTransport = Planner.defaultTransport
+    cacheKey: String? = nil,
+    isFast: Bool = false,
+    transport: any HTTPTransport = Planner.defaultTransport,
+    limits: ResponsesStreamLimits = .default
   ) async throws -> ResponsesCompletion {
     try await completeWithDiagnostics(
       instructions: instructions,
@@ -1033,8 +1356,10 @@ public enum ResponsesClient {
       credential: credential,
       selection: selection,
       effort: effort,
+      cacheKey: cacheKey,
+      isFast: isFast,
       transport: transport,
-      limits: .default,
+      limits: limits,
       onDiagnostics: nil
     ).completion
   }
@@ -1047,7 +1372,77 @@ public enum ResponsesClient {
     credential: ProviderCredential,
     selection: ModelSelection,
     effort: String? = "low",
+    cacheKey: String? = nil,
+    isFast: Bool = false,
     transport: any HTTPTransport = Planner.defaultTransport,
+    limits: ResponsesStreamLimits = .default,
+    onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)? = nil
+  ) async throws -> ResponsesStreamResult {
+    let sent = instructions.utf8.count + user.utf8.count
+    let last = LastDiagnostics()
+    return try await Spending.shared.metered(selection, sent: sent, wasted: { last.wasted(sent: sent) }) {
+      let result = try await stream(
+        instructions: instructions, user: user, credential: credential, selection: selection, effort: effort,
+        cacheKey: cacheKey, isFast: isFast, transport: transport, limits: limits,
+        onDiagnostics: {
+          last.value = $0
+          onDiagnostics?($0)
+        })
+      return (result, result.diagnostics.usage?.use)
+    }
+  }
+
+  private static func stream(
+    instructions: String,
+    user: String,
+    credential: ProviderCredential,
+    selection: ModelSelection,
+    effort: String?,
+    cacheKey: String?,
+    isFast: Bool,
+    transport: any HTTPTransport,
+    limits: ResponsesStreamLimits,
+    onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)?
+  ) async throws -> ResponsesStreamResult {
+    try await streamRequest(
+      credential: credential,
+      selection: selection,
+      effort: effort,
+      cacheKey: cacheKey,
+      isFast: isFast,
+      allowRefusalRetry: true,
+      buildRequest: { activeEffort in
+        try ResponsesRequestBuilder.request(
+          instructions: instructions,
+          user: user,
+          credential: credential,
+          selection: selection,
+          effort: activeEffort,
+          cacheKey: cacheKey,
+          isFast: isFast,
+          timeoutInterval: limits.requestTimeout
+        )
+      },
+      transport: transport,
+      limits: limits,
+      onDiagnostics: onDiagnostics
+    )
+  }
+
+  /// Shared SSE execution and HTTP 400 refusal handling for text and multimodal Responses requests.
+  /// Always records refused optional fields so future requests omit them; checks `canSendImage` before
+  /// EVERY attempt (including retries) and withdraws cleanly when permission is gone.
+  static func streamRequest(
+    credential: ProviderCredential,
+    selection: ModelSelection,
+    effort: String?,
+    cacheKey: String?,
+    isFast: Bool,
+    allowRefusalRetry: Bool,
+    canSendImage: (@Sendable () -> Bool)? = nil,
+    isImageAttempt: Bool = false,
+    buildRequest: (String?) throws -> URLRequest,
+    transport: any HTTPTransport,
     limits: ResponsesStreamLimits = .default,
     onDiagnostics: (@Sendable (ResponsesStreamDiagnostics) -> Void)? = nil
   ) async throws -> ResponsesStreamResult {
@@ -1059,6 +1454,7 @@ public enum ResponsesClient {
     var fallbackHeadersMs: Double?
     var firstEventMs: Double?
     var firstTextDeltaMs: Double?
+    var notifiedFirstTextDelta = false
     var parserStats = ResponsesSSEParser.ParserStats(
       linesReceived: 0,
       commentLines: 0,
@@ -1105,14 +1501,14 @@ public enum ResponsesClient {
     do {
       try Task.checkCancellation()
       let token = try credential.bearerToken()
-      let request = try ResponsesRequestBuilder.request(
-        instructions: instructions,
-        user: user,
-        credential: credential,
-        selection: selection,
-        effort: effort,
-        timeoutInterval: limits.requestTimeout
-      )
+      let request = try buildRequest(effort)
+      // Check image permission at the very last moment after encoding/building the request.
+      if let canSendImage, !canSendImage() {
+        throw ImageSendWithdrawn()
+      }
+      if isImageAttempt {
+        ResponseTimingHook.onImageSent?(true)
+      }
       let (http, lines) = try await transport.streamLines(
         for: request,
         limits: limits.transportLimits,
@@ -1137,20 +1533,47 @@ public enum ResponsesClient {
           errorBodyBytes = errorBody.count
           if errorBody.count >= maxErrorBytes { break }
         }
-        // Turned down before anything ran, so asking again without the setting is safe.
-        if ReasoningEffort.value(effort, for: selection.modelID) != nil,
-          ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
+        // If the model rejects the picture itself (400/415/422), remember for this run and re-ask text-only.
+        if isImageAttempt,
+          ImageInputSupport.noteRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
         {
-          return try await completeWithDiagnostics(
-            instructions: instructions, user: user, credential: credential, selection: selection,
-            effort: nil, transport: transport, limits: limits, onDiagnostics: onDiagnostics)
+          throw ImageSendWithdrawn()
+        }
+        // Record refused optional fields before deciding whether retrying with image is allowed.
+        let refusedReasoning = ReasoningEffort.value(effort, for: selection.modelID) != nil
+          && ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
+        let used = SpeedField.allCases.filter {
+          $0.isUsable(for: selection.modelID) && ($0 == .tier ? isFast : cacheKey != nil)
+        }
+        let refusedSpeed = SpeedField.noteRefusal(
+          status: http.statusCode, body: errorBody, of: selection.modelID, used: used)
+        if refusedReasoning || refusedSpeed {
+          // For `.once` frames (`allowRefusalRetry == false`), withdraw the image and re-ask text-only.
+          guard allowRefusalRetry else {
+            throw ImageSendWithdrawn()
+          }
+          return try await streamRequest(
+            credential: credential,
+            selection: selection,
+            effort: refusedReasoning ? nil : effort,
+            cacheKey: cacheKey,
+            isFast: isFast,
+            allowRefusalRetry: allowRefusalRetry,
+            canSendImage: canSendImage,
+            isImageAttempt: isImageAttempt,
+            buildRequest: buildRequest,
+            transport: transport,
+            limits: limits,
+            onDiagnostics: onDiagnostics
+          )
         }
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,
           data: errorBody,
           provider: .chatGPT,
           modelID: selection.modelID,
-          secrets: [token]
+          secrets: [token],
+          retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
         )
       }
 
@@ -1167,15 +1590,25 @@ public enum ResponsesClient {
         }
       }
 
+      let onTextDelta = ResponseTimingHook.onTextDelta
+      parser.passesDeltasOn = onTextDelta != nil
       for try await line in lines {
         try Task.checkCancellation()
         let now = clock.now
         let completed = try parser.feed(line: line)
+        if let onTextDelta {
+          let text = parser.takeNewText()
+          if !text.isEmpty { onTextDelta(text) }
+        }
         if firstEventMs == nil, parser.stats.eventsDispatched > 0 {
           firstEventMs = elapsedMs(to: now)
         }
         if firstTextDeltaMs == nil, parser.sawFirstTextDelta {
           firstTextDeltaMs = elapsedMs(to: now)
+          if !notifiedFirstTextDelta {
+            notifiedFirstTextDelta = true
+            ResponseTimingHook.onFirstTextDelta?()
+          }
         }
         if let completed {
           parserStats = parser.stats
@@ -1195,6 +1628,10 @@ public enum ResponsesClient {
       }
       if firstTextDeltaMs == nil, parser.sawFirstTextDelta {
         firstTextDeltaMs = elapsedMs(to: now)
+        if !notifiedFirstTextDelta {
+          notifiedFirstTextDelta = true
+          ResponseTimingHook.onFirstTextDelta?()
+        }
       }
       parserStats = parser.stats
       usage = parser.lastUsage
@@ -1203,6 +1640,9 @@ public enum ResponsesClient {
         completion: completed,
         diagnostics: diagnosticSnapshot(at: now)
       )
+    } catch is ImageSendWithdrawn {
+      outcome = .cancelled
+      throw ImageSendWithdrawn()
     } catch is CancellationError {
       outcome = .cancelled
       throw CancellationError()

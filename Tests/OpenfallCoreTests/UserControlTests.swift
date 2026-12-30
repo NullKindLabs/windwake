@@ -224,6 +224,18 @@ import OpenfallCore
     }
   }
 
+  /// A nudge of the mouse is over soon; work in another app is not ours to interrupt.
+  func goesOnAfterTheUser() {
+    let nudge = TakeoverReturn(.pointerMoved(distance: 80), at: 10)
+    expect(!nudge.mayGoOn(at: 11, isAtTask: true) && nudge.mayGoOn(at: 11.3, isAtTask: true))
+    expect(!nudge.mayGoOn(at: 11.3, isAtTask: true, isPressing: true))
+    expect(!nudge.mayGoOn(at: 60, isAtTask: false), "the user is somewhere else")
+    var typing = nudge
+    typing.note(.key(isEscape: false), at: 12)
+    typing.note(.pointerMoved(distance: 5), at: 13)
+    expect(!typing.mayGoOn(at: 15, isAtTask: true) && typing.mayGoOn(at: 16.6, isAtTask: true))
+  }
+
   /// The app needs the real mouse and window server, so its wiring is checked in the source.
   func appIsWiredForTakeover() throws {
     let root = URL(fileURLWithPath: #filePath)
@@ -250,6 +262,7 @@ import OpenfallCore
     try await takeoverIgnoresPromptsAndClearsOnStop()
     detectorTellsUserFromAgentAndAccident()
     try await retryRunsAgainButSendDoesNot()
+    goesOnAfterTheUser()
     try appIsWiredForTakeover()
   }
 }

@@ -186,7 +186,7 @@ public struct SiteBook: Sendable {
     let scored = entries.compactMap { entry -> (entry: Entry, score: Double)? in
       var score = 0.0
       for (index, fit) in fits.enumerated() {
-        score += weights[index] * (entry.words.compactMap { fit[$0] }.max() ?? 0)
+        score += weights[index] * entry.words.reduce(0) { max($0, fit[$1] ?? 0) }
       }
       guard score > 0 else { return nil }
       // A page called "CI Dashboard" fits better than one that has both words in a long title.

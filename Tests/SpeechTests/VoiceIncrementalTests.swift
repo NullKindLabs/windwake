@@ -20,13 +20,21 @@ struct VoiceIncrementalTests {
     }
   }
 
+  private static var toneCursor = 0
+
   static func tone(frames: Int, amplitude: Float = 0.25) -> [Float] {
     let total = frames * SpeechSegmenter.frame
+    let syllable = 10 * SpeechSegmenter.frame  // 200 ms cycle (60 ms ~14 dB softer, 140 ms loud)
+    let softRun = 3 * SpeechSegmenter.frame
     var samples = [Float]()
     samples.reserveCapacity(total)
-    for i in 0..<total {
+    for _ in 0..<total {
+      let i = toneCursor
+      toneCursor += 1
+      let pos = i % syllable
+      let envelope: Float = pos < softRun ? 0.2 : 1.0
       let phase = 2 * Float.pi * 440 * Float(i) / Float(SpeechSegmenter.sampleRate)
-      samples.append(amplitude * sin(phase))
+      samples.append(amplitude * envelope * sin(phase))
     }
     return samples
   }
@@ -328,7 +336,9 @@ struct VoiceIncrementalTests {
     check(SpeechSegmenter.isFastStopPhrase("Stop."), "stop phrase recognized")
     check(SpeechSegmenter.isFastStopPhrase("Stop now."), "stop-now phrase recognized")
     check(SpeechSegmenter.isFastStopPhrase("never mind"), "cancel phrase recognized")
-    check(SpeechSegmenter.isFastStopPhrase("Close the bar"), "close bar phrase recognized")
+    check(
+      SpokenRequest.closesBar("Close the bar") && !SpeechSegmenter.isFastStopPhrase("Close the bar"),
+      "close bar phrase recognized separately from stop")
     check(
       !SpeechSegmenter.isFastStopPhrase("stop the music"),
       "stop prefix with an object is not an immediate stop phrase"

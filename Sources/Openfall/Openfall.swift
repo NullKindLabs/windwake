@@ -1,7 +1,24 @@
 import OpenfallCore
 import SwiftUI
 
-@main struct Openfall: App {
+@main enum Start {
+  static func main() {
+    // What a coding agent starts is no app: no window, no keychain and next to no memory.
+    if CommandLine.arguments.dropFirst().first == "--mcp" { AgentBridge.run() }
+    #if DEBUG
+      if ToolSmoke.isAsked { return ToolSmoke.run() }
+      if LanesSmoke.isAsked { return LanesSmoke.run() }
+      if ChainSmoke.isAsked { return ChainSmoke.run() }
+      if SketchSmoke.isAsked { return SketchSmoke.run() }
+      if WaitSmoke.isAsked { return WaitSmoke.run() }
+      if WindowSmoke.isAsked { return WindowSmoke.run() }
+      if HomeSmoke.isUnseen { return HomeSmoke.runUnseen() }
+    #endif
+    Openfall.main()
+  }
+}
+
+struct Openfall: App {
   @NSApplicationDelegateAdaptor private var delegate: AppDelegate
   @State private var model: AppModel
   @State private var appearance = AppearanceStore.shared
@@ -19,9 +36,13 @@ import SwiftUI
       if HomeSmoke.isAsked {
         AppDelegate.onDidFinishLaunching = {
           Task {
+            await WebSmoke.runIfAsked()
             await EarlySmoke.runIfAsked()
+            await DoorSmoke.runIfAsked()
+            await VoiceOrderSmoke.runIfAsked()
             await LiveSmoke.runIfAsked()
             AgentPointer.savePictureIfAsked()
+            Marks.savePictureIfAsked()
             await HomeSmoke.runIfAsked(model)
           }
         }
@@ -69,7 +90,7 @@ import SwiftUI
       }
     }
 
-    Window("Step by step", id: "steps") { Panel(model: model) }
+    Window("Step by step", id: "steps") { StepsWindow(model: model) }
       .windowResizability(.contentSize)
       .windowStyle(.hiddenTitleBar)
       .windowBackgroundDragBehavior(.enabled)
@@ -86,6 +107,15 @@ import SwiftUI
       MenuBarMark(phase: model.bar.phase)
     }
   }
+}
+
+/// Builds the step by step view only once its window is open. Built in the scene itself, its
+/// controllers were made again on every pass, asked macOS for permissions each time and, by
+/// changing while they were being read, called for the next pass at once.
+private struct StepsWindow: View {
+  let model: AppModel
+
+  var body: some View { Panel(model: model) }
 }
 
 private struct MenuBarMark: View {

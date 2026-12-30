@@ -103,6 +103,7 @@ private actor Script: AgentBrain {
     knowsSearchAddresses()
     try await findsOffScreenTagWithoutScrolling()
     try await findsFarDownInOneStep()
+    try await looksUpwardsFromTheEnd()
     try await saysWhenItIsNotThere()
     try await stopsLookingAtOnce()
     try await scrollsAsOftenAsItMoves()
@@ -266,6 +267,24 @@ private actor Script: AgentBrain {
     let prompts = await script.prompts
     expect(prompts.count == 2 && prompts[1].contains("Job 97") && prompts[1].contains("found “Job 97”"))
     expect(loop.log.count == 1 && loop.log[0].text == "Look for “Job 97”")
+  }
+
+  /// The list was left far down: what is not below is looked for above next, not below again.
+  func looksUpwardsFromTheEnd() async throws {
+    let world = BoardWorld()
+    (world.rows, world.top) = (100, 60)
+    let find = #"{"do":"find","text":"Job 7"}"#
+    let script = Script([find, find, #"{"do":"answer","text":"ok"}"#])
+    let loop = try await run(world, script, goal: "find job 7")
+    expect(loop.state == .finished("ok") && world.top <= 7, "\(loop.state) \(world.top)")
+    let prompts = await script.prompts
+    // Further up than one search reaches: it does not turn around halfway.
+    let long = BoardWorld()
+    (long.rows, long.top) = (260, 245)
+    let patient = Script([find, find, find, #"{"do":"answer","text":"ok"}"#])
+    _ = try await run(long, patient, goal: "find job 7")
+    expect(long.top <= 7, "\(long.top)")
+    expect(prompts[1].contains("find looks upwards next") && prompts[2].contains("found “Job 7”"))
   }
 
   func saysWhenItIsNotThere() async throws {

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// One control the agent may address by id. Ids are valid for one observation only.
@@ -18,12 +19,16 @@ public struct ScreenControl: Equatable, Sendable {
   public let isSearch: Bool
   /// What is typed now goes here. Only kept for fields.
   public let isFocused: Bool
+  /// What Return presses when it is typed here: the name of the form's button, "" for one without a
+  /// name. Nil when that is not known.
+  public let returnPresses: String?
   public init(
     id: Int, kind: Kind, label: String, value: String = "", isSecure: Bool = false,
     isAddressBar: Bool = false, isBrowserUI: Bool = false, isSearch: Bool = false,
-    isFocused: Bool = false
+    isFocused: Bool = false, returnPresses: String? = nil
   ) {
     self.isFocused = isFocused
+    self.returnPresses = returnPresses
     self.id = id
     self.kind = kind
     self.label = label
@@ -53,10 +58,14 @@ public struct ScreenState: Equatable, Sendable {
   public let hidden: Set<Int>
   /// There was more than could be read, so what is missing here may still exist.
   public let isPartial: Bool
+  /// Lines of the browser itself, such as the titles of other tabs. The page does not know them.
+  public let browserLines: Set<Int>
   public init(
     app: String, window: String, isBrowser: Bool = false, lines: [ScreenLine],
-    inView: Range<Int>? = nil, hidden: Set<Int> = [], isPartial: Bool = false
+    inView: Range<Int>? = nil, hidden: Set<Int> = [], isPartial: Bool = false,
+    browserLines: Set<Int> = []
   ) {
+    self.browserLines = browserLines
     self.inView = inView
     self.hidden = hidden
     self.isPartial = isPartial
@@ -114,8 +123,46 @@ public struct ScreenState: Equatable, Sendable {
     }
   }
 
+  /// The app, and in a browser the site too: what is read in one does not belong into another.
+  var place: String {
+    isBrowser ? app + "|" + (host ?? "") : app
+  }
+  /// The site that a browser shows, from its address bar.
+  var host: String? {
+    guard isBrowser, let address = controls.first(where: \.isAddressBar)?.value else { return nil }
+    let text = address.trimmingCharacters(in: .whitespaces)
+    guard !text.isEmpty, !text.contains(" ") else { return nil }
+    return URLComponents(string: text.contains("://") ? text : "https://" + text)?.host?.lowercased()
+  }
+  /// The form that a field stands in: the page with its address and title, and the next button below
+  /// the field, which is the one that sends it.
+  func form(around id: Int?) -> String {
+    let all = controls, address = all.first { $0.isAddressBar }?.value ?? ""
+    let place = id.flatMap { id in all.firstIndex { $0.id == id } }
+    let next = place.flatMap { all[$0...].firstIndex { $0.kind == .button && !$0.isBrowserUI } }
+    // Two forms can have buttons of the same name.
+    let button = next.map { next in "\(all[next].label)#\(all[..<next].count { $0.label == all[next].label })" }
+    return [self.place, String(address.prefix { $0 != "#" }), topic, button ?? ""].joined(separator: "|")
+  }
+  /// All that can be read here, as plain words, to find out where a text comes from.
+  var allWords: String {
+    " " + lines.map { AgentPolicy.words(Self.folded(Self.content($0), limit: 20_000)).joined(separator: " ") }
+      .joined(separator: " | ") + " "
+  }
+
+  /// The same for what the page itself shows, and so knows.
+  var pageWords: String {
+    let own = lines.indices.filter { index in
+      if case .control(let control) = lines[index], control.isBrowserUI { return false }
+      return !browserLines.contains(index)
+    }
+    return " " + own.map { AgentPolicy.words(Self.folded(Self.content(lines[$0]), limit: 20_000)).joined(separator: " ") }
+      .joined(separator: " | ") + " "
+  }
+
   /// A window title without its count of unread messages.
-  private static func topic(_ window: String) -> String {
+  var topic: String { Self.topic(window) }
+  public static func topic(_ window: String) -> String {
     window.replacing(/^\s*[\(\[]\d+\+?[\)\]]\s*/, with: "")
   }
 
@@ -126,7 +173,7 @@ public struct ScreenState: Equatable, Sendable {
 
   /// The control here that `id` was on `shown`. New rows above shift the numbers, so it goes by name,
   /// and only when the name means one control on both.
-  private func counterpart(of id: Int, on shown: ScreenState) -> Int? {
+  func counterpart(of id: Int, on shown: ScreenState) -> Int? {
     guard let then = shown.control(id) else { return nil }
     func isSame(_ control: ScreenControl) -> Bool {
       control.kind == then.kind && control.label == then.label && control.isSecure == then.isSecure
@@ -226,8 +273,8 @@ public struct ScreenState: Equatable, Sendable {
     return !part.isEmpty && plain(text).contains(part)
   }
 
-  private static func folded(_ text: String) -> String {
-    clean(text, 600).folding(
+  static func folded(_ text: String, limit: Int = 600) -> String {
+    clean(text, limit).folding(
       options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
       locale: Locale(identifier: "en_US_POSIX"))
   }
@@ -439,12 +486,78 @@ public enum AgentStep: Equatable, Sendable {
   case wait
   case answer(String)
   case ask(String)
+  /// Something for later: under a name, at a time, or once something is to be seen.
+  case keep(KeptOrder)
+  /// A command of the menu bar, from the menu down. The menus stay closed.
+  case menu([String])
+  /// Draws a ring and `text` at a control, for the user to do it. With `waits` the task goes on once
+  /// they have.
+  case show(id: Int, text: String, waits: Bool)
+  /// The same for a command of the menu bar, from the menu down.
+  case showMenu([String], text: String)
+  /// Places windows on the screen and reads back where they stand.
+  case arrange(WindowArrangement)
+  /// Draws shapes over every app without taking a click, or clears the drawing.
+  case draw([SketchShape], clear: Bool = false)
 
-  /// Acts on a control or the keyboard, so another such step may follow without a new decision.
-  /// The rest end what one look at the screen is good for.
+  /// True for steps that need no front app, screen read, or picture.
+  public var isScreenless: Bool {
+    switch self {
+    case .arrange, .draw: true
+    default: false
+    }
+  }
+
+  /// Effects recorded in `AgentActionDeduplicator` so they never run twice after a later failure.
+  var isRecordedOnce: Bool {
+    switch self {
+    case .arrange, .draw: true
+    default: false
+    }
+  }
+
+  /// May come after another step of the same reply, without a new decision.
   var canFollow: Bool {
     switch self {
-    case .click, .type, .press: true
+    case .click, .clickText, .openItem, .menu, .type, .press, .scroll, .find, .keep, .show, .showMenu, .arrange, .draw: true
+    default: false
+    }
+  }
+  /// Only points at things.
+  public var isShow: Bool {
+    switch self {
+    case .show, .showMenu: true
+    default: false
+    }
+  }
+  /// The user is to do something before the task goes on.
+  var waitsForUser: Bool {
+    switch self {
+    case .show(_, _, let waits): waits
+    case .showMenu: true
+    default: false
+    }
+  }
+  /// Uses the app instead of the user.
+  var usesApp: Bool {
+    switch self {
+    case .click, .clickText, .openItem, .menu, .type, .press: true
+    default: false
+    }
+  }
+  /// The control it is for, by its number.
+  var target: Int? {
+    switch self {
+    case .click(let id), .openItem(let id), .type(let id, _, _): id
+    case .scroll(_, let id): id
+    case .show(let id, _, _): id
+    default: nil
+    }
+  }
+  /// Leads to another app or page. Only the first step of a reply may do that.
+  var goesAway: Bool {
+    switch self {
+    case .open, .search, .url: true
     default: false
     }
   }
@@ -464,6 +577,8 @@ public enum AgentStep: Equatable, Sendable {
       return AgentPolicy.isRisky(control.label)
     case .clickText(let text):
       return AgentPolicy.isRisky(text)
+    case .menu(let path):
+      return AgentPolicy.isRisky(path.last ?? "")
     default:
       return false
     }
@@ -473,9 +588,13 @@ public enum AgentStep: Equatable, Sendable {
   func judged(on screen: ScreenState) -> (step: AgentStep, screen: ScreenState) {
     switch self {
     case .openItem(let id): return (.click(id), screen)
-    case .clickText(let text):
+    case .clickText, .menu:
       let id = (screen.controls.map(\.id).max() ?? 0) + 1
-      let control = ScreenControl(id: id, kind: .item, label: text)
+      let control: ScreenControl = switch self {
+      case .menu(let path): ScreenControl(id: id, kind: .menu, label: path.last ?? "")
+      case .clickText(let text): ScreenControl(id: id, kind: .item, label: text)
+      default: ScreenControl(id: id, kind: .item, label: "")
+      }
       return (
         .click(id),
         ScreenState(
@@ -486,10 +605,15 @@ public enum AgentStep: Equatable, Sendable {
     }
   }
 
+  var fieldID: Int? {
+    if case .type(let id, _, _) = self { return id }
+    return nil
+  }
+
   /// True when the step acts on what is in front, so an approval holds only for that screen.
   var actsOnScreen: Bool {
     switch self {
-    case .click, .clickText, .openItem, .type, .press, .scroll, .find: true
+    case .click, .clickText, .openItem, .menu, .type, .press, .scroll, .find: true
     default: false
     }
   }
@@ -530,6 +654,43 @@ public enum AgentStep: Equatable, Sendable {
     case .wait: return "Wait for the screen"
     case .answer(let text): return text
     case .ask(let text): return text
+    case .keep(let order):
+      let what = order.request.map { ": \(ScreenState.clean($0, 200))" } ?? ""
+      return (!order.isLater ? "" : order.isReminder ? "Remind you. " : "Keep for later. ") + order.title() + what
+    case .show(_, let text, let waits): return (waits ? "You: " : "Point out: ") + ScreenState.clean(text, 120)
+    case .menu(let path): return "Choose “\(ScreenState.clean(path.joined(separator: " → "), 100))”"
+    case .showMenu(let path, _): return "You: choose “\(ScreenState.clean(path.joined(separator: " → "), 100))” in the menu bar"
+    case .arrange(.all(let pattern)): return "Arrange all windows in \(pattern.rawValue)"
+    case .arrange(.these(let list)):
+      let items = list.map { placement -> String in
+        let who = placement.app ?? "front window"
+        return "\(who) \(Self.placeLabel(placement.place))"
+      }
+      return "Arrange " + items.joined(separator: ", ")
+    case .draw(let shapes, let clear):
+      if shapes.isEmpty { return clear ? "Clear drawing" : "Draw nothing" }
+      let noun = shapes.count == 1 ? "shape" : "shapes"
+      return (clear ? "Clear and draw" : "Draw") + " \(shapes.count) \(noun)"
+    }
+  }
+
+  private static func placeLabel(_ place: WindowPlacement.Place) -> String {
+    switch place {
+    case .left: "left"
+    case .right: "right"
+    case .top: "top"
+    case .bottom: "bottom"
+    case .topLeft: "top left"
+    case .topRight: "top right"
+    case .bottomLeft: "bottom left"
+    case .bottomRight: "bottom right"
+    case .leftThird: "left third"
+    case .middleThird: "middle third"
+    case .rightThird: "right third"
+    case .full: "full"
+    case .center: "center"
+    case .part(let r):
+      "\(Int((r.minX * 100).rounded())),\(Int((r.minY * 100).rounded())),\(Int((r.width * 100).rounded()))x\(Int((r.height * 100).rounded()))%"
     }
   }
 }
@@ -548,6 +709,9 @@ public struct StepOutcome: Equatable, Sendable {
     self.didWork = didWork
   }
 }
+
+/// Thrown when a step may have reached its target although no answer came back.
+public protocol MayHaveHappened: Error {}
 
 /// A click on a field put the cursor into another one, as search boxes that open a larger one do.
 /// Nothing was typed.
@@ -572,9 +736,44 @@ public struct FieldMoved: Error, LocalizedError {
   /// While the user has control nothing may be clicked, typed or brought to the front, and a step
   /// that is under way must end.
   func setUserHasControl(_ hasControl: Bool)
+  /// The names a command of the menu bar has in full, so that the rules see what will be chosen.
+  func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String]
+  /// Ends the wait of a step that shows something: the user says that it is done, or wants something else.
+  func endShow(isDone: Bool)
+  /// The drawing canvas size in its own units (1000 wide).
+  var canvas: CGSize { get }
+  /// True when the world accepts incremental `addSketch`/`finishSketch` calls per shape.
+  var streamsSketch: Bool { get }
+  /// Streams shapes into an in-progress drawing without waiting for the pen.
+  func addSketch(_ shapes: [SketchShape], to id: String)
+  /// Removes a previously streamed drawing (for example when final JSON disagrees with what streamed).
+  func removeSketch(_ id: String)
+  /// Clears the overlay drawing immediately.
+  func clearSketch(except id: String?)
+  /// Waits until a streamed drawing finishes.
+  func finishSketch(_ id: String) async -> ScreenToolResult
+  /// Hints before `observe()` whether another step is already planned.
+  func setNextIsPlanned(_ isPlanned: Bool)
+  /// Sets a predicate returning the control id of a planned next target, cleared after `observe()`.
+  func setPlannedTargetCheck(_ check: ((ScreenState) -> Int?)?)
+  /// Sets a predicate returning true when a planned finish proof text is newly visible, cleared after `observe()`.
+  func setFinishCheck(_ check: ((ScreenState) -> Bool)?)
 }
 
 extension AgentWorld {
+  public func endShow(isDone: Bool) {}
+  public var canvas: CGSize { CGSize(width: 1000, height: 625) }
+  public var streamsSketch: Bool { false }
+  public func addSketch(_ shapes: [SketchShape], to id: String) {}
+  public func removeSketch(_ id: String) {}
+  public func clearSketch(except id: String?) {}
+  public func finishSketch(_ id: String) async -> ScreenToolResult {
+    ScreenToolResult(isDone: false, text: "Drawing is not possible here.")
+  }
+  public func setNextIsPlanned(_ isPlanned: Bool) {}
+  public func setPlannedTargetCheck(_ check: ((ScreenState) -> Int?)?) {}
+  public func setFinishCheck(_ check: ((ScreenState) -> Bool)?) {}
+  public func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String] { path }
   public func setUserHasControl(_ hasControl: Bool) {}
   public func installedApps() -> [String] { [] }
   public func takeOutcome() -> StepOutcome? { nil }
@@ -597,6 +796,8 @@ public protocol AgentBrain: Sendable {
   func prepare() async
   /// The same brain, asked to think longer: the last step did not work.
   func thinkingHarder() -> any AgentBrain
+  /// It answers when it likes, as another program does, and must never be asked twice.
+  var takesItsTime: Bool { get }
   /// Reports coarse wait stages while replying when the brain supports them.
   func reply(
     system: String,
@@ -605,6 +806,7 @@ public protocol AgentBrain: Sendable {
   ) async throws -> (String, tokens: Int)
 }
 extension AgentBrain {
+  public var takesItsTime: Bool { false }
   public func prepare() async {}
   public func thinkingHarder() -> any AgentBrain { self }
   public func reply(
@@ -783,7 +985,6 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
   public let planGeneration: UInt64
   public let pendingConfirmationID: UUID?
   public let pendingQuestionID: UUID?
-  public let pendingVisualConsentID: UUID?
   public let queuedDirectiveCount: Int
   public let appliedDirectiveCount: Int
   /// Exact IDs of the applied directives retained in the session context, in application order.
@@ -807,7 +1008,6 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     planGeneration: UInt64,
     pendingConfirmationID: UUID?,
     pendingQuestionID: UUID?,
-    pendingVisualConsentID: UUID?,
     queuedDirectiveCount: Int,
     appliedDirectiveCount: Int,
     appliedDirectiveIDs: [UUID] = [],
@@ -828,7 +1028,6 @@ public struct AgentSessionSnapshot: Equatable, Sendable {
     self.planGeneration = planGeneration
     self.pendingConfirmationID = pendingConfirmationID
     self.pendingQuestionID = pendingQuestionID
-    self.pendingVisualConsentID = pendingVisualConsentID
     self.queuedDirectiveCount = queuedDirectiveCount
     self.appliedDirectiveCount = appliedDirectiveCount
     self.appliedDirectiveIDs = appliedDirectiveIDs

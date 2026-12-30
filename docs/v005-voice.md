@@ -54,6 +54,9 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   patient mode, when the sentence begins with something risky, or while the microphone only waits for
   the name. `EarlyRequest` holds the rules; `Openfall --early-speech` (debug build) plays them through
   the real bar, tracker and loop.
+- **Whisper starts in the pause:** 0.2 s into the quiet the phrase goes to Whisper (`EarlyFinal`). Its text is
+  used only if nothing but quiet followed; otherwise the whole phrase is read again. The time it took
+  counts towards the short wait before a task starts.
 - **Memory:** nearly all of it is the speech model, in its own process (Whisper Large v3: 1.6 GB, now
   1.3 GB; Small: 430 MB, now 350 MB). `build-speech-helper.sh` loads it without the second decoding
   state that nothing used. The model loads when the microphone opens and goes 20 seconds after it
@@ -69,6 +72,10 @@ Whisper/Parakeet fallback is reported explicitly. No audio or transcript leaves 
   The copy takes as much disk as the model (about 1.1 GB for Large v3) and is only written when 10 GB
   stay free. The helper compares both ends of every tensor and the total size with the model; if
   anything differs, or there is no copy, it loads the model as before.
+- **One pass over the sound:** whisper.cpp encoded the first 30 seconds twice when it had to find the
+  language: once for that, once for the text. `scripts/patches/whisper-encode-once.patch` keeps the first
+  result, which is the same down to the last bit. Large v3 on an M4 Pro: about 0.5 seconds less for every
+  sentence (1.5 s → 0.9 s), with the same text and language in 14 of 14 recordings in five languages.
 - **Safe partial/final dedup:** Already-emitted clauses are not emitted again on repeated partials
   or when the final transcript matches them (`SpeechFinalUpdate.duplicateSuppressed`, empty
   `stableClauses`). Prefix extensions on final emit only `uncommittedTail`. Identical final

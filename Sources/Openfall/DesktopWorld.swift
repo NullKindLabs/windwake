@@ -25,6 +25,8 @@ struct ScreenRead: Sendable {
   var isBusy = false
   /// Characters of plain text on the page. Menus and links are often there long before the content.
   var pageText = 0
+  /// There was no window to read.
+  var isGone = false
   /// A synthetic field that opens search through a verified app shortcut when AX exposes none.
   var searchFallbackID: Int?
   /// True when a search field was readable on this screen.
@@ -92,23 +94,24 @@ enum ScreenReader {
     func text(_ node: AXUIElement) -> String {
       guard left > 0 else { return "" }
       left -= 1
-      let role = string(attribute(node, kAXRoleAttribute))
-      if isSecure(role: role, subrole: string(attribute(node, kAXSubroleAttribute))) { return "" }
+      // The value comes after the check that this is no password field.
+      let known = attributes(
+        node, [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute])
+      let role = string(known[0])
+      if isSecure(role: role, subrole: string(known[1])) { return "" }
       if role == "AXStaticText" || kind(role) == .field {
         let value = string(attribute(node, kAXValueAttribute))
         if !value.isEmpty { return value }
       }
-      let name = label(
-        title: string(attribute(node, kAXTitleAttribute)),
-        detail: string(attribute(node, kAXDescriptionAttribute)), placeholder: "")
+      let name = label(title: string(known[2]), detail: string(known[3]), placeholder: "")
       if !name.isEmpty { return name }
-      return ((attribute(node, kAXChildrenAttribute) as? [AXUIElement]) ?? []).map(text)
+      return ((known[4] as? [AXUIElement]) ?? []).map(text)
         .filter { !$0.isEmpty }.joined(separator: " ")
     }
     return text(element)
   }
 
-  fileprivate static func kind(_ role: String) -> ScreenControl.Kind? {
+  static func kind(_ role: String) -> ScreenControl.Kind? {
     switch role {
     case "AXButton", "AXDisclosureTriangle": .button
     case "AXLink": .link
@@ -124,6 +127,25 @@ enum ScreenReader {
 
   static func isSecure(role: String, subrole: String) -> Bool {
     subrole == "AXSecureTextField" || role == "AXSecureTextField"
+  }
+
+  /// Only indeterminate spinners count as busy; determinate bars (disk usage, playback position,
+  /// long downloads) expose a numeric value and do not stall observation.
+  static func isBusyIndicator(role: String, subrole: String, value: Any?) -> Bool {
+    if role == kAXBusyIndicatorRole { return true }
+    guard role == kAXProgressIndicatorRole, subrole != "AXRelevanceIndicator" else { return false }
+    if let value {
+      if value is NSNull { return true }
+      let ref = value as CFTypeRef
+      if CFGetTypeID(ref) == AXValueGetTypeID() && AXValueGetType(ref as! AXValue) == .axError {
+        return true
+      }
+      if value is NSNumber { return false }
+      if let text = value as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return false
+      }
+    }
+    return true
   }
 
   static func label(title: String, detail: String, placeholder: String) -> String {
@@ -152,6 +174,21 @@ enum ScreenReader {
     var value: CFTypeRef?
     return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
   }
+  /// Several at once: every question to an app is a trip to it and back. One it does not know is nil.
+  static func attributes(_ element: AXUIElement, _ keys: [String]) -> [Any?] {
+    var raw: CFArray?
+    guard
+      AXUIElementCopyMultipleAttributeValues(
+        element, keys as CFArray, AXCopyMultipleAttributeOptions(), &raw) == .success,
+      let values = raw as? [Any], values.count == keys.count
+    else { return keys.map { attribute(element, $0) } }
+    return values.map { value in
+      // An error stands where a value is missing.
+      let ref = value as CFTypeRef
+      return CFGetTypeID(ref) == AXValueGetTypeID() && AXValueGetType(ref as! AXValue) == .axError || value is NSNull
+        ? nil : value
+    }
+  }
   static func element(_ value: CFTypeRef?) -> AXUIElement? {
     guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
     return (value as! AXUIElement)
@@ -159,13 +196,17 @@ enum ScreenReader {
   static func window(of pid: pid_t) -> AXUIElement? {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, axTimeout)
-    return element(attribute(app, kAXFocusedWindowAttribute))
-      ?? element(attribute(app, kAXMainWindowAttribute))
+    // While the screen is locked an app names itself as its window, without an end.
+    let window = element(attribute(app, kAXFocusedWindowAttribute)) ?? element(attribute(app, kAXMainWindowAttribute))
+    return window.flatMap { CFEqual($0, app) ? nil : $0 }
   }
 
   /// Walks the front window depth first, which is reading order, keeping what is in view.
   /// The titles of other tabs and the bookmarks bar are left out unless the task is about them.
-  static func read(pid: pid_t, app: String, browser: Bool, tabs: Bool = true) -> ScreenRead {
+  /// `window` is one that is read wherever it is; without it, the one in front.
+  static func read(
+    pid: pid_t, app: String, browser: Bool, tabs: Bool = true, window wanted: AXUIElement? = nil
+  ) -> ScreenRead {
     var lines: [ScreenLine] = []
     var elements: [Int: AXRef] = [:]
     var hasPage = false
@@ -173,16 +214,18 @@ enum ScreenReader {
     var address: URL?
     var isBusy = false
     var pageText = 0
-    guard let window = window(of: pid) else {
+    if let wanted { AXUIElementSetMessagingTimeout(wanted, axTimeout) }
+    let known = wanted.flatMap { string(attribute($0, kAXRoleAttribute)).isEmpty ? nil : $0 }
+    guard let window = wanted == nil ? window(of: pid) : known else {
       return ScreenRead(
         state: ScreenState(
           app: app, window: "", isBrowser: browser,
           lines: [.text("(no window is open or exposed to Accessibility)")]),
-        elements: [:], pid: pid, hasPage: false)
+        elements: [:], pid: pid, hasPage: false, isGone: true)
     }
-    let title = string(attribute(window, kAXTitleAttribute))
-    let bounds = frame(
-      attribute(window, kAXPositionAttribute), attribute(window, kAXSizeAttribute))
+    let about = attributes(window, [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+    let title = string(about[0])
+    let bounds = frame(about[1], about[2])
     let deadline = ContinuousClock.now + .seconds(3)
     var visited = 0
     var lastText = ""
@@ -212,6 +255,15 @@ enum ScreenReader {
       let (controls, places) = (kept.map { lines[$0] }, kept.map { marks[$0] })
       lines.replaceSubrange(start..., with: controls)
       marks.replaceSubrange(start..., with: places)
+    }
+
+    /// Without a name of its own, a box that holds nothing, very much, or only one control is no item.
+    func couldBeItem(label: String, inner: String, after slot: Int) -> Bool {
+      guard label.isEmpty else { return true }
+      let name = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !name.isEmpty, name.count <= 400 else { return false }
+      let nested = lines[slot...].compactMap { if case .control(let control) = $0 { control.label } else { nil } }
+      return nested.count <= 6 && nested != [name]
     }
 
     func walk(_ node: AXUIElement, depth: Int, inPage: Bool) -> String {
@@ -247,8 +299,9 @@ enum ScreenReader {
         hasPage = true
         // Absent in some browsers, which then count as still loading.
         if !inPage {
-          isLoaded = isLoaded && attribute(node, "AXLoaded") as? Bool == true
-          if address == nil { address = attribute(node, kAXURLAttribute) as? URL }
+          let state = attributes(node, ["AXLoaded", kAXURLAttribute])
+          isLoaded = isLoaded && state[0] as? Bool == true
+          if address == nil { address = state[1] as? URL }
         }
       }
       // Chromium gives what is scrolled away no size, other browsers a place outside the window.
@@ -281,7 +334,7 @@ enum ScreenReader {
         children = (element(attribute(node, kAXHeaderAttribute)).map { [$0] } ?? []) + rows
       }
 
-      if isVisible, role == kAXProgressIndicatorRole || role == kAXBusyIndicatorRole { isBusy = true }
+      if isVisible, Self.isBusyIndicator(role: role, subrole: subrole, value: values[4]) { isBusy = true }
       if role == "AXStaticText" {
         guard isVisible || page else { return "" }
         let text = string(values[4]).isEmpty ? label : string(values[4])
@@ -334,14 +387,17 @@ enum ScreenReader {
         // A file in a list is a field with its name in it.
         return isText && label.isEmpty ? String(value.prefix(maxItemLabel)) : label
       }
+      let slot = lines.count
+      let inner = children.map { walk($0, depth: depth + 1, inPage: page) }.filter { !$0.isEmpty }
+        .joined(separator: " ")
       let isRow = !page && Self.isRow(role)
+      // Whether it can be pressed is one more question to the app, and most boxes hold nothing or far
+      // too much to be one thing to press. So it comes last, and only where the answer matters.
       if kind == nil, enabled, isVisible || page, !(browser && !page), !neverItems.contains(role),
-        isRow || isPressable(node)
+        couldBeItem(label: label, inner: inner, after: slot), isRow || isPressable(node)
       {
-        let slot = lines.count
-        put(.text(""), node, page: page, visible: isVisible)
-        let inner = children.map { walk($0, depth: depth + 1, inPage: page) }.filter { !$0.isEmpty }
-          .joined(separator: " ")
+        lines.insert(.text(""), at: slot)
+        marks.insert(Mark(ref: AXRef(element: node), isPage: page, isVisible: isVisible), at: slot)
         let name = (label.isEmpty ? inner : label).trimmingCharacters(in: .whitespacesAndNewlines)
         let nested = lines[(slot + 1)...].compactMap {
           if case .control(let control) = $0 { control.label } else { nil }
@@ -365,16 +421,11 @@ enum ScreenReader {
         lastText = name
         return name
       }
-      var inner: [String] = []
-      for child in children {
-        let text = walk(child, depth: depth + 1, inPage: page)
-        if !text.isEmpty { inner.append(text) }
-      }
       // An image or a group that is only described by its label.
       if inner.isEmpty, children.isEmpty, !label.isEmpty, isVisible || page {
         add(label, node, page: page, visible: isVisible)
       }
-      return inner.isEmpty ? label : inner.joined(separator: " ")
+      return inner.isEmpty ? label : inner
     }
     _ = walk(window, depth: 0, inPage: false)
     if lines.isEmpty && elements.isEmpty {
@@ -389,7 +440,8 @@ enum ScreenReader {
         app: app, window: title, isBrowser: browser, lines: lines,
         inView: seen.first.map { $0..<(seen.last! + 1) },
         hidden: Set(marks.indices.filter { marks[$0].isPage && !marks[$0].isVisible }),
-        isPartial: isPartial),
+        isPartial: isPartial,
+        browserLines: browser ? Set(marks.indices.filter { !marks[$0].isPage }) : []),
       elements: elements, places: marks.map(\.ref), pid: pid, hasPage: hasPage, isLoaded: hasPage && isLoaded,
       address: address, isBusy: isBusy, pageText: pageText)
   }
@@ -471,6 +523,9 @@ enum ScreenReader {
   private var browser: URL?
   /// What was on screen before a step that should change it.
   private var before: ScreenState?
+  /// How long the last step may take to show anything. A key works at once or not at all; a page that
+  /// was asked for has to come from far away.
+  private var patience = Duration.milliseconds(900)
   /// The page just asked for. It is empty at first, and calls itself loaded before its data is there.
   private var newPage: URL?
   /// The page that was there before it.
@@ -481,6 +536,29 @@ enum ScreenReader {
   /// Nothing has been done yet, so what is on screen has been there all along.
   private var isUntouched = false
   private var tabs = true
+  /// What kind of wait policy applies to the next `observe()`.
+  private var restTrigger: ScreenRestTrigger = .untouched
+  /// Optional stopwatch owned by the world; the bar/loop mark milestones on it.
+  let stepClock = StepClock()
+  /// Optional predicate returning the control id of a planned next target on `screen`.
+  /// Cleared after each `observe()`.
+  var plannedTargetCheck: ((ScreenState) -> Int?)?
+  /// Optional predicate returning true when a planned finish proof text is newly visible.
+  /// Cleared after each `observe()`.
+  var finishCheck: ((ScreenState) -> Bool)?
+  /// Set to true only when the next step is already planned; enables shorter unchanged-click patience.
+  /// Cleared after each `observe()`.
+  var nextIsPlanned = false
+
+  var canvas: CGSize { Sketch.shared.canvas }
+  var streamsSketch: Bool { true }
+  func addSketch(_ shapes: [SketchShape], to id: String) { Sketch.shared.add(shapes, to: id) }
+  func removeSketch(_ id: String) { Sketch.shared.remove(id) }
+  func clearSketch(except id: String?) { Sketch.shared.clear(except: id) }
+  func finishSketch(_ id: String) async -> ScreenToolResult { await Sketch.shared.finish(id) }
+  func setNextIsPlanned(_ isPlanned: Bool) { nextIsPlanned = isPlanned }
+  func setPlannedTargetCheck(_ check: ((ScreenState) -> Int?)?) { plannedTargetCheck = check }
+  func setFinishCheck(_ check: ((ScreenState) -> Bool)?) { finishCheck = check }
 
   /// The user is using the Mac: nothing may be posted or brought forward.
   private var userHasControl = false
@@ -512,16 +590,40 @@ enum ScreenReader {
     oldPage = nil
     fallbackSearchValues = [:]
     isUntouched = true
+    restTrigger = .untouched
+    plannedTargetCheck = nil
+    finishCheck = nil
+    nextIsPlanned = false
+    stepClock.resetIfEnded()
     listen(to: current)
   }
 
   func end() {
     pointer?.finish()
+    guide?.finish(.left)
     last = nil
     fallbackSearchValues = [:]
+    plannedTargetCheck = nil
+    finishCheck = nil
+    nextIsPlanned = false
+    stepClock.markEnd(kind: .done)
+    #if DEBUG
+      appendTrace(stepClock.traceText())
+    #endif
     listen(to: nil)
     onStatus?("")
   }
+
+  #if DEBUG
+    private func appendTrace(_ text: String) {
+      guard let flag = CommandLine.arguments.firstIndex(of: "--trace"),
+        CommandLine.arguments.indices.contains(flag + 1),
+        let file = FileHandle(forWritingAtPath: CommandLine.arguments[flag + 1])
+      else { return }
+      file.seekToEndOfFile()
+      file.write(Data(text.utf8))
+    }
+  #endif
 
   private func listen(to app: NSRunningApplication?) {
     guard changes?.pid != app?.processIdentifier else { return }
@@ -551,6 +653,34 @@ enum ScreenReader {
     // It may have been installed while Windwake was running.
     return found() ?? (InstalledApps.refresh() ? found() : nil)
   }
+  /// The window and, in a browser, the site the task last read are still what is in front. The user may
+  /// have gone to read something else in the same app.
+  func isWhereTaskWas() async -> Bool {
+    // Nothing was read yet, so nothing can have changed.
+    guard let app = current, let last, last.pid == app.processIdentifier else { return true }
+    let pid = app.processIdentifier
+    guard last.state.isBrowser else {
+      switch (seenWindow, ScreenReader.window(of: pid)) {
+      case (nil, nil): return true
+      case (let seen?, let now?): return CFEqual(seen, now)
+      default: return false
+      }
+    }
+    let name = last.state.app
+    let now = await Task.detached(priority: .userInitiated) {
+      ScreenReader.read(pid: pid, app: name, browser: true, tabs: false)
+    }.value
+    // Another tab of the same site has another address, and mostly another title. A page that only
+    // counts its mails anew, or notes something behind the address, is still the same.
+    func page(_ url: URL?) -> String? { url.map { ($0.host() ?? "") + $0.path() } }
+    guard let was = page(last.address), let there = page(now.address), was == there else { return false }
+    return last.address?.query() == now.address?.query() && last.address?.fragment() == now.address?.fragment()
+      || ScreenState.topic(last.state.window) == ScreenState.topic(now.state.window)
+  }
+  private var seenWindow: AXUIElement?
+
+  /// The app the task works in now.
+  var currentPID: pid_t? { current?.processIdentifier }
   func installedApps() -> [String] { Desktop.apps.keys.sorted() }
 
   private var outcome: StepOutcome?
@@ -607,63 +737,223 @@ enum ScreenReader {
 
     let clock = ContinuousClock()
     let start = clock.now
-    let end = start + .milliseconds(isFirst ? 12000 : expectsWebContent ? 5000 : 1500)
-    let (before, newPage, oldPage) = (before, newPage, oldPage)
+    let before = self.before
+    let newPage = self.newPage
+    let oldPage = self.oldPage
+    let patience = self.patience
+    let plannedCheck = self.plannedTargetCheck
+    let finishCheck = self.finishCheck
+    let nextIsPlanned = self.nextIsPlanned
+    let wasBusyBefore = last?.isBusy ?? false
+    let wasUnloadedBefore = last.map { $0.hasPage && !$0.isLoaded } ?? false
+    let wasFinishCheck = finishCheck != nil
+    let trigger: ScreenRestTrigger = wasFinishCheck ? .finishCheck : self.restTrigger
     self.before = nil
     self.newPage = nil
-    // How long a screen that says what changes must be still, and how often another one is read.
-    let rest: Duration = .milliseconds(newPage != nil ? 350 : expectsWebContent ? 120 : 60)
-    let pause: Duration = .milliseconds(expectsWebContent ? 250 : 120)
+    self.plannedTargetCheck = nil
+    self.finishCheck = nil
+    self.nextIsPlanned = false
+    defer {
+      self.plannedTargetCheck = nil
+      self.finishCheck = nil
+      self.nextIsPlanned = false
+    }
     // The first look at an app that was already in front: there is nothing to wait for.
-    let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil
+    let isUntouched = isUntouched && wasInFront && !isFirst && before == nil && newPage == nil && !wasFinishCheck
     self.isUntouched = false
+    self.restTrigger = .navigationOrDefault
 
+    let hasObserver = changes?.observerInstalled ?? false
+    let reportsChangesWell = hasObserver && (changes?.hasEverChanged ?? false)
+    let restConfig = ScreenRestConfig(
+      trigger: trigger,
+      isFirstActivation: isFirst,
+      expectsWebContent: expectsWebContent,
+      embeddedWebApp: embeddedWebApp,
+      hasObserver: hasObserver,
+      reportsChangesWell: reportsChangesWell,
+      expectsNewPage: newPage != nil,
+      wasBusyBefore: wasBusyBefore,
+      wasUnloadedBefore: wasUnloadedBefore,
+      nextIsPlanned: nextIsPlanned,
+      heardBeforeStep: heard,
+      isUntouched: isUntouched,
+      patienceMs: StepClock.milliseconds(patience),
+      deadlineMs: isFirst ? 12_000 : expectsWebContent ? 5_000 : 1_500,
+      restMs: newPage != nil ? 350 : expectsWebContent ? 120 : 60,
+      pauseMs: wasFinishCheck ? 80 : (expectsWebContent ? 250 : 120))
+    let end = start + .milliseconds(restConfig.deadlineMs)
+    var restMachine = ScreenRest(config: restConfig)
+    let readKind: StepClock.ReadKind = wasFinishCheck ? .finishCheck : (isUntouched ? .initial : .settle)
+
+    func waitReason(for reason: ScreenRestReason) -> StepClock.WaitReason {
+      switch reason {
+      case .waitForSettle: .settle
+      case .waitForLoading, .waitForPageArrival: .pageLoad
+      case .waitForPatience: .postClick
+      case .waitForChange: .changeNotify
+      default: wasFinishCheck ? .finishCheck : .poll
+      }
+    }
+
+    struct TargetSighting {
+      let label: String
+      let kind: ScreenControl.Kind
+      let frame: CGRect
+      let window: String
+      let address: URL?
+    }
+
+    func plannedTargetFrame(in snapshot: ScreenRead) async -> TargetSighting? {
+      guard let plannedCheck, let id = plannedCheck(snapshot.state),
+        let control = snapshot.state.control(id), !control.isSecure,
+        let ref = snapshot.elements[id]
+      else { return nil }
+      let rect = await Task.detached(priority: .userInitiated) {
+        Self.frame(of: ref.element)
+      }.value
+      guard let rect, rect.width > 1, rect.height > 1 else { return nil }
+      return TargetSighting(
+        label: control.label,
+        kind: control.kind,
+        frame: rect,
+        window: snapshot.state.window,
+        address: snapshot.address)
+    }
+
+    func isSameSighting(_ a: TargetSighting?, _ b: TargetSighting?) -> Bool {
+      guard let a, let b else { return false }
+      return a.label == b.label && a.kind == b.kind
+        && a.window == b.window && a.address == b.address
+        && abs(a.frame.minX - b.frame.minX) <= 1
+        && abs(a.frame.minY - b.frame.minY) <= 1
+        && abs(a.frame.width - b.frame.width) <= 1
+        && abs(a.frame.height - b.frame.height) <= 1
+    }
+
+    let initialTargetSighting: TargetSighting? =
+      if let last { await plannedTargetFrame(in: last) } else { nil }
+    var previousTargetSighting = initialTargetSighting
     var previous: ScreenRead?
     var retries = 0
-    while true {
-      // Not longer than one pause at a time: a page with a clock never rests.
-      if !isUntouched { try await changes?.settle(for: rest, until: min(end, clock.now + pause)) }
+
+    // Pre-read settle wait only when ScreenRest says not to overlap the first read.
+    let startAction = restMachine.startAction()
+    if !startAction.startReadImmediately, let settleForMs = startAction.settleForMs {
+      let waitStart = clock.now
+      let until = min(end, start + .milliseconds(startAction.untilMs ?? restConfig.pauseMs))
+      try await changes?.settle(for: .milliseconds(settleForMs), until: until)
+      stepClock.recordWait(
+        reason: waitReason(for: startAction.reason),
+        durationMs: StepClock.milliseconds(clock.now - waitStart),
+        endedByEvent: false)
+    }
+
+    outer: while true {
       if pageFlag != nil, !isUntouched {
         _ = activatePageAccessibility(app, flag: pageFlag)
       }
-      let mark = changes?.count
+      let markBefore = changes?.count
+      let readStart = clock.now
       let next = await read()
-      let age = clock.now - start
+      let readDone = clock.now
+      let readMs = StepClock.milliseconds(readDone - readStart)
       // Another app can take the front while this one comes forward. Try again, but do not
       // fight a user who went elsewhere.
       if !app.isActive, !userHasControl, retries < 3, next.elements.isEmpty, clock.now < end {
+        stepClock.recordRead(kind: .poll, durationMs: readMs, isSameAsPrevious: false, isSettled: false)
         retries += 1
         Self.bringForward(app)
+        let waitStart = clock.now
         try await Task.sleep(for: .milliseconds(400))
+        stepClock.recordWait(
+          reason: .retryFocus,
+          durationMs: StepClock.milliseconds(clock.now - waitStart),
+          endedByEvent: false)
         continue
       }
       _ = recordPageRead(app, flag: pageFlag, read: next)
-      // Settled means still, or two equal reads in a row for an app that does not say.
-      let isStill = mark != nil && changes?.count == mark && (mark! > heard || isUntouched)
-      let isSame = previous.map { $0.state == next.state } ?? false
-      // A loaded page with a clock or live numbers never stands still; its controls do.
-      let isLive = next.isLoaded && age > .milliseconds(600) && previous.map { $0.shape == next.shape } ?? false
-      let pageReady = !expectsWebContent || next.hasPage || (embeddedWebApp && next.hasSearchField)
-      let isSettled = (isStill || isSame || isLive) && pageReady
-      // A page that was asked for gets time to fetch its data, unless it is plainly there.
-      let isThere = newPage.map { age > .milliseconds(1500) || Self.hasArrived(next, at: $0, from: oldPage) } ?? true
-      previous = next
-      // Bound waiting when an embedded WebView never exposes a search field or web area.
-      if embeddedWebApp, pageAccess[pid]?.tracker.isExhausted == true,
-        !next.hasPage, !next.hasSearchField
-      {
-        break
+      let matchesPrev = previous.map { $0.state == next.state } ?? false
+      let matchesPrevShape = previous.map { $0.shape == next.shape } ?? false
+      let matchesPrevAddress = previous.map { $0.address == next.address } ?? true
+      let currentTargetSighting = await plannedTargetFrame(in: next)
+      let targetStable = isSameSighting(previousTargetSighting, currentTargetSighting)
+      previousTargetSighting = currentTargetSighting
+      // Sample events AFTER awaiting `plannedTargetFrame` so nothing arriving in between escapes.
+      let sampledAt = clock.now
+      let atMs = StepClock.milliseconds(sampledAt - start)
+      let markAfter = changes?.count
+      let lastEventMs: Int? = changes.flatMap { ch in
+        ch.count > 0 && ch.last >= start ? StepClock.milliseconds(ch.last - start) : nil
       }
-      // Right after a click the old page is still there: give the new one a moment to begin.
-      if isSettled, isThere, before != next.state || age > .milliseconds(900) { break }
-      if next.isLoaded, age > .milliseconds(2500) { break }
-      if clock.now >= end { break }
-      // Look again when something changes, or after the pause.
-      let again = min(end, clock.now + pause)
-      if let mark, let changes {
-        try await changes.change(after: mark, until: again)
-      } else {
-        try await Task.sleep(until: again, clock: .continuous)
+      let finishSeen = finishCheck?(next.state) ?? false
+      let hasArrived = newPage.map { Self.hasArrived(next, at: $0, from: oldPage) } ?? true
+      let trackerExhausted = embeddedWebApp && pageAccess[pid]?.tracker.isExhausted == true
+
+      let evalRead = ScreenRestRead(
+        atMs: atMs,
+        readDurationMs: readMs,
+        markBeforeRead: markBefore,
+        markAfterRead: markAfter,
+        lastEventMs: lastEventMs,
+        matchesBefore: before == next.state,
+        matchesPrevious: matchesPrev,
+        matchesPreviousShape: matchesPrevShape,
+        matchesPreviousAddress: matchesPrevAddress,
+        hasPage: next.hasPage,
+        hasSearchField: next.hasSearchField,
+        isLoaded: next.isLoaded,
+        isBusy: next.isBusy,
+        isGone: next.isGone,
+        hasArrived: hasArrived,
+        isPageTrackerExhausted: trackerExhausted,
+        plannedTargetStable: targetStable,
+        finishTextSeen: finishSeen)
+      let wasFirstRead = previous == nil
+      previous = next
+      var decision = restMachine.evaluate(evalRead)
+      let tookImmediately: Bool = if case .takeIt = decision { true } else { false }
+      stepClock.recordRead(
+        kind: wasFirstRead ? readKind : (matchesPrev ? .poll : readKind),
+        durationMs: readMs,
+        isSameAsPrevious: matchesPrev,
+        isSettled: tookImmediately)
+
+      while true {
+        switch decision {
+        case .takeIt:
+          break outer
+        case .giveUp:
+          break outer
+        case .readAgain(let wakeMs, let waitMark, let canSkip, let reason):
+          let again = min(end, start + .milliseconds(wakeMs))
+          let waitStart = clock.now
+          let gotEvent: Bool
+          if let waitMark, let changes {
+            gotEvent = try await changes.waitForChange(after: waitMark, until: again)
+          } else {
+            if again > clock.now {
+              try await Task.sleep(until: again, clock: .continuous)
+            }
+            gotEvent = false
+          }
+          stepClock.recordWait(
+            reason: waitReason(for: reason),
+            durationMs: StepClock.milliseconds(clock.now - waitStart),
+            endedByEvent: gotEvent)
+          if !gotEvent && canSkip {
+            stepClock.recordSkippedRead(kind: .poll)
+            let nowMs = max(wakeMs, StepClock.milliseconds(clock.now - start))
+            let evMs: Int? = changes.flatMap { ch in
+              ch.count > 0 && ch.last >= start ? StepClock.milliseconds(ch.last - start) : nil
+            }
+            decision = restMachine.evaluateUnchanged(
+              atMs: nowMs, mark: changes?.count, lastEventMs: evMs)
+            continue
+          }
+          break
+        }
+        break
       }
     }
     guard var previous else {
@@ -704,17 +994,14 @@ enum ScreenReader {
       fallbackSearchValues[pid] = nil
     }
     last = previous
+    seenWindow = ScreenReader.window(of: pid)
     onStatus?("")
     self.oldPage = previous.address
     heard = changes?.count ?? 0
     #if DEBUG
-      if let flag = CommandLine.arguments.firstIndex(of: "--trace"),
-        CommandLine.arguments.indices.contains(flag + 1),
-        let file = FileHandle(forWritingAtPath: CommandLine.arguments[flag + 1])
-      {
-        file.seekToEndOfFile()
-        file.write(Data("=== \(previous.state.window) loaded \(previous.isLoaded)\n\(previous.state.rendered)\n".utf8))
-      }
+      appendTrace(
+        "=== \(previous.state.window) loaded \(previous.isLoaded)\n\(previous.state.rendered)\n"
+          + stepClock.traceText())
     #endif
     return previous.state
   }
@@ -744,16 +1031,32 @@ enum ScreenReader {
   @discardableResult private func bringToFront(_ app: NSRunningApplication, within time: Duration)
     async throws -> Bool
   {
-    let end = ContinuousClock.now + time
+    let start = ContinuousClock.now
+    let end = start + time
+    let wasActive = app.isActive
     var asked: ContinuousClock.Instant?
     while !app.isActive {
       let now = ContinuousClock.now
-      if now >= end || userHasControl { return false }
+      if now >= end || userHasControl {
+        if !wasActive {
+          stepClock.recordWait(
+            reason: .bringToFront,
+            durationMs: StepClock.milliseconds(now - start),
+            endedByEvent: false)
+        }
+        return false
+      }
       if asked.map({ now - $0 > .milliseconds(500) }) ?? true {
         Self.bringForward(app)
         asked = now
       }
       try await Task.sleep(for: .milliseconds(15))
+    }
+    if !wasActive {
+      stepClock.recordWait(
+        reason: .bringToFront,
+        durationMs: StepClock.milliseconds(ContinuousClock.now - start),
+        endedByEvent: true)
     }
     return true
   }
@@ -808,11 +1111,29 @@ enum ScreenReader {
   }
 
   func perform(_ step: AgentStep, on screen: ScreenState) async throws {
+    if step.isShow { return try await show(step, on: screen) }
     try requireControl()
+    // What was pointed out must not lie over what is clicked now.
+    if Marks.shared.isVisible { Marks.shared.remove() }
     switch step {
-    case .click, .clickText, .openItem, .search, .url, .press, .type(_, _, true): before = last?.state
+    case .click, .clickText, .openItem, .menu, .search, .url, .press, .type(_, _, true): before = last?.state
     default: before = nil
     }
+    patience =
+      switch step {
+      case .click, .clickText, .openItem, .menu: .milliseconds(650)
+      case .press(let key) where key != .enter: .milliseconds(350)
+      default: .milliseconds(900)
+      }
+    restTrigger =
+      switch step {
+      case .menu: .menu
+      case .click(let id):
+        last?.state.control(id)?.kind == .menu ? .menu : .click
+      case .clickText, .openItem: .click
+      case .press(let key) where key != .enter: .keyPress
+      default: .navigationOrDefault
+      }
     isUntouched = false
     outcome = nil
     let clicked = lastClick
@@ -866,6 +1187,7 @@ enum ScreenReader {
       }
       try await clickWithMouse(element, in: app, times: 2)
     case .clickText(let text): try await click(text, on: screen)
+    case .menu(let path): try await choose(path, on: screen)
     case .find: break
     case .type(let id, let text, let submit):
       if last?.searchFallbackID == id {
@@ -884,7 +1206,20 @@ enum ScreenReader {
     case .scroll(let direction, let id):
       let app = try await front(screen)
       try await scroll(direction, at: id, in: app)
-    case .answer, .ask: break
+    case .arrange(let arrangement):
+      let result = await WindowArranger.shared.arrange(arrangement)
+      outcome = StepOutcome(moved: nil, note: result.text, didWork: result.isDone)
+    case .draw(let shapes, let clear):
+      if clear { _ = Sketch.shared.clear() }
+      if shapes.isEmpty {
+        outcome = StepOutcome(moved: nil, note: clear ? "Drawing cleared." : "Nothing to draw.", didWork: true)
+      } else {
+        let id = "step-\(UUID().uuidString)"
+        Sketch.shared.add(shapes, to: id)
+        let result = await Sketch.shared.finish(id)
+        outcome = StepOutcome(moved: nil, note: result.text, didWork: result.isDone)
+      }
+    case .answer, .ask, .keep, .show, .showMenu: break
     }
   }
 
@@ -932,11 +1267,17 @@ enum ScreenReader {
     var elementPid: pid_t = 0
     guard AXUIElementGetPid(element, &elementPid) == .success, elementPid == app.processIdentifier
     else { throw Problem("That control changed since the screen was read.") }
-    let role = ScreenReader.string(ScreenReader.attribute(element, kAXRoleAttribute))
+    let about = ScreenReader.attributes(
+      element,
+      [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXPlaceholderValueAttribute,
+      ])
+    let role = ScreenReader.string(about[0])
     guard !role.isEmpty else {
       throw Problem("That control is gone.")
     }
-    let subrole = ScreenReader.string(ScreenReader.attribute(element, kAXSubroleAttribute))
+    let subrole = ScreenReader.string(about[1])
     guard !ScreenReader.isSecure(role: role, subrole: subrole) else {
       throw Problem("Password fields are off limits.")
     }
@@ -945,13 +1286,12 @@ enum ScreenReader {
     guard kind == shown.kind || (isItem && shown.kind == .item) else {
       throw Problem("That control changed since the screen was read.")
     }
-    guard (ScreenReader.attribute(element, kAXEnabledAttribute) as? Bool) ?? true else {
+    guard (about[2] as? Bool) ?? true else {
       throw Problem("That control is no longer available.")
     }
     let now = ScreenReader.label(
-      title: ScreenReader.string(ScreenReader.attribute(element, kAXTitleAttribute)),
-      detail: ScreenReader.string(ScreenReader.attribute(element, kAXDescriptionAttribute)),
-      placeholder: ScreenReader.string(ScreenReader.attribute(element, kAXPlaceholderValueAttribute)))
+      title: ScreenReader.string(about[3]), detail: ScreenReader.string(about[4]),
+      placeholder: ScreenReader.string(about[5]))
     guard now.isEmpty || now == shown.label || (isItem && now.hasPrefix(shown.label)) else {
       throw Problem("That control changed since the screen was read.")
     }
@@ -1005,7 +1345,12 @@ enum ScreenReader {
     var point = middle()
     if point.map({ !isAt($0, element, app) }) ?? true {
       AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
-      try await Task.sleep(for: .milliseconds(200))
+      // Until it is there and stays there.
+      _ = try await Self.wait(.milliseconds(200)) {
+        let now = middle()
+        defer { point = now }
+        return now != nil && now == point && isAt(now!, element, app)
+      }
       point = middle()
     }
     guard let point else { throw Problem("That control cannot be clicked.") }
@@ -1071,6 +1416,142 @@ enum ScreenReader {
     try await clickWithMouse(element, in: app)
   }
 
+  // MARK: The menu bar
+
+  private func menu(_ path: [String], of app: NSRunningApplication) async throws -> MenuBar.Path {
+    let (pid, name) = (app.processIdentifier, name(of: app))
+    return try await Task.detached(priority: .userInitiated) { try MenuBar.find(path, pid: pid, app: name) }.value
+  }
+
+  func menuNames(_ path: [String], on screen: ScreenState) async throws -> [String] {
+    guard let app = current, name(of: app) == screen.app else { return path }
+    return try await menu(path, of: app).names
+  }
+
+  private func choose(_ path: [String], on screen: ScreenState) async throws {
+    let app = try await front(screen)
+    let found = try await menu(path, of: app)
+    try Task.checkCancellation()
+    // The names were judged, so only a command with just these names is chosen.
+    guard found.names == path else {
+      throw Problem("That menu changed. It has “\(ScreenState.clean(found.names.joined(separator: " > "), 100))” now.")
+    }
+    guard let item = found.items.last, let top = found.items.first else { return }
+    let (isMenu, isEnabled, place) = await Task.detached(priority: .userInitiated) {
+      (MenuBar.opensMenu(item.element), MenuBar.isEnabled(item.element), Self.frame(of: top.element))
+    }.value
+    try Task.checkCancellation()
+    guard !isMenu else {
+      throw Problem("“\(ScreenState.clean(found.names.last ?? "", 60))” is a menu. Name the command in it too.")
+    }
+    guard isEnabled else {
+      throw Problem("“\(ScreenState.clean(found.names.joined(separator: " > "), 100))” is greyed out now.")
+    }
+    try requireControl()
+    guard app.isActive else { throw Problem("\(screen.app) is not in front any more.") }
+    pointer?.point(at: place, doing: "Choose \(found.names.last ?? "")", presses: true)
+    let result = await Task.detached(priority: .userInitiated) {
+      AXUIElementSetMessagingTimeout(item.element, 1)
+      return AXUIElementPerformAction(item.element, kAXPressAction as CFString)
+    }.value
+    // An app that opens a question at once answers only when that is closed.
+    guard result == .success || result == .cannotComplete else { throw Problem("That command could not be chosen.") }
+  }
+
+  // MARK: Showing instead of doing
+
+  private var guide: Guide?
+  /// The user did nothing for so long that the task has no use any more.
+  var onIdleGuide: (() -> Void)?
+
+  /// What the user said while the place was still being looked up.
+  private var earlyEnd: Guide.End?
+
+  func endShow(isDone: Bool) {
+    let end: Guide.End = isDone ? .next : .left
+    if let guide { guide.finish(end) } else { earlyEnd = end }
+  }
+
+  private func show(_ step: AgentStep, on screen: ScreenState) async throws {
+    outcome = nil
+    before = nil
+    isUntouched = false
+    lastClick = nil
+    earlyEnd = nil
+    let app = try await front(screen)
+    let (text, waits): (String, Bool)
+    let takesText: Bool
+    let look: @Sendable () -> Guide.Place?
+    switch step {
+    case .show(let id, let words, let isWaiting):
+      guard let element = last?.elements[id]?.element, let control = screen.control(id) else {
+        throw Problem("That control is gone.")
+      }
+      (text, waits, takesText) = (words, isWaiting, control.acceptsText)
+      AXUIElementSetMessagingTimeout(element, axTimeout)
+      let ref = AXRef(element: element)
+      let pid = app.processIdentifier, isField = takesText
+      let window = await Task.detached(priority: .userInitiated) {
+        ScreenReader.window(of: pid).map { AXRef(element: $0) }
+      }.value
+      look = {
+        guard var rect = Self.frame(of: ref.element), rect.width > 1, rect.height > 1 else { return nil }
+        // Scrolled out of its window it is still there, but not to be seen.
+        if let frame = window.flatMap({ Self.frame(of: $0.element) }) {
+          rect = rect.intersection(frame)
+          guard !rect.isNull, rect.width >= 2, rect.height >= 2 else { return nil }
+        }
+        return Guide.Place(rect: rect, isFocused: isField && Self.hasCursor(ref.element, rect, pid))
+      }
+      if await Task.detached(operation: look).value == nil {
+        await Task.detached { _ = AXUIElementPerformAction(ref.element, "AXScrollToVisible" as CFString) }.value
+        for _ in 0..<10 {
+          try await Task.sleep(for: .milliseconds(50))
+          if await Task.detached(operation: look).value != nil { break }
+        }
+      }
+    case .showMenu(let path, let words):
+      let found = try await menu(path, of: app)
+      (text, waits, takesText) = (words, true, false)
+      look = { MenuBar.shown(found).map { Guide.Place(rect: $0.rect, isLast: $0.isLast) } }
+    default: return
+    }
+    guard let place = await Task.detached(operation: look).value else { throw Problem("That is not to be seen now.") }
+    try Task.checkCancellation()
+    pointer?.remove()
+    guard waits else {
+      guard Marks.shared.show(at: place.rect, saying: text, keepsOthers: true) else { throw Problem("That is not to be seen now.") }
+      Marks.shared.leave(after: .seconds(25))
+      outcome = StepOutcome(note: "shown to the user", didWork: true)
+      return
+    }
+    let guide = Guide(app: app, text: text, takesText: takesText, look: look)
+    self.guide = guide
+    if let earlyEnd { guide.finish(earlyEnd) }
+    before = last?.state
+    listen(to: app)
+    changes?.onChange = { [weak guide] in guide?.screenChanged() }
+    let end = await guide.wait(from: place)
+    changes?.onChange = nil
+    self.guide = nil
+    try Task.checkCancellation()
+    patience = end == .done ? .milliseconds(900) : .milliseconds(200)
+    switch end {
+    case .done: outcome = StepOutcome(note: "the user did it", didWork: true)
+    case .next: outcome = StepOutcome(note: "the user says that it is done", didWork: true)
+    case .gone: outcome = StepOutcome(note: "it went away before the user did it; show what fits the screen now", didWork: false)
+    case .left: outcome = StepOutcome(note: "the user said something else instead", didWork: true)
+    case .idle: onIdleGuide?()
+    }
+    // What they did may have led to another app.
+    guard end == .done || end == .next else { return }
+    try await Task.sleep(for: .milliseconds(150))
+    if let front = NSWorkspace.shared.frontmostApplication, front != app, front != .current, front.activationPolicy == .regular {
+      current = front
+      before = nil
+    }
+  }
+
   func reveal(line: Int, on screen: ScreenState) async throws {
     let app = try await front(screen)
     try requireControl()
@@ -1085,10 +1566,20 @@ enum ScreenReader {
     pointer?.point(at: Self.frame(of: element), doing: "Found in \(name(of: app))")
   }
 
-  private static func frame(of element: AXUIElement) -> CGRect? {
-    ScreenReader.frame(
-      ScreenReader.attribute(element, kAXPositionAttribute),
-      ScreenReader.attribute(element, kAXSizeAttribute))
+  /// Whether typing goes into this field. On some pages the cursor is in a part of it.
+  nonisolated private static func hasCursor(_ element: AXUIElement, _ rect: CGRect, _ pid: pid_t) -> Bool {
+    if ScreenReader.attribute(element, kAXFocusedAttribute) as? Bool == true { return true }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.3)
+    guard let focused = ScreenReader.element(ScreenReader.attribute(app, kAXFocusedUIElementAttribute)) else { return false }
+    if CFEqual(focused, element) { return true }
+    guard let inside = frame(of: focused), inside.width > 1, inside.height > 1 else { return false }
+    return rect.insetBy(dx: -4, dy: -4).contains(inside)
+  }
+
+  nonisolated private static func frame(of element: AXUIElement) -> CGRect? {
+    let place = ScreenReader.attributes(element, [kAXPositionAttribute, kAXSizeAttribute])
+    return ScreenReader.frame(place[0], place[1])
   }
 
   private func requireOwner(of point: CGPoint, _ app: NSRunningApplication) throws {
@@ -1267,7 +1758,8 @@ enum ScreenReader {
       try requireControl()
       guard app.isActive else { throw Problem("Focus moved away while typing.") }
       if chunk == "\n" {
-        try post(36, [], to: app)
+        // In a chat, Return alone would send the first line.
+        try post(36, AgentPolicy.isMessage(control) ? .maskShift : [], to: app)
       } else {
         let units = Array(chunk.utf16)
         for down in [true, false] {
@@ -1323,23 +1815,23 @@ enum ScreenReader {
     if let all = AXValueCreate(.cfRange, &range) {
       AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, all)
     }
-    for _ in 0..<5 {
-      try await Task.sleep(for: .milliseconds(30))
+    let isSelected = try await Self.wait(.milliseconds(150)) {
       var now = CFRange()
-      if let raw = ScreenReader.attribute(element, kAXSelectedTextRangeAttribute),
-        CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetValue(raw as! AXValue, .cfRange, &now),
-        now.location == 0, now.length >= length
-      {
-        return
-      }
+      guard let raw = ScreenReader.attribute(element, kAXSelectedTextRangeAttribute),
+        CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetValue(raw as! AXValue, .cfRange, &now)
+      else { return false }
+      return now.location == 0 && now.length >= length
     }
+    if isSelected { return }
     guard old.count <= 200 else { throw Problem("The text in that field could not be replaced.") }
     try post(124, .maskCommand, to: app)
     for _ in 0..<old.count {
       try post(51, [], to: app)
       try await Task.sleep(for: .milliseconds(5))
     }
-    try await Task.sleep(for: .milliseconds(80))
+    _ = try await Self.wait(.milliseconds(80)) {
+      ScreenReader.string(ScreenReader.attribute(element, kAXValueAttribute)).isEmpty
+    }
   }
 
   /// Key events carry about 20 UTF-16 units; characters are never split.
@@ -1381,7 +1873,9 @@ enum ScreenReader {
       guard let anchor else { throw Problem("Control \(id) is gone.") }
       if Self.frame(of: anchor).map({ $0.width < 2 || $0.height < 2 }) ?? true {
         AXUIElementPerformAction(anchor, "AXScrollToVisible" as CFString)
-        try await Task.sleep(for: .milliseconds(150))
+        _ = try await Self.wait(.milliseconds(150)) {
+          Self.frame(of: anchor).map { $0.width >= 2 && $0.height >= 2 } ?? false
+        }
       }
       // The smallest box around it that is large enough to be what scrolls.
       part = Self.chain(anchor, 14).lazy.compactMap(Self.frame(of:)).map { $0.intersection(bounds) }
@@ -1523,6 +2017,74 @@ enum ScreenReader {
       event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
       event.flags = flags
       event.postToPid(app.processIdentifier)
+    }
+  }
+
+  /// One key in the app in front, or a media key of the Mac, asked for in so many words.
+  static func press(_ command: QuickCommand, in front: NSRunningApplication?) async throws {
+    if let wanted = command.wants {
+      guard let isAlready = SwitchState.isAlready(wanted, in: front) else {
+        throw Problem("Your Mac does not say whether that is on, so I left it as it is.")
+      }
+      if isAlready {
+        if command == .play { throw Problem("Something is playing already. Say “play or pause” to press the key anyway.") }
+        return
+      }
+    }
+    let playing = command == .pause ? SwitchState.playing() : nil
+    try await send(command, to: front)
+    // The key goes to one player, and what was heard may have been another app: then it has just
+    // started something, and is pressed once more.
+    if let playing {
+      // A short sound of another app is over by then, and music that did stop is not started again.
+      try? await Task.sleep(for: .milliseconds(1200))
+      if let now = SwitchState.playing(), now.isStrictSuperset(of: playing) {
+        try await send(command, to: front)
+        throw Problem("What is playing does not listen to the pause key.")
+      }
+    }
+  }
+
+  private static func send(_ command: QuickCommand, to front: NSRunningApplication?) async throws {
+    switch command.press {
+    case .media(let key):
+      for state in [0xA, 0xB] {
+        guard
+          let event = NSEvent.otherEvent(
+            with: .systemDefined, location: .zero,
+            modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)), timestamp: 0,
+            windowNumber: 0, context: nil, subtype: 8, data1: Int(key) << 16 | state << 8, data2: -1)?
+            .cgEvent
+        else { throw Problem("That key is unavailable.") }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+        event.post(tap: .cghidEventTap)
+      }
+    case .key(let code, let holdsCommand, let shift, let control):
+      guard let front, !front.isTerminated else { throw Problem("No app is in front.") }
+      let name = front.localizedName ?? "This app"
+      guard !AgentPolicy.isBlocked(app: name), !AgentPolicy.isBlocked(bundleID: front.bundleIdentifier) else {
+        throw Problem("\(name) is off limits for Windwake.")
+      }
+      guard AXIsProcessTrusted() else { throw Problem("Windwake needs Accessibility access for that.") }
+      if command.needsBrowser, !ScreenReader.isBrowser(front.bundleIdentifier) {
+        // The Finder and others go back too, but their tabs and pages are something else.
+        guard command == .back || command == .forward else { throw Problem("\(name) is no browser.") }
+      }
+      // The bar gives the keyboard back a moment before.
+      for _ in 0..<20 where !front.isActive { try await Task.sleep(for: .milliseconds(25)) }
+      guard front.isActive else { throw Problem("Focus moved away.") }
+      var flags: CGEventFlags = []
+      if holdsCommand { flags.insert(.maskCommand) }
+      if shift { flags.insert(.maskShift) }
+      if control { flags.insert(.maskControl) }
+      for down in [true, false] {
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+          throw Problem("That key is unavailable.")
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.eventTag)
+        event.flags = flags
+        event.postToPid(front.processIdentifier)
+      }
     }
   }
 

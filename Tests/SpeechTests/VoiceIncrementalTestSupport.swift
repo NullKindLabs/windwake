@@ -31,6 +31,10 @@ public struct Percentage: Equatable, Sendable {
   }
 }
 
+public enum Pointed {
+  public static func isMeant(by text: String) -> Bool { false }
+}
+
 public enum CommandLanguage {
   public static func normalize(_ input: String) -> String {
     input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

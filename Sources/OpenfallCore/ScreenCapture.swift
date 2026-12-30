@@ -1150,13 +1150,11 @@ public enum VisualAdaptationPolicy {
     }
 
     guard hasScreenPermission else {
-      if axIsInsufficient {
-        return .askUser(
-          question: "This window exposes no readable controls, and Screen Recording access is off. Grant Screen Recording in Settings or tell me what to do.",
-          fallbackToAX: true
-        )
-      }
-      return .accessibilityOnly(reason: "Screen Recording permission is not granted; falling back to Accessibility.")
+      return .accessibilityOnly(
+        reason: axIsInsufficient
+          ? "This window has no readable controls and Screen Recording is off; continuing with Accessibility."
+          : "Screen Recording permission is not granted; falling back to Accessibility."
+      )
     }
 
     guard hasVisionModel else {
@@ -1166,13 +1164,11 @@ public enum VisualAdaptationPolicy {
           reason: "Selected model does not advertise vision support; keeping capture local only."
         )
       }
-      if axIsInsufficient {
-        return .askUser(
-          question: "This window has no readable Accessibility controls and the selected model does not support images. Choose a vision-capable model in Settings or tell me how to proceed.",
-          fallbackToAX: true
-        )
-      }
-      return .accessibilityOnly(reason: "Selected model does not support image input; falling back to Accessibility.")
+      return .accessibilityOnly(
+        reason: axIsInsufficient
+          ? "This window has no readable controls and the selected model does not support images; continuing with Accessibility."
+          : "Selected model does not support image input; falling back to Accessibility."
+      )
     }
 
     guard hasRemoteConsent else {

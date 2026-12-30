@@ -55,3 +55,32 @@ public struct UserTakeoverDetector: Sendable {
     }
   }
 }
+
+/// When a task may go on by itself after the user used the Mac. A nudge of the pointer or one click
+/// should not leave it waiting for a button; work of the user's own should not be interrupted.
+public struct TakeoverReturn: Equatable, Sendable {
+  /// Quiet needed after the pointer only moved, and after clicks, scrolling or typing.
+  public static let afterMovement = 1.2
+  public static let afterWork = 3.5
+
+  private var lastInput: Double
+  private var hasWorked: Bool
+
+  public init(_ input: UserTakeoverDetector.Input, at now: Double) {
+    lastInput = now
+    hasWorked = false
+    note(input, at: now)
+  }
+
+  public mutating func note(_ input: UserTakeoverDetector.Input, at now: Double) {
+    lastInput = max(lastInput, now)
+    if case .pointerMoved = input { return }
+    hasWorked = true
+  }
+
+  /// `isAtTask`: the app the task works in is still in front, or the one it was in when the user came.
+  public func mayGoOn(at now: Double, isAtTask: Bool, isPressing: Bool = false) -> Bool {
+    guard isAtTask, !isPressing else { return false }
+    return now - lastInput >= (hasWorked ? Self.afterWork : Self.afterMovement)
+  }
+}

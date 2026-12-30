@@ -393,7 +393,6 @@ struct VoiceDirectiveIntentTests {
         "guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending"))
     expect(appModel.contains("snapshot.pendingConfirmationID != nil"))
     expect(appModel.contains("snapshot.pendingQuestionID != nil"))
-    expect(appModel.contains("snapshot.pendingVisualConsentID != nil"))
 
     // Later QuickBar wave's required integration hooks are documented in owned core.
     for token in [

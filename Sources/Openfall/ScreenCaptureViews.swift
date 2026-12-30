@@ -43,22 +43,13 @@ import SwiftUI
 }
 
 /// Drop-in settings section for observation modes, Screen Recording access, targets, exclusions,
-/// explicit remote visual consent (once, task, session, or persistent model opt-in), and optional
-/// local-only video replay recording.
+/// the single per-person screen-sharing choice, local-only preview, and optional local-only video replay.
 struct CaptureSettingsSection: View {
   @Bindable var capture: ScreenCaptureController
   @Bindable var providers: ProviderController
-  var activeSessionID: UUID? = nil
-  var candidateSessionApps: [VisualApprovedApp] = []
-  var onGrantSession: ((_ approvedApps: [VisualApprovedApp]) -> Bool)? = nil
-  var onRevokeSessionApp: ((VisualApprovedApp) -> Void)? = nil
 
   @State private var selectedTargetKind: CaptureTargetKind = .frontTaskWindow
   @State private var consentObserver = VisualConsentObserver()
-  @State private var selectedSessionAppKeys: Set<String> = []
-  @State private var sessionApprovalMessage: String?
-  @State private var selectedPersistentAppKeys: Set<String> = []
-  @State private var persistentApprovalMessage: String?
 
   private var selectedModelSupportsVision: Bool {
     guard let model = providers.selectedModel else { return false }
@@ -70,70 +61,9 @@ struct CaptureSettingsSection: View {
       consent: consentObserver.record,
       status: capture.status,
       policy: capture.policy,
-      hasPendingPrompt: capture.pendingConsentRequestID != nil
-        || (capture.showsConsentSheet && capture.pendingPreviewFrame != nil),
+      hasPendingPrompt: false,
       lastExpiration: consentObserver.lastExpiration
     )
-  }
-
-  private var resolvedActiveSessionID: UUID? {
-    activeSessionID ?? capture.activeSessionID
-  }
-
-  private var eligibleSessionApps: [VisualApprovedApp] {
-    if !candidateSessionApps.isEmpty {
-      return candidateSessionApps.filter { !$0.isExcluded(by: capture.policy.exclusions) }
-    }
-    return capture.candidateVisualSessionApps.filter { !$0.isExcluded(by: capture.policy.exclusions) }
-  }
-
-  private var sessionTargetIsDisplay: Bool {
-    if case .display = capture.policy.target { return true }
-    return false
-  }
-
-  private var selectedSessionApps: [VisualApprovedApp] {
-    eligibleSessionApps.filter { selectedSessionAppKeys.contains($0.normalizedAppName) }
-  }
-
-  private var eligiblePersistentApps: [VisualApprovedApp] {
-    var list = eligibleSessionApps
-    var seen = Set(list.map(\.normalizedAppName))
-    for app in capture.availableApps {
-      let candidate = VisualApprovedApp(appName: app.appName, bundleID: app.bundleID)
-      guard !candidate.normalizedAppName.isEmpty,
-        !candidate.isExcluded(by: capture.policy.exclusions),
-        seen.insert(candidate.normalizedAppName).inserted
-      else { continue }
-      list.append(candidate)
-    }
-    return list
-  }
-
-  private var selectedPersistentApps: [VisualApprovedApp] {
-    eligiblePersistentApps.filter { selectedPersistentAppKeys.contains($0.normalizedAppName) }
-  }
-
-  private var persistentRecord: VisualConsentRecord? {
-    guard let record = consentObserver.record, record.isPersistentScoped, record.isActive else {
-      return nil
-    }
-    return record
-  }
-
-  private var canApprovePersistentInSettings: Bool {
-    guard selectedModelSupportsVision, capture.policy.mode.usesScreenCapture else { return false }
-    if sessionTargetIsDisplay { return true }
-    return !selectedPersistentApps.isEmpty
-  }
-
-  private var canApproveSessionInSettings: Bool {
-    guard resolvedActiveSessionID != nil,
-      selectedModelSupportsVision,
-      capture.policy.mode.usesScreenCapture
-    else { return false }
-    if sessionTargetIsDisplay { return true }
-    return !selectedSessionApps.isEmpty
   }
 
   var body: some View {
@@ -174,14 +104,28 @@ struct CaptureSettingsSection: View {
           isOn: Binding(
             get: { capture.alwaysShares() }, set: { capture.setAlwaysShares($0) })
         ) {
-          Text("Send pictures to \(providers.provider.shortName) without asking")
+          Text("Let \(providers.provider.shortName) see my screen")
           Text("Every app and model of this account. Never password fields, password managers, terminals or what you exclude below.")
         }
         .disabled(providers.activeSelection == nil)
+        if providers.activeSelection != nil {
+          switch capture.visualPermission() {
+          case .undecided:
+            Text("Not decided yet — Windwake asks once without stopping your task.")
+              .font(Look.ours(11))
+              .foregroundStyle(.secondary)
+          case .no:
+            Text("Off — Windwake uses what apps say in words and will not ask again.")
+              .font(Look.ours(11))
+              .foregroundStyle(.secondary)
+          case .yes:
+            EmptyView()
+          }
+        }
 
         targetControls
         exclusionControls
-        DisclosureGroup("Allow only some apps, or only for now") { remoteConsentControls }
+        remoteConsentControls
         replayControls
         localVsSampledDisclosure
       } else {
@@ -342,62 +286,6 @@ struct CaptureSettingsSection: View {
     .accessibilityElement(children: .combine)
     .accessibilityLabel(descriptor.accessibilityLabel)
 
-    if let record = consentObserver.record, case .session(_, _, _, _, let binding, _) = record.scope,
-      !binding.approvedApps.isEmpty
-    {
-      VStack(alignment: .leading, spacing: 4) {
-        Text("Approved apps in active session")
-          .font(Look.ours(11, .semibold))
-          .foregroundStyle(.secondary)
-        ForEach(record.approvedApps, id: \.self) { app in
-          HStack(spacing: 8) {
-            Label(app.appName, systemImage: "checkmark.circle")
-              .font(Look.ours(11.5))
-            Spacer()
-            Button("Remove") {
-              if let onRevokeSessionApp {
-                onRevokeSessionApp(app)
-              } else {
-                _ = capture.revokeSessionApp(app, sessionID: record.sessionID)
-              }
-            }
-            .controlSize(.mini)
-            .accessibilityLabel("Revoke visual sharing for \(app.appName)")
-          }
-        }
-      }
-      .padding(.vertical, 2)
-    }
-
-    if let record = persistentRecord {
-      VStack(alignment: .leading, spacing: 4) {
-        Text("Persistent sharing is active")
-          .font(Look.ours(11, .semibold))
-          .foregroundStyle(.secondary)
-        ForEach(record.approvedApps, id: \.self) { app in
-          HStack(spacing: 8) {
-            Label(app.appName, systemImage: "pin.circle")
-              .font(Look.ours(11.5))
-            Spacer()
-            Button("Remove") {
-              _ = capture.revokePersistentApp(app)
-            }
-            .controlSize(.mini)
-            .accessibilityLabel("Revoke persistent visual sharing for \(app.appName)")
-          }
-        }
-        if record.approvedApps.isEmpty, !record.approvedDisplayScopeKeys.isEmpty {
-          Label("Selected display", systemImage: "display")
-            .font(Look.ours(11.5))
-        }
-        Button("Revoke persistent", role: .destructive) {
-          _ = capture.revokePersistentVisualConsent()
-        }
-        .controlSize(.small)
-      }
-      .padding(.vertical, 2)
-    }
-
     if selectedModelSupportsVision {
       HStack(spacing: 8) {
         Button("Preview still capture") {
@@ -406,7 +294,7 @@ struct CaptureSettingsSection: View {
         .controlSize(.small)
         .disabled(!capture.permissionGranted)
       }
-      Text("Sampled still frames are sent only after explicit approval for the checked scope. Each preview offers Not now, Just this once, and Always allow; More choices has the narrower ones.")
+      Text("Preview stays on this Mac only and never sends anything or changes your screen-sharing choice.")
         .font(Look.ours(11))
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -414,195 +302,6 @@ struct CaptureSettingsSection: View {
       Text("Current AI model does not advertise verified image input. Capture stays local or falls back to Accessibility.")
         .font(Look.ours(11.5))
         .foregroundStyle(Look.amber)
-    }
-
-    persistentApprovalControls
-    sessionApprovalControls
-  }
-
-  @ViewBuilder private var persistentApprovalControls: some View {
-    if capture.policy.mode.usesScreenCapture {
-      VStack(alignment: .leading, spacing: 6) {
-        Text("Persistent visual sharing (optional)")
-          .font(Look.ours(11.5, .semibold))
-          .foregroundStyle(Look.ink)
-        Text(VisualPrivacyCopy.persistentScopeWarning)
-          .font(Look.ours(11))
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-        if sessionTargetIsDisplay {
-          Text("Selected display: \(capture.policy.target.displayLabel)")
-            .font(Look.ours(11.5))
-            .foregroundStyle(.secondary)
-        } else if eligiblePersistentApps.isEmpty {
-          Text("Refresh targets after granting Screen Recording to choose apps for persistent sharing.")
-            .font(Look.ours(11))
-            .foregroundStyle(.secondary)
-        } else {
-          Text("Choose only the apps that may share sampled still frames persistently for this scope:")
-            .font(Look.ours(11))
-            .foregroundStyle(.secondary)
-          ForEach(eligiblePersistentApps, id: \.self) { app in
-            Toggle(
-              app.appName,
-              isOn: Binding(
-                get: { selectedPersistentAppKeys.contains(app.normalizedAppName) },
-                set: { enabled in
-                  if enabled {
-                    selectedPersistentAppKeys.insert(app.normalizedAppName)
-                  } else {
-                    selectedPersistentAppKeys.remove(app.normalizedAppName)
-                  }
-                }
-              )
-            )
-            .font(Look.ours(12))
-          }
-        }
-        if sessionTargetIsDisplay || !selectedPersistentApps.isEmpty {
-          Text(
-            VisualPrivacyCopy.persistentScopeExplanation(
-              approvedApps: selectedPersistentApps,
-              selection: providers.activeSelection,
-              mode: capture.policy.mode,
-              target: capture.policy.target
-            )
-          )
-          .font(Look.ours(11))
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-        Button(
-          sessionTargetIsDisplay
-            ? "Allow selected display persistently"
-            : "Allow checked apps persistently"
-        ) {
-          approvePersistentInSettings()
-        }
-        .controlSize(.small)
-        .disabled(!canApprovePersistentInSettings || !capture.permissionGranted)
-        if let persistentApprovalMessage {
-          Text(persistentApprovalMessage)
-            .font(Look.ours(11))
-            .foregroundStyle(Look.amber)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      .padding(10)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Look.fill.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-  }
-
-  private func approvePersistentInSettings() {
-    if capture.grantConsentForPersistentApps(
-      approvedApps: selectedPersistentApps,
-      approveCurrentDisplay: sessionTargetIsDisplay
-    ) {
-      selectedPersistentAppKeys = []
-      persistentApprovalMessage = nil
-    } else {
-      persistentApprovalMessage =
-        capture.lastError
-        ?? "Persistent visual sharing was not granted. Review the selected model, apps, and scope."
-    }
-  }
-
-  @ViewBuilder private var sessionApprovalControls: some View {
-    if let sessionID = resolvedActiveSessionID, capture.policy.mode.usesScreenCapture {
-      VStack(alignment: .leading, spacing: 6) {
-        Text("Session visual sharing")
-          .font(Look.ours(11.5, .semibold))
-          .foregroundStyle(Look.ink)
-        if sessionTargetIsDisplay {
-          Text("Selected display: \(capture.policy.target.displayLabel)")
-            .font(Look.ours(11.5))
-            .foregroundStyle(.secondary)
-        } else if eligibleSessionApps.isEmpty {
-          Text("No non-excluded apps are eligible for session sharing.")
-            .font(Look.ours(11.5))
-            .foregroundStyle(.secondary)
-        } else {
-          Text("Choose the apps that may share sampled still frames during this active session:")
-            .font(Look.ours(11))
-            .foregroundStyle(.secondary)
-          ForEach(eligibleSessionApps, id: \.self) { app in
-            Toggle(
-              app.appName,
-              isOn: Binding(
-                get: { selectedSessionAppKeys.contains(app.normalizedAppName) },
-                set: { enabled in
-                  if enabled {
-                    selectedSessionAppKeys.insert(app.normalizedAppName)
-                  } else {
-                    selectedSessionAppKeys.remove(app.normalizedAppName)
-                  }
-                }
-              )
-            )
-            .font(Look.ours(12))
-          }
-        }
-        if sessionTargetIsDisplay || !selectedSessionApps.isEmpty {
-          Text(
-            VisualPrivacyCopy.sessionScopeExplanation(
-              approvedApps: selectedSessionApps,
-              selection: providers.activeSelection,
-              mode: capture.policy.mode,
-              target: capture.policy.target
-            )
-          )
-          .font(Look.ours(11))
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-        Button(
-          sessionTargetIsDisplay
-            ? "Allow selected display for this session"
-            : "Allow checked apps for this session"
-        ) {
-          approveSessionInSettings(sessionID: sessionID)
-        }
-        .controlSize(.small)
-        .disabled(!canApproveSessionInSettings || !capture.permissionGranted)
-        if let sessionApprovalMessage {
-          Text(sessionApprovalMessage)
-            .font(Look.ours(11))
-            .foregroundStyle(Look.amber)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      .padding(10)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Look.fill.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-  }
-
-  private func approveSessionInSettings(sessionID: UUID) {
-    let apps = selectedSessionApps
-    if let onGrantSession {
-      let granted = onGrantSession(apps)
-      if granted {
-        selectedSessionAppKeys = []
-        sessionApprovalMessage = nil
-      } else {
-        sessionApprovalMessage =
-          capture.lastError
-          ?? "Session visual sharing was not granted. Review the selected model and apps."
-      }
-      return
-    }
-    if capture.grantConsentForActiveSession(
-      approvedApps: apps,
-      sessionID: sessionID,
-      approveCurrentDisplay: sessionTargetIsDisplay
-    ) {
-      selectedSessionAppKeys = []
-      sessionApprovalMessage = nil
-    } else {
-      sessionApprovalMessage =
-        capture.lastError
-        ?? "Session visual sharing was not granted. Review the selected model and apps."
     }
   }
 
@@ -648,6 +347,58 @@ struct CaptureSettingsSection: View {
   }
 }
 
+/// Small non-blocking offer shown when the signed-in person has not decided screen sharing yet.
+struct VisualPermissionOfferBar: View {
+  @Bindable var capture: ScreenCaptureController
+  let offer: VisualPermissionOffer
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "viewfinder")
+        .font(Look.ours(11.5, .semibold))
+        .foregroundStyle(Look.falls)
+      Text("Let \(offer.providerName) see your screen?")
+        .font(Look.ours(11.5, .medium))
+        .foregroundStyle(Look.ink)
+        .lineLimit(1)
+      Button("No") {
+        _ = capture.answerVisualPermissionOffer(false)
+      }
+      .buttonStyle(.plain)
+      .font(Look.ours(11, .semibold))
+      .foregroundStyle(Look.quiet)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 3)
+      .background(Look.fill, in: Capsule())
+      .accessibilityLabel("Do not let \(offer.providerName) see your screen")
+      Button("Yes") {
+        _ = capture.answerVisualPermissionOffer(true)
+      }
+      .buttonStyle(.plain)
+      .font(Look.ours(11, .semibold))
+      .foregroundStyle(Look.falls)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 3)
+      .background(Look.falls.opacity(0.14), in: Capsule())
+      .accessibilityLabel("Let \(offer.providerName) see your screen")
+      Button {
+        capture.dismissVisualPermissionOffer()
+      } label: {
+        Image(systemName: "xmark")
+          .font(Look.ours(9.5, .semibold))
+          .foregroundStyle(Look.quiet)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Decide later")
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 5)
+    .background(Look.surfaceStrong, in: Capsule())
+    .overlay { Capsule().strokeBorder(Look.falls.opacity(0.32), lineWidth: 0.9) }
+    .help("Never sends password fields, password managers, terminals, System Settings, or excluded apps. Change anytime in Settings → Screen.")
+  }
+}
+
 /// Visible capture and remote sharing indicator with instant Stop / Revoke actions.
 /// Shows whenever capture runs, upload consent is active, or a consent review is pending.
 /// Never relies on color alone; includes distinct symbols, text labels, and VoiceOver traits.
@@ -660,8 +411,7 @@ struct CaptureStatusPill: View {
       consent: consentObserver.record,
       status: capture.status,
       policy: capture.policy,
-      hasPendingPrompt: capture.pendingConsentRequestID != nil
-        || (capture.showsConsentSheet && capture.pendingPreviewFrame != nil),
+      hasPendingPrompt: false,
       lastExpiration: consentObserver.lastExpiration
     )
   }
@@ -744,411 +494,48 @@ struct CaptureStatusPill: View {
   }
 }
 
-/// Explicit consent preview shown before any captured still frame leaves this Mac.
-/// Supports one-shot, single-task, and (when wired) scoped active-session approval across
-/// explicitly checked user-approved apps.
-struct VisualConsentSheet: View {
+/// Local-only preview of a captured still frame. Never sends anything or grants permission.
+struct LocalPreviewSheet: View {
   @Bindable var capture: ScreenCaptureController
-  let selection: ModelSelection?
-  var sessionApprovalApps: [VisualApprovedApp] = []
-  var onGrantSession: ((_ approvedApps: [VisualApprovedApp]) -> Bool)? = nil
-  var onGrantPersistent: ((_ approvedApps: [VisualApprovedApp], _ approveDisplay: Bool) -> Bool)? = nil
-  let onDecision: (_ approved: Bool, _ requestID: UUID?) -> Void
-
-  @State private var didResolve = false
-  @State private var boundRequestID: UUID?
-  @State private var selectedSessionAppKeys: Set<String> = []
-  @State private var didInitializeSessionSelection = false
-  @State private var showsMore = false
-
-  private var effectiveSelection: ModelSelection? {
-    capture.pendingConsentSelection ?? selection
-  }
-
-  private var availableSessionApps: [VisualApprovedApp] {
-    var combined: [VisualApprovedApp] = []
-    var seen = Set<String>()
-    if let frame = capture.pendingPreviewFrame, !frame.targetScopeKey.hasPrefix("display:") {
-      combined.append(
-        VisualApprovedApp(appName: frame.targetAppName, bundleID: frame.targetBundleID)
-      )
-    }
-    if sessionApprovalApps.isEmpty {
-      combined.append(contentsOf: capture.candidateVisualSessionApps)
-    } else {
-      combined.append(contentsOf: sessionApprovalApps)
-    }
-    for app in capture.availableApps {
-      combined.append(VisualApprovedApp(appName: app.appName, bundleID: app.bundleID))
-    }
-    return combined.filter { app in
-      guard !app.normalizedAppName.isEmpty, !app.isExcluded(by: capture.policy.exclusions) else {
-        return false
-      }
-      return seen.insert(app.normalizedAppName).inserted
-    }
-  }
-
-  private var chosenSessionApps: [VisualApprovedApp] {
-    availableSessionApps.filter { selectedSessionAppKeys.contains($0.normalizedAppName) }
-  }
-
-  private var sessionTargetIsDisplay: Bool {
-    if case .display = capture.policy.target { return true }
-    return false
-  }
-
-  private var supportsVisualGrant: Bool {
-    guard let effectiveSelection,
-      effectiveSelection.model.isVerified,
-      effectiveSelection.model.capabilities.supportsImageInput,
-      capture.policy.mode.usesScreenCapture
-    else { return false }
-    return true
-  }
-
-  private var canGrantSession: Bool {
-    guard capture.activeSessionID != nil, supportsVisualGrant else { return false }
-    if sessionTargetIsDisplay {
-      return true
-    }
-    return !chosenSessionApps.isEmpty
-  }
-
-  private var canGrantPersistent: Bool {
-    guard supportsVisualGrant else { return false }
-    if sessionTargetIsDisplay {
-      return true
-    }
-    return !chosenSessionApps.isEmpty
-  }
+  @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      header
-      Divider()
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          previewAndScope
-          if capture.policy.mode == .live {
-            Text(VisualPrivacyCopy.liveModeNoImplicitUploadNote)
-              .font(Look.ours(11.5, .medium))
-              .foregroundStyle(Look.amber)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          DisclosureGroup("More choices", isExpanded: $showsMore) {
-            VStack(alignment: .leading, spacing: 12) {
-              approvalSelectionSection
-              narrowerButtons
-              privacyDisclosure
-            }
-            .padding(.top, 8)
-          }
-          .font(Look.ours(12, .medium))
-          if let error = capture.lastError, !error.isEmpty {
-            Text(error)
-              .font(Look.ours(11.5))
-              .foregroundStyle(Look.amber)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          if let reason = capture.pendingConsentReason {
-            Text(reason)
-              .font(Look.ours(11.5))
-              .foregroundStyle(Look.quiet)
-              .fixedSize(horizontal: false, vertical: true)
-          }
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Local preview")
+            .font(Look.ours(16, .semibold))
+          Text("Shown only on this Mac · Nothing is sent · Does not change your screen-sharing choice")
+            .font(Look.ours(11.5))
+            .foregroundStyle(.secondary)
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer()
+        Button("Close") {
+          capture.dismissPendingPreview()
+          dismiss()
+        }
       }
-      .frame(maxHeight: 420)
-      Divider()
-      footer
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-    }
-    .frame(minWidth: 520, idealWidth: 580, maxWidth: 640)
-    .frame(maxHeight: 640)
-    .background(Look.surface)
-    .onAppear {
-      if boundRequestID == nil {
-        boundRequestID = capture.pendingConsentRequestID
-      }
-      initializeSessionSelectionIfNeeded()
-    }
-    .onChange(of: capture.pendingConsentRequestID) { _, newID in
-      guard let newID, newID != boundRequestID else { return }
-      boundRequestID = newID
-      didResolve = false
-      didInitializeSessionSelection = false
-      selectedSessionAppKeys = []
-      initializeSessionSelectionIfNeeded()
-    }
-    .onDisappear {
-      denyOnce()
-    }
-  }
-
-  private var header: some View {
-    HStack(spacing: 12) {
-      Label(
-        "Let \(effectiveSelection?.provider.shortName ?? "the AI") see \(capture.pendingPreviewFrame?.targetAppName ?? "this window")?",
-        systemImage: "viewfinder")
-        .font(Look.ours(16, .semibold))
-        .foregroundStyle(Look.ink)
-      Spacer(minLength: 8)
-      Button("Close") {
-        denyOnce()
-      }
-      .accessibilityLabel("Close without sending and keep this capture local only")
-    }
-    .padding(.horizontal, 20)
-    .padding(.top, 20)
-    .padding(.bottom, 12)
-  }
-
-  @ViewBuilder private var previewAndScope: some View {
-    if let frame = capture.pendingPreviewFrame {
-      if let nsImage = NSImage(data: frame.imageData) {
-        Image(nsImage: nsImage)
+      if let frame = capture.pendingPreviewFrame,
+        let image = NSImage(data: frame.imageData)
+      {
+        Image(nsImage: image)
           .resizable()
           .scaledToFit()
-          .frame(maxHeight: 220)
+          .frame(maxWidth: .infinity, maxHeight: 420)
           .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-          .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .strokeBorder(Look.line, lineWidth: 0.8)
-          }
-          .accessibilityLabel("Preview of captured image from \(frame.targetAppName)")
-      }
-
-      VStack(alignment: .leading, spacing: 4) {
-        Text("Target: \(frame.targetAppName) · \(frame.width)×\(frame.height) · \(frame.sizeLabel)")
-          .font(Look.ours(12.5, .medium))
-        if let effectiveSelection {
-          Text("Destination: \(effectiveSelection.sourceLabel) · Mode: \(capture.policy.mode.title)")
-            .font(Look.ours(12))
-            .foregroundStyle(.secondary)
-        }
-        Text(VisualPrivacyCopy.sampledFramesDetail)
-          .font(Look.ours(11.5))
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-  }
-
-  @ViewBuilder private var approvalSelectionSection: some View {
-    if !availableSessionApps.isEmpty || sessionTargetIsDisplay {
-      VStack(alignment: .leading, spacing: 6) {
-        Text(
-          sessionTargetIsDisplay
-            ? "Target for session or persistent sharing"
-            : "Apps for session or persistent sharing"
-        )
-        .font(Look.ours(11.5, .semibold))
-        .foregroundStyle(Look.ink)
-        if sessionTargetIsDisplay {
-          Text("Selected display: \(capture.policy.target.displayLabel)")
-            .font(Look.ours(12))
-        }
-        if !availableSessionApps.isEmpty {
-          Text("Only the checked apps are included when you choose session or persistent sharing. The current app is pre-checked.")
-            .font(Look.ours(11))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-          ForEach(availableSessionApps, id: \.self) { app in
-            Toggle(
-              app.appName,
-              isOn: Binding(
-                get: { selectedSessionAppKeys.contains(app.normalizedAppName) },
-                set: { enabled in
-                  if enabled {
-                    selectedSessionAppKeys.insert(app.normalizedAppName)
-                  } else {
-                    selectedSessionAppKeys.remove(app.normalizedAppName)
-                  }
-                }
-              )
-            )
-            .font(Look.ours(12))
-          }
-        }
-        if sessionTargetIsDisplay || !chosenSessionApps.isEmpty {
-          Text(
-            VisualPrivacyCopy.sessionScopeExplanation(
-              approvedApps: chosenSessionApps,
-              selection: effectiveSelection,
-              mode: capture.policy.mode,
-              target: capture.policy.target
-            )
-          )
+        Text("\(frame.targetAppName) · \(frame.width)×\(frame.height)")
           .font(Look.ours(11))
           .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-          Text(
-            VisualPrivacyCopy.persistentScopeExplanation(
-              approvedApps: chosenSessionApps,
-              selection: effectiveSelection,
-              mode: capture.policy.mode,
-              target: capture.policy.target
-            )
-          )
-          .font(Look.ours(11))
+      } else {
+        Text("No preview available.")
+          .font(Look.ours(12))
           .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      .padding(10)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Look.fill.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-  }
-
-  private var privacyDisclosure: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text(VisualPrivacyCopy.localReplayVsSampledFramesTitle)
-        .font(Look.ours(11, .semibold))
-        .foregroundStyle(Look.ink)
-      Text(
-        VisualPrivacyCopy.localReplayVsSampledFramesBody + " "
-          + VisualPrivacyCopy.expirationRulesSummary + " "
-          + VisualPrivacyCopy.persistentExpirationSummary
-      )
-      .font(Look.ours(11))
-      .foregroundStyle(.secondary)
-      .fixedSize(horizontal: false, vertical: true)
-    }
-  }
-
-  private var footer: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text(
-        "Always allow stops asking for this account, in every app. Password fields, password managers, terminals and excluded apps are never sent. Turn it off in Settings → Screen."
-      )
-      .font(Look.ours(10.5))
-      .foregroundStyle(.secondary)
-      .fixedSize(horizontal: false, vertical: true)
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 8) {
-          decisionButtons(includeLeadingSpacer: true)
-        }
-        VStack(alignment: .leading, spacing: 8) {
-          decisionButtons(includeLeadingSpacer: false)
-        }
+          .frame(maxWidth: .infinity, minHeight: 160)
       }
     }
-    .layoutPriority(1)
-  }
-
-  @ViewBuilder
-  private func decisionButtons(includeLeadingSpacer: Bool) -> some View {
-    if includeLeadingSpacer {
-      Spacer(minLength: 0)
-    }
-    Button("Not now") {
-      denyOnce()
-    }
-    .buttonStyle(WordButton())
-    .keyboardShortcut(.cancelAction)
-    .accessibilityHint("Sends nothing. The task goes on with what your apps say in words.")
-    Button("Just this once") {
-      resolve {
-        capture.grantConsentOnceForPendingFrame()
-      }
-    }
-    .buttonStyle(WordButton())
-    .keyboardShortcut(.defaultAction)
-    .disabled(effectiveSelection == nil || !capture.canGrantOnceForPendingFrame)
-    .accessibilityHint("Sends only this picture, then asks again next time.")
-    Button("Always allow") {
-      resolve {
-        capture.setAlwaysShares(true)
-      }
-    }
-    .buttonStyle(WordButton(isMain: true))
-    .disabled(!supportsVisualGrant)
-    .accessibilityHint("Stops asking for this account. Excluded and sensitive apps are never sent.")
-  }
-
-  /// For those who want less than "always": the checked apps, this session, or this task.
-  @ViewBuilder private var narrowerButtons: some View {
-    Button("Allow for this task") {
-      resolve {
-        capture.grantConsentForCurrentTask()
-      }
-    }
-    .buttonStyle(WordButton())
-    .disabled(effectiveSelection == nil || !capture.canGrantForCurrentTask)
-    if capture.activeSessionID != nil {
-      Button("Allow for this session") {
-        let approvedApps = chosenSessionApps
-        resolve {
-          if let onGrantSession {
-            return onGrantSession(approvedApps)
-          }
-          return capture.grantConsentForActiveSession(
-            approvedApps: approvedApps,
-            approveCurrentDisplay: sessionTargetIsDisplay
-          )
-        }
-      }
-      .buttonStyle(WordButton())
-      .disabled(!canGrantSession)
-      .accessibilityHint("Approves sampled still frames for the checked apps during this active session only. Excluded apps stay blocked and sharing can be revoked immediately.")
-    }
-    Button("Allow persistently") {
-      let approvedApps = chosenSessionApps
-      resolve {
-        if let onGrantPersistent {
-          return onGrantPersistent(approvedApps, sessionTargetIsDisplay)
-        }
-        return capture.grantConsentForPersistentApps(
-          approvedApps: approvedApps,
-          approveCurrentDisplay: sessionTargetIsDisplay
-        )
-      }
-    }
-    .buttonStyle(WordButton())
-    .disabled(!canGrantPersistent)
-    .accessibilityHint("Persists sharing for only the checked apps, scoped to this provider, account, model, observation mode, and capture target. Revocable at any time; excluded apps stay blocked.")
-  }
-
-  private func initializeSessionSelectionIfNeeded() {
-    guard !didInitializeSessionSelection else { return }
-    didInitializeSessionSelection = true
-    guard !sessionTargetIsDisplay,
-      let frame = capture.pendingPreviewFrame,
-      !frame.targetScopeKey.hasPrefix("display:")
-    else {
-      selectedSessionAppKeys = []
-      return
-    }
-    let key = frame.targetAppName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    selectedSessionAppKeys = availableSessionApps.contains(where: { $0.normalizedAppName == key })
-      ? [key]
-      : []
-  }
-
-  private func resolve(_ grant: () -> Bool) {
-    guard !didResolve else { return }
-    let requestID = boundRequestID ?? capture.pendingConsentRequestID
-    didResolve = true
-    let approved = grant()
-    guard approved else {
-      // Keep the sheet open on validation failure so the user can adjust apps or choose local only.
-      didResolve = false
-      return
-    }
-    onDecision(true, requestID)
-  }
-
-  private func denyOnce() {
-    guard !didResolve else { return }
-    let requestID = boundRequestID ?? capture.pendingConsentRequestID
-    didResolve = true
-    capture.dismissPendingPreview()
-    onDecision(false, requestID)
+    .padding(20)
+    .frame(width: 600)
+    .onDisappear { capture.dismissPendingPreview() }
   }
 }
 

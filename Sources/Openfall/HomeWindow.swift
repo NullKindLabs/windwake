@@ -32,9 +32,14 @@ struct HomeWindow: View {
           .padding(.top, 12)
           .padding(.bottom, 10)
 
-        if model.capture.shouldShowSharingIndicator {
-          HStack {
-            CaptureStatusPill(capture: model.capture)
+        if model.capture.shouldShowSharingIndicator || model.capture.pendingVisualPermissionOffer != nil {
+          HStack(spacing: 8) {
+            if model.capture.shouldShowSharingIndicator {
+              CaptureStatusPill(capture: model.capture)
+            }
+            if let offer = model.capture.pendingVisualPermissionOffer {
+              VisualPermissionOfferBar(capture: model.capture, offer: offer)
+            }
             Spacer(minLength: 0)
           }
           .padding(.horizontal, isNarrow ? 14 : 22)
@@ -92,37 +97,15 @@ struct HomeWindow: View {
     }
     .sheet(
       isPresented: Binding(
-        get: { model.capture.showsConsentSheet && model.capture.pendingPreviewFrame != nil },
+        get: { model.capture.showsLocalPreview && model.capture.pendingPreviewFrame != nil },
         set: { presented in
-          if !presented && model.capture.showsConsentSheet {
-            let requestID = model.capture.pendingConsentRequestID
+          if !presented && model.capture.showsLocalPreview {
             model.capture.dismissPendingPreview()
-            if let requestID {
-              task.resolveVisualConsent(id: requestID, approved: false)
-            }
           }
         }
       )
     ) {
-      VisualConsentSheet(
-        capture: model.capture,
-        selection: model.capture.pendingConsentSelection ?? model.providers.activeSelection,
-        sessionApprovalApps: model.capture.candidateVisualSessionApps,
-        onGrantSession: { approvedApps in
-          model.capture.grantConsentForActiveSession(
-            approvedApps: approvedApps,
-            sessionID: model.capture.activeSessionID,
-            approveCurrentDisplay: {
-              if case .display = model.capture.policy.target { return true }
-              return false
-            }()
-          )
-        }
-      ) { approved, requestID in
-        if let requestID {
-          task.resolveVisualConsent(id: requestID, approved: approved)
-        }
-      }
+      LocalPreviewSheet(capture: model.capture)
     }
   }
 
@@ -195,11 +178,6 @@ struct HomeWindow: View {
           onRetry: {
             let goal = task.goal
             if !goal.isEmpty { model.runAgain(goal) }
-          },
-          onReviewVisualConsent: {
-            if model.capture.pendingPreviewFrame != nil {
-              model.capture.showsConsentSheet = true
-            }
           },
           origin: { model.lastRunOrigin },
           speechStatusLabel: { model.speechStatusSummary.footerLabel },
@@ -583,7 +561,7 @@ struct HomeWindow: View {
         let visible = model.activity.filter { !($0.outcome == .running && showsActiveCard) }
         ForEach(visible) { item in
           if item.id != visible.first?.id { Rectangle().fill(Look.line).frame(height: 1) }
-          HistoryRow(item: item, canRun: !task.state.isActive) { model.runAgain(item.request) }
+          HistoryRow(item: item, canRun: !task.state.isActive && !item.isForeign) { model.runAgain(item.request) }
         }
         if visible.isEmpty && showsActiveCard {
           Text("Current task is shown above.")
@@ -636,11 +614,15 @@ struct HomeWindow: View {
       Spacer(minLength: 8)
 
       if let perf = bar.performance ?? model.lastPerformance {
+        let timingExtra =
+          !task.requestRecords.isEmpty && perf.routeLabel != "Local"
+          ? "\(perf.detailLine) · \(task.timingSummary)"
+          : perf.detailLine
         Text(perf.compactSummary)
           .font(Look.mono(10.5, .medium))
           .foregroundStyle(Look.quiet)
           .lineLimit(1)
-          .help(perf.detailLine)
+          .help(timingExtra)
       }
 
       if bar.usesHotKey && !isNarrow && bar.performance == nil && model.lastPerformance == nil {
@@ -755,11 +737,13 @@ private struct HistoryRow: View {
 
       Spacer(minLength: 6)
 
-      Button(status.isRetryProminent ? "Retry" : "Run again", action: runAgain)
-        .buttonStyle(WordButton(isMain: status == .failed))
-        .focused($isActionFocused)
-        .disabled(!canRun)
-        .opacity(status.isRetryProminent || isUnderPointer || isActionFocused ? 1 : 0)
+      if !item.isForeign {
+        Button(status.isRetryProminent ? "Retry" : "Run again", action: runAgain)
+          .buttonStyle(WordButton(isMain: status == .failed))
+          .focused($isActionFocused)
+          .disabled(!canRun)
+          .opacity(status.isRetryProminent || isUnderPointer || isActionFocused ? 1 : 0)
+      }
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 12)

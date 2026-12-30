@@ -7,12 +7,51 @@ import OpenfallCore
   import ScreenCaptureKit
 #endif
 
+/// Thread-safe snapshot checked synchronously right before every image HTTP send (including retries).
+private final class LiveImageGuardState: @unchecked Sendable {
+  struct Snapshot: Sendable {
+    var consentGeneration: UInt64 = 0
+    var stateGeneration: UInt64 = 0
+    var activeTaskID: UUID?
+    var activeAccount: ProviderAccountRef?
+    var modelID: String?
+    var exclusions: CaptureExclusions = CaptureExclusions()
+    var maxFrameAgeSeconds: TimeInterval = CapturePolicy.accessibilityDefault.maxFrameAgeSeconds
+    var capturedAt: Date?
+    var frameAppName: String?
+    var frameBundleID: String?
+    var frameWindowID: UInt32?
+    var allowed = false
+  }
+  private let lock = NSLock()
+  private var snapshot = Snapshot()
+
+  func update(_ mutate: (inout Snapshot) -> Void) {
+    lock.withLock { mutate(&snapshot) }
+  }
+  func read() -> Snapshot {
+    lock.withLock { snapshot }
+  }
+}
+
+/// Optional test seams allowing real `ScreenCaptureController` instances to run fully offline.
+struct CaptureControllerTestHooks {
+  var preflightPermission: (() -> Bool)?
+  var isSecureInputActive: (() -> Bool)?
+  var resolveRunningApp: ((String) -> (bundleID: String?, pid: pid_t?))?
+  var now: (@Sendable () -> Date)?
+  var onStopUploadStream: ((String) -> Void)?
+  var onStartLocalReplay: (() -> Void)?
+  var hasActiveUploadStream: (() -> Bool)?
+}
+
 /// Coordinates observation mode, ScreenCaptureKit permissions, target selection, exclusions,
-/// task-scoped live capture, optional local MP4 replay recording, consent preview, and teardown.
+/// task-scoped live capture, optional local MP4 replay recording, local preview, and teardown.
 @MainActor @Observable final class ScreenCaptureController: VisualCaptureHook {
   private static let policyKey = "windwake.capture.policy.v1"
   private static let persistentConsentKey = "windwake.capture.persistentConsent.v1"
   private static let alwaysSharesKey = "windwake.capture.alwaysSharesWith.v1"
+  private static let visualPermissionsKey = "windwake.capture.visualPermissionByPerson.v1"
 
   var policy: CapturePolicy {
     didSet {
@@ -20,71 +59,41 @@ import OpenfallCore
       persistPolicy()
       let previous = oldValue
       if policy.mode == .accessibility {
-        stateGeneration &+= 1
-        consentGeneration &+= 1
+        publishGuardState(bumpConsent: true, bumpState: true)
         consentStore.revokeAll(reason: .accessibilityMode)
-        clearPendingConsent(notifyDismissed: true)
+        clearPendingPreview()
         resetLiveStreamState()
         scheduleLiveSessionStop(reason: "Switched to Accessibility-only mode.", abortedForSensitivity: false)
-        lastAuthorizedConsentGeneration = nil
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
       } else if policy.mode == .screenshot && previous.mode.streamsLive {
-        stateGeneration &+= 1
+        publishGuardState(bumpState: true)
         if pendingPreviewFrame?.source == .liveSample {
-          clearPendingConsent(notifyDismissed: true)
+          clearPendingPreview()
         }
         resetLiveStreamState()
         scheduleLiveSessionStop(reason: "Switched to still Screenshot mode.", abortedForSensitivity: false)
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
       } else if policy.mode == .live && previous.mode != .live {
-        stateGeneration &+= 1
+        publishGuardState(bumpState: true)
         if pendingPreviewFrame?.source == .still {
-          clearPendingConsent(notifyDismissed: true)
+          clearPendingPreview()
         }
         resetLiveStreamState()
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
         scheduleLiveSessionStop(reason: "Switched to Live capture mode.", abortedForSensitivity: false)
         restartLiveStreamIfTaskActive()
       } else if policy.mode == .adaptive && previous.mode == .live && !policy.effectiveLocalReplayRecordingEnabled {
-        stateGeneration &+= 1
+        publishGuardState(bumpState: true)
         resetLiveStreamState()
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
         scheduleLiveSessionStop(reason: "Switched to Adaptive mode.", abortedForSensitivity: false)
       } else if policy.target != previous.target {
-        stateGeneration &+= 1
-        consentGeneration &+= 1
-        // `handleCapturePolicyChange(from:to:)` expires task/once/session consent with
-        // `.targetChanged` while preserving explicit `.provider` opt-in.
-        clearPendingConsent(notifyDismissed: true)
+        publishGuardState(bumpConsent: true, bumpState: true)
+        clearPendingPreview()
         activeTarget = nil
         resetLiveStreamState()
-        lastAuthorizedConsentGeneration = nil
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
         if previous.mode.streamsLive {
           scheduleLiveSessionStop(reason: "Capture target changed.", abortedForSensitivity: false)
         }
         restartLiveStreamIfTaskActive()
       } else if policy.exclusions != previous.exclusions {
-        stateGeneration &+= 1
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
+        publishGuardState(bumpConsent: true, bumpState: true)
         resetLiveStreamState()
         if let frame = pendingPreviewFrame,
           policy.exclusions.isExcludedWindow(
@@ -93,16 +102,12 @@ import OpenfallCore
             ownerBundleID: frame.targetBundleID
           )
         {
-          clearPendingConsent(notifyDismissed: true)
+          clearPendingPreview()
         }
         scheduleLiveSessionStop(reason: "Capture exclusions changed.", abortedForSensitivity: false)
         restartLiveStreamIfTaskActive()
       } else if policy.requiresLiveStreamRestart(comparedTo: previous) {
-        stateGeneration &+= 1
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
+        publishGuardState(bumpState: true)
         resetLiveStreamState()
         let reason = policy.effectiveLocalReplayRecordingEnabled != previous.effectiveLocalReplayRecordingEnabled
           ? (policy.effectiveLocalReplayRecordingEnabled ? "Local replay recording turned on." : "Local replay recording turned off.")
@@ -114,18 +119,13 @@ import OpenfallCore
       if expired || previous.mode != policy.mode || previous.target != policy.target
         || previous.exclusions != policy.exclusions
       {
-        consentGeneration &+= 1
-        lastAuthorizedConsentGeneration = nil
-        lastAuthorizedStateGeneration = nil
-        lastAuthorizedCapturedAt = nil
-        lastAuthorizedConsumedOnce = false
-        lastAuthorizedOnceFrameID = nil
+        publishGuardState(bumpConsent: true, bumpState: false)
+      } else {
+        publishGuardState()
       }
       if previous.mode != policy.mode {
         visualConsentPromptTracker.resetAll()
-        if pendingConsentRequestID != nil {
-          clearPendingConsent(notifyDismissed: true)
-        }
+        clearPendingPreview()
       }
       refreshConsentSummary()
       refreshStatus()
@@ -142,46 +142,51 @@ import OpenfallCore
   private(set) var availableApps: [CaptureAppOption] = []
   private(set) var availableWindows: [CaptureWindowOption] = []
   private(set) var pendingPreviewFrame: CapturedFrame?
-  private(set) var pendingConsentReason: String?
-  private(set) var pendingConsentSelection: ModelSelection?
-  private(set) var pendingConsentTaskID: UUID?
-  private(set) var pendingConsentRequestID: UUID?
-  var showsConsentSheet = false
+  var showsLocalPreview = false
   private(set) var lastReplay: ScreenReplayRecord?
   private(set) var replays: [ScreenReplayRecord] = []
   private(set) var lastError: String?
   private(set) var consentSummary: String = "Remote visual upload off"
   var showsReplaySheet = false
-  /// The one AI account that gets pictures of the screen without a question, or nil to ask. It holds
-  /// for every app, model and mode of that account; another account has to be allowed anew. What is
-  /// excluded, and anything with a password field, is still never sent.
-  private(set) var alwaysSharesWith: String? {
-    didSet { defaults.set(alwaysSharesWith, forKey: Self.alwaysSharesKey) }
+  /// Pure per-person permission state (stores SHA-256 hash -> `"yes"` / `"no"` only; absent = `undecided`).
+  private var permissionState = VisualPermissionState() {
+    didSet {
+      let raw = permissionState.rawDictionary
+      if raw != oldValue.rawDictionary {
+        defaults.set(raw, forKey: Self.visualPermissionsKey)
+      }
+      if permissionState.pendingOffer != oldValue.pendingOffer {
+        onPermissionOfferChange?(permissionState.pendingOffer)
+      }
+      publishGuardState()
+    }
   }
+  /// Small non-blocking offer shown when the signed-in person is `.undecided`.
+  var pendingVisualPermissionOffer: VisualPermissionOffer? { permissionState.pendingOffer }
+  /// Computes the hashed person identity for an account, or `nil` if identity parts are missing.
+  @ObservationIgnored var personKeyForAccount: ((ProviderAccountRef) -> String?)?
+  @ObservationIgnored var onPermissionOfferChange: ((VisualPermissionOffer?) -> Void)?
 
   @ObservationIgnored let consentStore = VisualConsentStore()
   @ObservationIgnored let replayStore: ScreenReplayStore
   @ObservationIgnored private let defaults: UserDefaults
+  @ObservationIgnored private let testHooks: CaptureControllerTestHooks
+  @ObservationIgnored private let liveImageGuard = LiveImageGuardState()
   @ObservationIgnored var currentSelection: () -> ModelSelection? = { nil }
   @ObservationIgnored var onStatusMessage: ((String) -> Void)?
-  @ObservationIgnored var onConsentDismissed: ((UUID) -> Void)?
-  @ObservationIgnored var onConsentResolved: ((UUID, Bool) -> Void)?
-  @ObservationIgnored var onConsentSheetRequested: (() -> Void)?
 
   @ObservationIgnored private var activeTaskID: UUID?
   @ObservationIgnored private(set) var activeSessionID: UUID?
   @ObservationIgnored let visualConsentPromptTracker = VisualConsentPromptTracker()
-  @ObservationIgnored private var lastAuthorizedConsumedOnce = false
-  @ObservationIgnored private var lastAuthorizedOnceFrameID: UUID?
   @ObservationIgnored private var activeTarget: ActiveCaptureTarget?
   @ObservationIgnored private var activeAllowedApps: Set<String> = []
   @ObservationIgnored private var declinedTaskIDs: Set<UUID> = []
   @ObservationIgnored private var stateGeneration: UInt64 = 0
   @ObservationIgnored private var consentGeneration: UInt64 = 0
-  @ObservationIgnored private var pendingPreviewGeneration: UInt64?
   @ObservationIgnored private var lastAuthorizedConsentGeneration: UInt64?
   @ObservationIgnored private var lastAuthorizedStateGeneration: UInt64?
   @ObservationIgnored private var lastAuthorizedCapturedAt: Date?
+  @ObservationIgnored private var lastAuthorizedFrameMeta: (app: String, bundle: String?, windowID: UInt32?)?
   @ObservationIgnored private var lastLiveStreamFailureAt: Date?
   @ObservationIgnored private var pendingStopTask: Task<Void, Never>?
   @ObservationIgnored private var terminateObserver: NSObjectProtocol?
@@ -193,19 +198,22 @@ import OpenfallCore
 
   init(
     replayStore: ScreenReplayStore = ScreenReplayStore(),
-    defaults: UserDefaults = .standard
+    defaults: UserDefaults = .standard,
+    testHooks: CaptureControllerTestHooks = CaptureControllerTestHooks()
   ) {
     self.replayStore = replayStore
     self.defaults = defaults
+    self.testHooks = testHooks
     self.policy = Self.loadPolicy(defaults: defaults)
-    self.alwaysSharesWith = defaults.string(forKey: Self.alwaysSharesKey)
-    self.permissionGranted = ScreenCaptureService.preflightPermission()
+    self.permissionState = Self.loadVisualPermissionState(defaults: defaults)
+    self.permissionGranted = testHooks.preflightPermission?() ?? ScreenCaptureService.preflightPermission()
     self.replays = replayStore.list()
     if let restored = Self.loadPersistedPersistentConsent(policy: policy, defaults: defaults) {
       consentStore.restorePersistentGrant(restored)
     } else {
       defaults.removeObject(forKey: Self.persistentConsentKey)
     }
+    publishGuardState()
     refreshConsentSummary()
     refreshStatus()
     #if canImport(AppKit)
@@ -224,10 +232,18 @@ import OpenfallCore
     #endif
   }
 
+  private func now() -> Date {
+    testHooks.now?() ?? Date()
+  }
+
+  private func isSecureInputActive() -> Bool {
+    testHooks.isSecureInputActive?() ?? ScreenCaptureService.isSecureInputActive()
+  }
+
   // MARK: Permissions & Targets
 
   func checkPermission() {
-    let granted = ScreenCaptureService.preflightPermission()
+    let granted = testHooks.preflightPermission?() ?? ScreenCaptureService.preflightPermission()
     if granted != permissionGranted {
       permissionGranted = granted
       if granted && liveStreamState.isUnavailable {
@@ -321,12 +337,7 @@ import OpenfallCore
       visualConsentPromptTracker.resetAll()
     }
     if activeSessionID != id {
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
+      publishGuardState(bumpConsent: true, bumpState: true)
     }
     activeSessionID = id
     visualConsentPromptTracker.resetAll()
@@ -347,443 +358,266 @@ import OpenfallCore
     guard activeSessionID == id || consentMatchesSession else { return }
     if activeSessionID == id { activeSessionID = nil }
     visualConsentPromptTracker.resetAll()
-    if expireVisualSession(id, reason: .sessionEnded) {
-      // expireVisualSession already revoked the store and dismissed any pending preview.
-    } else {
-      clearPendingConsent(notifyDismissed: true)
-    }
-    consentGeneration &+= 1
-    stateGeneration &+= 1
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
+    _ = expireVisualSession(id, reason: .sessionEnded)
+    clearPendingPreview()
+    publishGuardState(bumpConsent: true, bumpState: true)
     resetLiveStreamState()
     scheduleLiveSessionStop(reason: "Session ended.", abortedForSensitivity: false)
     refreshConsentSummary()
     refreshStatus()
   }
 
-  /// Deduplicated, exclusion-filtered candidate apps for active-session approval, including
-  /// the currently pending preview app and every app allowed in the active task.
-  var candidateVisualSessionApps: [VisualApprovedApp] {
-    candidateSessionApps(
-      fallbackAppName: pendingPreviewFrame?.targetAppName ?? activeTarget?.appName,
-      allowedApps: activeAllowedApps
-    )
-  }
-
-  /// Explicitly approves scoped session visual sharing for checked apps (or the selected
-  /// display when `approveCurrentDisplay` is true). Clears pending state and resolves any
-  /// pending prompt tracker request only on success.
-  @discardableResult
-  func grantConsentForActiveSession(
-    approvedApps: [VisualApprovedApp],
-    sessionID: UUID? = nil,
-    approveCurrentDisplay: Bool = false
-  ) -> Bool {
-    guard let activeID = activeSessionID, sessionID == nil || sessionID == activeID else {
-      lastError = "No active session for session-scoped visual sharing."
-      return false
-    }
-    let targetSessionID = activeID
-    guard let selection = pendingConsentSelection ?? currentSelection() else {
-      lastError = "Select a verified vision-capable model before approving session visual sharing."
-      return false
-    }
-    if let current = currentSelection(),
-      current.account != selection.account || current.provider != selection.provider
-        || current.modelID != selection.modelID
-    {
-      _ = expireConsentIfSelectionChanged(selection: selection)
-      lastError = "AI provider, account, or model changed. Review visual sharing again."
-      return false
-    }
-    if let frame = pendingPreviewFrame,
-      !isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: pendingConsentTaskID)
-    {
-      lastError = "This preview is no longer eligible for session approval. Capture a fresh preview."
-      clearPendingConsent(notifyDismissed: false)
-      return false
-    }
-    let result = grantSessionVisualConsent(
-      sessionID: targetSessionID,
-      selection: selection,
-      approvedApps: approvedApps,
-      approveCurrentDisplay: approveCurrentDisplay
-    )
-    switch result {
-    case .granted:
-      let resolvedID = pendingConsentRequestID
-      pendingConsentReason = nil
-      pendingConsentRequestID = nil
-      showsConsentSheet = false
-      if let resolvedID {
-        _ = visualConsentPromptTracker.resolve(requestID: resolvedID, approved: true)
-      }
-      lastError = nil
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      refreshConsentSummary()
-      refreshStatus()
-      return true
-    case .rejected(let denial):
-      lastError = denial.localizedDescription
-      refreshConsentSummary()
-      return false
-    }
-  }
-
-  /// Removes a single approved app from the active session, invalidating in-flight uploads
-  /// and preserving the remaining approvals.
-  @discardableResult
-  func revokeSessionApp(_ app: VisualApprovedApp, sessionID: UUID? = nil) -> Bool {
-    let removed = revokeApprovedSessionApp(
-      appName: app.appName,
-      bundleID: app.bundleID,
-      sessionID: sessionID ?? activeSessionID
-    )
-    if removed {
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      refreshConsentSummary()
-      refreshStatus()
-    }
-    return removed
-  }
-
   // MARK: Consent Management
-
-  /// Explicit, optional persistent grant for ONLY the selected user-approved, non-excluded apps
-  /// (or the explicitly approved display), scoped to the current provider/account/model/mode/target.
-  /// Revocable at any time; never implied or created implicitly.
-  @discardableResult
-  func grantConsentForPersistentApps(
-    approvedApps: [VisualApprovedApp],
-    approveCurrentDisplay: Bool = false
-  ) -> Bool {
-    guard let selection = pendingConsentSelection ?? currentSelection() else {
-      lastError = "Select a provider and vision-capable model before granting persistent visual consent."
-      return false
-    }
-    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else {
-      lastError = "The selected model does not advertise verified image input in the catalog."
-      return false
-    }
-    if let current = currentSelection(),
-      current.account != selection.account || current.provider != selection.provider
-        || current.modelID != selection.modelID
-    {
-      _ = expireConsentIfSelectionChanged(selection: selection)
-      lastError = "AI provider, account, or model changed. Review visual sharing again."
-      return false
-    }
-    if let frame = pendingPreviewFrame,
-      !isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: pendingConsentTaskID)
-    {
-      lastError = "This preview is no longer eligible for persistent approval. Capture a fresh preview."
-      clearPendingConsent(notifyDismissed: false)
-      return false
-    }
-    let result = grantPersistentVisualConsent(
-      selection: selection,
-      approvedApps: approvedApps,
-      approveCurrentDisplay: approveCurrentDisplay,
-      now: Date()
-    )
-    switch result {
-    case .granted:
-      let resolvedID = pendingConsentRequestID
-      pendingConsentReason = nil
-      pendingConsentRequestID = nil
-      showsConsentSheet = false
-      if let resolvedID {
-        _ = visualConsentPromptTracker.resolve(requestID: resolvedID, approved: true)
-      }
-      lastError = nil
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      refreshConsentSummary()
-      refreshStatus()
-      return true
-    case .rejected(let denial):
-      lastError = denial.localizedDescription
-      refreshConsentSummary()
-      return false
-    }
-  }
-
-  /// Removes a single approved app from the active persistent grant, invalidating in-flight
-  /// uploads and preserving narrower approvals for the remaining selected apps.
-  @discardableResult
-  func revokePersistentApp(_ app: VisualApprovedApp) -> Bool {
-    let removed = revokeApprovedPersistentApp(appName: app.appName, bundleID: app.bundleID)
-    if removed {
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      refreshConsentSummary()
-      refreshStatus()
-    }
-    return removed
-  }
-
-  /// Explicitly revokes the active persistent selected-app grant (other narrow consent scopes
-  /// are unaffected). Clears pending review and invalidates in-flight uploads immediately.
-  @discardableResult
-  func revokePersistentVisualConsent() -> Bool {
-    let revoked = consentStore.revokePersistent()
-    if revoked {
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      visualConsentPromptTracker.resetAll()
-      clearPendingConsent(notifyDismissed: true)
-      refreshConsentSummary()
-      refreshStatus()
-    }
-    return revoked
-  }
-
-  var canGrantOnceForPendingFrame: Bool {
-    guard let frame = pendingPreviewFrame else { return false }
-    guard let selection = pendingConsentSelection ?? currentSelection() else { return false }
-    return isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: pendingConsentTaskID)
-  }
-
-  var canGrantForCurrentTask: Bool {
-    guard let taskID = activeTaskID else { return false }
-    guard let selection = pendingConsentSelection ?? currentSelection() else { return false }
-    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else { return false }
-    guard !ScreenCaptureService.isSecureInputActive() else { return false }
-    if let frame = pendingPreviewFrame {
-      return isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: taskID)
-    }
-    return true
-  }
-
-  @discardableResult
-  func grantConsentOnceForPendingFrame() -> Bool {
-    guard let frame = pendingPreviewFrame else { return false }
-    guard let selection = pendingConsentSelection ?? currentSelection() else {
-      lastError = "Select a vision-capable model before approving visual upload."
-      clearPendingConsent(notifyDismissed: false)
-      return false
-    }
-    let taskID = pendingConsentTaskID
-    guard isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: taskID) else {
-      lastError = "This preview is no longer eligible for upload. Capture a fresh preview if needed."
-      clearPendingConsent(notifyDismissed: false)
-      return false
-    }
-    consentStore.grantOnce(frame: frame, selection: selection, taskID: taskID)
-    if let taskID { declinedTaskIDs.remove(taskID) }
-    if let requestID = pendingConsentRequestID {
-      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: true)
-    }
-    lastError = nil
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
-    pendingConsentReason = nil
-    pendingConsentRequestID = nil
-    showsConsentSheet = false
-    refreshConsentSummary()
-    refreshStatus()
-    return true
-  }
-
-  @discardableResult
-  func grantConsentForCurrentTask() -> Bool {
-    guard let taskID = activeTaskID else {
-      lastError = "Start a task with a vision-capable model before granting task-scoped visual consent."
-      return false
-    }
-    guard let selection = pendingConsentSelection ?? currentSelection() else {
-      lastError = "Select a provider and vision-capable model before granting task-scoped visual consent."
-      return false
-    }
-    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else {
-      lastError = "The selected model does not advertise verified image input in the catalog."
-      return false
-    }
-    if let frame = pendingPreviewFrame,
-      !isFrameEligibleForConsent(frame: frame, selection: selection, expectedTaskID: taskID)
-    {
-      lastError = "This preview is no longer eligible for task consent. Continue with Accessibility or capture a fresh preview."
-      clearPendingConsent(notifyDismissed: false)
-      return false
-    }
-    let scopeKey = pendingPreviewFrame?.targetScopeKey ?? activeTarget?.scopeKey ?? policy.target.scopeKey
-    consentStore.grantForTask(taskID: taskID, selection: selection, targetScopeKey: scopeKey)
-    declinedTaskIDs.remove(taskID)
-    if let requestID = pendingConsentRequestID {
-      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: true)
-    }
-    lastError = nil
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
-    pendingConsentReason = nil
-    pendingConsentRequestID = nil
-    showsConsentSheet = false
-    refreshConsentSummary()
-    refreshStatus()
-    return true
-  }
 
   func grantConsentForCurrentProviderModel() {
     guard let selection = currentSelection() else {
       lastError = "Select a provider and vision-capable model first."
       return
     }
-    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else {
-      lastError = "The selected model does not advertise verified image input in the catalog."
+    guard visualPermission(for: selection) != .no else {
+      lastError = "Screen sharing is turned off for this account."
+      return
+    }
+    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput,
+      ImageInputSupport.isUsable(for: selection.modelID)
+    else {
+      lastError = "The selected model does not accept image input."
       return
     }
     consentStore.grantForProvider(selection: selection)
     lastError = nil
-    let reqID = pendingConsentRequestID
-    let pendingSelection = pendingConsentSelection
-    if let reqID {
-      guard let pendingSelection,
-        pendingSelection.account == selection.account,
-        pendingSelection.provider == selection.provider,
-        pendingSelection.modelID == selection.modelID
-      else {
-        refreshConsentSummary()
-        return
-      }
-      if let taskID = activeTaskID { declinedTaskIDs.remove(taskID) }
-      pendingConsentReason = nil
-      pendingConsentRequestID = nil
-      showsConsentSheet = false
-      _ = visualConsentPromptTracker.resolve(requestID: reqID, approved: true)
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      refreshConsentSummary()
-      refreshStatus()
-      onConsentResolved?(reqID, true)
-      return
-    }
     if let taskID = activeTaskID { declinedTaskIDs.remove(taskID) }
-    pendingConsentReason = nil
-    pendingConsentRequestID = nil
-    showsConsentSheet = false
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
+    clearPendingPreview()
+    publishGuardState(bumpConsent: true, bumpState: false)
     refreshConsentSummary()
     refreshStatus()
   }
 
   func dismissPendingPreview() {
-    if let requestID = pendingConsentRequestID ?? visualConsentPromptTracker.pendingRequestID {
-      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: false)
-    }
-    clearPendingConsent(notifyDismissed: true)
+    clearPendingPreview()
   }
 
-  /// True when `selection`, or else the chosen model's account, gets pictures without a question.
+  private func personHash(for account: ProviderAccountRef) -> String? {
+    personKeyForAccount?(account) ?? account.visualPersonHash()
+  }
+
+  /// Single path that advances generations and publishes the locked image-send guard snapshot
+  /// synchronously in the same turn.
+  private func publishGuardState(bumpConsent: Bool = false, bumpState: Bool = false) {
+    if bumpConsent { consentGeneration &+= 1 }
+    if bumpState { stateGeneration &+= 1 }
+    if bumpConsent { lastAuthorizedConsentGeneration = nil }
+    if bumpState { lastAuthorizedStateGeneration = nil }
+    if bumpConsent || bumpState {
+      lastAuthorizedCapturedAt = nil
+      lastAuthorizedFrameMeta = nil
+    }
+    let selection = currentSelection()
+    let activeAccount = selection?.account
+    let modelID = selection?.modelID
+    let modelUsable = selection.map {
+      $0.model.isVerified && $0.model.capabilities.supportsImageInput
+        && ImageInputSupport.isUsable(for: $0.modelID)
+    } ?? false
+    let hasActiveTask = activeTaskID != nil
+    let taskDeclined = activeTaskID.map { declinedTaskIDs.contains($0) } ?? false
+    let modeAllows = policy.mode.usesScreenCapture
+    let choice = activeAccount.map { permissionState.choice(for: personHash(for: $0)) } ?? .undecided
+    let explicitActive = consentStore.current()?.isActive == true
+    let allowed = hasActiveTask && !taskDeclined && modeAllows && modelUsable
+      && choice != .no && (choice == .yes || explicitActive)
+    let consentGen = consentGeneration
+    let stateGen = stateGeneration
+    let taskID = activeTaskID
+    let exclusions = policy.exclusions
+    let maxAge = policy.maxFrameAgeSeconds
+    let capturedAt = lastAuthorizedCapturedAt
+    let frameMeta = lastAuthorizedFrameMeta
+    liveImageGuard.update { snap in
+      snap.consentGeneration = consentGen
+      snap.stateGeneration = stateGen
+      snap.activeTaskID = taskID
+      snap.activeAccount = activeAccount
+      snap.modelID = modelID
+      snap.exclusions = exclusions
+      snap.maxFrameAgeSeconds = maxAge
+      snap.capturedAt = capturedAt
+      snap.frameAppName = frameMeta?.app
+      snap.frameBundleID = frameMeta?.bundle
+      snap.frameWindowID = frameMeta?.windowID
+      snap.allowed = allowed
+    }
+  }
+
+  private func stopUploadOnlyLiveStreamIfNeeded(reason: String) {
+    guard !policy.effectiveLocalReplayRecordingEnabled else { return }
+    resetLiveStreamState()
+    scheduleLiveSessionStop(reason: reason, abortedForSensitivity: false)
+    testHooks.onStopUploadStream?(reason)
+  }
+
+  /// One-time migration called once at startup for the account signed in right then, regardless of model.
+  /// Always removes the legacy key afterwards so it can never spread to another account.
+  func migrateLegacyAlwaysShareOnce(activeAccount: ProviderAccountRef?) {
+    guard let legacyKey = defaults.string(forKey: Self.alwaysSharesKey), !legacyKey.isEmpty else {
+      return
+    }
+    defer { defaults.removeObject(forKey: Self.alwaysSharesKey) }
+    let hash = activeAccount.flatMap { personHash(for: $0) }
+    if permissionState.migrateLegacy(
+      legacyProfileKey: legacyKey, activeAccount: activeAccount, activePersonHash: hash)
+    {
+      defaults.set(permissionState.rawDictionary, forKey: Self.visualPermissionsKey)
+    }
+  }
+
+  /// Resets identity-less key providers (OpenCode Go/Console) back to `.undecided` when the key changes.
+  func resetVisualPermissionForKeyChange() {
+    let accounts: [ProviderAccountRef] = [
+      .openCodeDefault(provider: .go),
+      .openCodeDefault(provider: .console),
+    ]
+    let hashes = accounts.compactMap { personHash(for: $0) }
+    permissionState.reset(personHashes: hashes)
+    for account in accounts {
+      revokeConsent(for: account)
+    }
+    stopUploadOnlyLiveStreamIfNeeded(reason: "API key changed.")
+  }
+
+  /// Returns `.yes`, `.no`, or `.undecided` for the person behind `selection` (or the active account).
+  func visualPermission(for selection: ModelSelection? = nil) -> VisualPermissionChoice {
+    guard let resolved = selection ?? currentSelection() else { return .undecided }
+    return permissionState.choice(for: personHash(for: resolved.account))
+  }
+
+  /// True when the person behind `selection` (or the chosen model's account) allowed screen pictures.
   func alwaysShares(with selection: ModelSelection? = nil) -> Bool {
-    guard let account = (selection ?? currentSelection())?.account else { return false }
-    return alwaysSharesWith == account.profileKey
+    visualPermission(for: selection) == .yes
   }
 
-  /// "Always allow", from the prompt or from Settings. Also answers a prompt that is waiting.
+  /// Records `.yes`, `.no`, or `.undecided` for the person behind `selection` (or the active account).
   @discardableResult
-  func setAlwaysShares(_ isOn: Bool) -> Bool {
-    guard isOn else {
-      if alwaysSharesWith != nil { revokeAllConsent() }
-      return true
-    }
-    guard let selection = currentSelection() else {
+  func setVisualPermission(
+    _ choice: VisualPermissionChoice,
+    for selection: ModelSelection? = nil
+  ) -> Bool {
+    guard let resolved = selection ?? currentSelection() else {
       lastError = "Choose an AI model first."
       return false
     }
-    alwaysSharesWith = selection.account.profileKey
+    guard let hash = personHash(for: resolved.account) else {
+      lastError = "Sign in again to store a screen-sharing choice for this account."
+      return false
+    }
+    permissionState.set(choice, for: hash)
     lastError = nil
-    if selection.model.isVerified, selection.model.capabilities.supportsImageInput,
-      policy.mode.usesScreenCapture
-    {
-      grantConsentForCurrentProviderModel()
+    switch choice {
+    case .yes:
+      if resolved.model.isVerified, resolved.model.capabilities.supportsImageInput,
+        ImageInputSupport.isUsable(for: resolved.modelID),
+        policy.mode.usesScreenCapture
+      {
+        grantConsentForCurrentProviderModel()
+      } else {
+        refreshConsentSummary()
+      }
+      publishGuardState()
+    case .no, .undecided:
+      revokeInMemoryConsent(keepPersonChoice: true)
+      stopUploadOnlyLiveStreamIfNeeded(
+        reason: choice == .no ? "Screen sharing turned off." : "Screen sharing reset."
+      )
     }
     return true
   }
 
-  /// Consent records belong to one model. The user's "always" does not, so it is renewed here,
-  /// right before consent is looked at.
+  /// "Let <provider> see my screen" toggle in Settings. Turning off records `.no` so it never asks again.
+  @discardableResult
+  func setAlwaysShares(_ isOn: Bool) -> Bool {
+    setVisualPermission(isOn ? .yes : .no)
+  }
+
+  /// Answers the non-blocking offer in the bar. Refuses to apply if the account changed since it appeared.
+  @discardableResult
+  func answerVisualPermissionOffer(_ approved: Bool) -> Bool {
+    let current = currentSelection()
+    let currentHash = current.flatMap { personHash(for: $0.account) }
+    guard permissionState.answerOffer(
+      approved, currentAccount: current?.account, currentPersonHash: currentHash)
+    else { return false }
+    lastError = nil
+    if approved, let current {
+      if current.model.isVerified, current.model.capabilities.supportsImageInput,
+        ImageInputSupport.isUsable(for: current.modelID),
+        policy.mode.usesScreenCapture
+      {
+        grantConsentForCurrentProviderModel()
+      } else {
+        refreshConsentSummary()
+      }
+      publishGuardState()
+    } else {
+      revokeInMemoryConsent(keepPersonChoice: true)
+      stopUploadOnlyLiveStreamIfNeeded(reason: "Screen sharing declined.")
+    }
+    return true
+  }
+
+  /// Hides the non-blocking offer for this app run without changing the person's `.undecided` state.
+  func dismissVisualPermissionOffer() {
+    permissionState.dismissOffer()
+  }
+
+  /// Consent records belong to one model. The user's `.yes` choice belongs to the person,
+  /// so it is renewed here right before consent is checked (never when `.no` or model rejects images).
   private func renewAlwaysShare(for selection: ModelSelection?) {
-    guard let selection, alwaysShares(with: selection), policy.mode.usesScreenCapture,
+    guard let selection else { return }
+    guard visualPermission(for: selection) == .yes, policy.mode.usesScreenCapture,
       selection.model.isVerified, selection.model.capabilities.supportsImageInput,
+      ImageInputSupport.isUsable(for: selection.modelID),
       !consentStore.matchesTaskOrProvider(
         selection: selection, taskID: nil, targetScopeKey: policy.target.scopeKey)
     else { return }
     consentStore.grantForProvider(selection: selection)
     refreshConsentSummary()
+    publishGuardState()
   }
 
-  func revokeAllConsent() {
-    if alwaysSharesWith != nil { alwaysSharesWith = nil }
-    consentGeneration &+= 1
-    stateGeneration &+= 1
+  private func revokeInMemoryConsent(keepPersonChoice: Bool) {
+    if !keepPersonChoice, let selection = currentSelection() {
+      permissionState.revokeToUndecided(for: personHash(for: selection.account))
+    }
     visualConsentPromptTracker.resetAll()
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
     consentStore.revokeAll()
-    // Defensive cleanliness after full revocation (no-op once the active record is cleared).
     consentStore.revokeNonProviderConsent()
-    clearPendingConsent(notifyDismissed: true)
+    clearPendingPreview()
+    publishGuardState(bumpConsent: true, bumpState: true)
+    stopUploadOnlyLiveStreamIfNeeded(reason: "Screen sharing revoked.")
     refreshConsentSummary()
     refreshStatus()
   }
 
+  /// "Revoke now": clears active grants and resets the current person's choice to `.undecided`
+  /// (never writes a lasting `.no`).
+  func revokeAllConsent() {
+    revokeInMemoryConsent(keepPersonChoice: false)
+  }
+
+  /// Clears in-memory grants, waiting previews, and offers for `account` (e.g. on sign-out).
+  /// Keeps the person's saved choice so signing back in restores their preference.
   func revokeConsent(for account: ProviderAccountRef) {
     let prior = consentStore.current()
     let affectedConsent = prior?.account == account
-    let affectedPending = pendingConsentSelection?.account == account
-    if alwaysSharesWith == account.profileKey { alwaysSharesWith = nil }
+    permissionState.clearOffer(for: account)
     consentStore.revokeAccount(account)
-    if affectedConsent || affectedPending || lastAuthorizedConsumedOnce {
+    if affectedConsent {
       visualConsentPromptTracker.resetAll()
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      if affectedPending || affectedConsent {
-        clearPendingConsent(notifyDismissed: true)
-      }
+      clearPendingPreview()
+      publishGuardState(bumpConsent: true, bumpState: true)
+      stopUploadOnlyLiveStreamIfNeeded(reason: "Account changed or signed out.")
+    } else {
+      publishGuardState(bumpConsent: true, bumpState: false)
     }
     refreshConsentSummary()
     refreshStatus()
@@ -791,61 +625,19 @@ import OpenfallCore
 
   func visualConsentDeclined(taskID: UUID) {
     declinedTaskIDs.insert(taskID)
-    if let requestID = pendingConsentRequestID ?? visualConsentPromptTracker.pendingRequestID {
-      _ = visualConsentPromptTracker.resolve(requestID: requestID, approved: false)
-    }
-    consentGeneration &+= 1
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
-    if pendingConsentTaskID == taskID || activeTaskID == taskID {
-      clearPendingConsent(notifyDismissed: false)
+    if pendingPreviewFrame?.taskID == taskID || activeTaskID == taskID {
+      clearPendingPreview()
     }
     consentStore.revokeTask(taskID)
+    publishGuardState(bumpConsent: true, bumpState: false)
     refreshConsentSummary()
     refreshStatus()
   }
 
-  private func clearPendingConsent(notifyDismissed: Bool) {
-    let reqID = pendingConsentRequestID
+  private func clearPendingPreview() {
     pendingPreviewFrame = nil
-    pendingConsentReason = nil
-    pendingConsentSelection = nil
-    pendingConsentTaskID = nil
-    pendingConsentRequestID = nil
-    pendingPreviewGeneration = nil
-    showsConsentSheet = false
-    if let reqID, visualConsentPromptTracker.pendingRequestID == reqID {
-      _ = visualConsentPromptTracker.cancelPending()
-    }
-    if notifyDismissed, let reqID {
-      onConsentDismissed?(reqID)
-    }
-  }
-
-  private func isFrameEligibleForConsent(
-    frame: CapturedFrame,
-    selection: ModelSelection,
-    expectedTaskID: UUID?
-  ) -> Bool {
-    guard policy.mode.usesScreenCapture else { return false }
-    guard selection.model.isVerified && selection.model.capabilities.supportsImageInput else { return false }
-    guard !frame.isSensitiveContext, !ScreenCaptureService.isSecureInputActive() else { return false }
-    guard frame.targetApproved else { return false }
-    guard frame.taskID == expectedTaskID else { return false }
-    if let expectedTaskID, activeTaskID != expectedTaskID { return false }
-    if expectedTaskID == nil, activeTaskID != nil { return false }
-    let now = Date()
-    guard frame.capturedAt <= now.addingTimeInterval(5),
-      now.timeIntervalSince(frame.capturedAt) <= policy.maxFrameAgeSeconds
-    else { return false }
-    return !policy.exclusions.isExcludedWindow(
-      windowID: frame.targetWindowID,
-      ownerName: frame.targetAppName,
-      ownerBundleID: frame.targetBundleID
-    )
+    showsLocalPreview = false
+    publishGuardState()
   }
 
   private func refreshConsentSummary() {
@@ -868,17 +660,14 @@ import OpenfallCore
     defaults.set(data, forKey: Self.persistentConsentKey)
   }
 
-  /// Invalidates in-flight authorization snapshots, pending prompts, and tracker state after a
+  /// Invalidates in-flight authorization snapshots, offers, and tracker state after a
   /// provider/account/model selection change even when no active grant existed yet.
   func invalidateVisualConsentAfterProviderSelectionChange() {
-    consentGeneration &+= 1
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
     visualConsentPromptTracker.resetAll()
-    clearPendingConsent(notifyDismissed: true)
+    permissionState.clearOffer()
+    clearPendingPreview()
+    publishGuardState(bumpConsent: true, bumpState: true)
+    stopUploadOnlyLiveStreamIfNeeded(reason: "Provider, account, or model changed.")
     refreshConsentSummary()
     refreshStatus()
   }
@@ -894,13 +683,8 @@ import OpenfallCore
       expired = handleProviderSelectionChange(to: current) || expired
     }
     if expired {
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
       visualConsentPromptTracker.resetAll()
+      publishGuardState(bumpConsent: true, bumpState: false)
       refreshConsentSummary()
     }
     return expired
@@ -911,13 +695,8 @@ import OpenfallCore
   private func expireConsentIfPolicyChanged(_ currentPolicy: CapturePolicy) -> Bool {
     let expired = handleCapturePolicyChange(to: currentPolicy)
     if expired {
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
       visualConsentPromptTracker.resetAll()
+      publishGuardState(bumpConsent: true, bumpState: false)
       refreshConsentSummary()
     }
     return expired
@@ -936,22 +715,17 @@ import OpenfallCore
     } else {
       _ = visualConsentPromptTracker.cancelPending()
     }
-    stateGeneration &+= 1
-    consentGeneration &+= 1
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
     resetLiveStreamState()
     // Task boundaries clear only `.once`/`.task`; active `.session` and `.provider` approvals survive.
     consentStore.revokeTaskScopedConsent()
-    clearPendingConsent(notifyDismissed: true)
+    clearPendingPreview()
+    publishGuardState(bumpConsent: true, bumpState: true)
     scheduleLiveSessionStop(reason: "Replaced by a new task.", abortedForSensitivity: false)
 
     activeTaskID = taskID
     activeAllowedApps = allowedApps
     declinedTaskIDs = []
+    publishGuardState()
     if let targetAppName {
       let resolved = resolveRunningApp(named: targetAppName)
       activeTarget = ActiveCaptureTarget(
@@ -981,8 +755,11 @@ import OpenfallCore
       return
     }
 
-    // Start task-scoped live stream only when Live/Adaptive streaming is enabled and target is allowed/explicit.
-    if LiveObservationRouter.shouldStartContinuousStream(for: policy) {
+    // Start task-scoped live stream only when local replay is enabled or picture permission allows capture.
+    let mayStartStream = policy.effectiveLocalReplayRecordingEnabled
+      || alwaysShares(with: currentSelection())
+      || consentStore.current()?.isActive == true
+    if LiveObservationRouter.shouldStartContinuousStream(for: policy), mayStartStream {
       #if canImport(ScreenCaptureKit)
         // A front-task target is resolved on the first observation turn when no app was supplied.
         if policy.target == .frontTaskWindow && activeTarget == nil {
@@ -1028,8 +805,12 @@ import OpenfallCore
   }
 
   private func restartLiveStreamIfTaskActive() {
+    let mayStartStream = policy.effectiveLocalReplayRecordingEnabled
+      || alwaysShares(with: currentSelection())
+      || consentStore.current()?.isActive == true
     guard let taskID = activeTaskID,
       permissionGranted,
+      mayStartStream,
       LiveObservationRouter.shouldStartContinuousStream(for: policy)
     else { return }
     #if canImport(ScreenCaptureKit)
@@ -1201,12 +982,8 @@ import OpenfallCore
                 )
                 self.onStatusMessage?(self.status.label)
               case .sensitiveAbort(let reason):
-                self.stateGeneration &+= 1
-                self.lastAuthorizedStateGeneration = nil
-                self.lastAuthorizedCapturedAt = nil
-                self.lastAuthorizedConsumedOnce = false
-                self.lastAuthorizedOnceFrameID = nil
-                self.clearPendingConsent(notifyDismissed: true)
+                self.clearPendingPreview()
+                self.publishGuardState(bumpState: true)
                 self.liveSession = nil
                 self.liveSessionID = nil
                 self.liveStreamState = .pausedSensitive(reason: reason)
@@ -1401,21 +1178,15 @@ import OpenfallCore
           onStatusMessage?(message)
           return
         }
-        clearPendingConsent(notifyDismissed: pendingConsentRequestID != nil)
+        clearPendingPreview()
         pendingPreviewFrame = sampled
-        pendingConsentTaskID = taskID
-        pendingConsentSelection = currentSelection()
-        pendingConsentRequestID = nil
-        pendingPreviewGeneration = stateGeneration
-        pendingConsentReason = "Live frame preview ready. Nothing is sent until you approve."
-        showsConsentSheet = true
+        showsLocalPreview = true
         lastError = nil
         return
       }
       let gen = stateGeneration
       let taskID = activeTaskID
       let policySnapshot = policy
-      let selectionSnapshot = currentSelection()
       status = .capturingStill(target: policy.target.displayLabel)
       do {
         let result = try await ScreenCaptureService.captureStill(
@@ -1432,7 +1203,7 @@ import OpenfallCore
           activeTaskID == taskID,
           policy == policySnapshot,
           policy.mode.allowsStillCapture,
-          !ScreenCaptureService.isSecureInputActive(),
+          !isSecureInputActive(),
           !policy.exclusions.isExcludedWindow(
             windowID: result.frame.targetWindowID,
             ownerName: result.frame.targetAppName,
@@ -1442,14 +1213,9 @@ import OpenfallCore
           refreshStatus()
           return
         }
-        clearPendingConsent(notifyDismissed: pendingConsentRequestID != nil)
+        clearPendingPreview()
         pendingPreviewFrame = result.frame
-        pendingConsentTaskID = taskID
-        pendingConsentSelection = selectionSnapshot
-        pendingConsentRequestID = nil
-        pendingPreviewGeneration = gen
-        pendingConsentReason = "Preview ready. Nothing is sent until you approve."
-        showsConsentSheet = true
+        showsLocalPreview = true
         lastError = nil
         refreshStatus()
       } catch is CancellationError {
@@ -1463,13 +1229,6 @@ import OpenfallCore
   }
 
   func emergencyStop(reason: String = "Stopped by user.") {
-    stateGeneration &+= 1
-    consentGeneration &+= 1
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
     resetLiveStreamState()
     let finishedTaskID = activeTaskID
     if let finishedTaskID {
@@ -1481,10 +1240,11 @@ import OpenfallCore
     activeTarget = nil
     activeAllowedApps = []
     declinedTaskIDs = []
-    clearPendingConsent(notifyDismissed: true)
+    clearPendingPreview()
     if let finishedTaskID { consentStore.revokeTask(finishedTaskID) }
     // Preserve active `.session` and `.provider` approvals across task stop; full revoke is explicit.
     consentStore.revokeTaskScopedConsent()
+    publishGuardState(bumpConsent: true, bumpState: true)
     refreshConsentSummary()
     status = .stopping
     onStatusMessage?("Stopping capture…")
@@ -1526,13 +1286,6 @@ import OpenfallCore
         return
       }
     }
-    stateGeneration &+= 1
-    consentGeneration &+= 1
-    lastAuthorizedConsentGeneration = nil
-    lastAuthorizedStateGeneration = nil
-    lastAuthorizedCapturedAt = nil
-    lastAuthorizedConsumedOnce = false
-    lastAuthorizedOnceFrameID = nil
     resetLiveStreamState()
     let finishedTaskID = activeTaskID
     activeTaskID = nil
@@ -1546,10 +1299,11 @@ import OpenfallCore
     } else {
       _ = visualConsentPromptTracker.cancelPending()
     }
-    clearPendingConsent(notifyDismissed: true)
+    clearPendingPreview()
     if let finishedTaskID { consentStore.revokeTask(finishedTaskID) }
     // Task end never clears active `.session` or explicit `.provider` approvals.
     consentStore.revokeTaskScopedConsent()
+    publishGuardState(bumpConsent: true, bumpState: true)
     refreshConsentSummary()
     await stopLiveSession(reason: reason, abortedForSensitivity: false)
     replays = replayStore.list()
@@ -1616,12 +1370,72 @@ import OpenfallCore
     if selectionIsStale {
       return .noteOnly("AI provider, account, or model changed; visual consent expired and capture skipped.")
     }
+    // Decide permission and model picture support BEFORE resolving windows or starting a Live stream.
+    let initialBundle = resolveRunningApp(named: screen.app).bundleID
+    let initialScopeKey = policySnapshot.target.scopeKey
+    let initialSource: CaptureFrameSource? = {
+      switch policySnapshot.mode {
+      case .live: .liveSample
+      case .screenshot: .still
+      case .adaptive, .accessibility: nil
+      }
+    }()
+    let hasExplicitGrant = consentStore.matchesForSessionPlanning(
+      selection: selection,
+      taskID: taskID,
+      sessionID: activeSessionID,
+      policy: policySnapshot,
+      appName: screen.app,
+      bundleID: initialBundle,
+      targetScopeKey: initialScopeKey,
+      source: initialSource,
+      pendingFrame: pendingPreviewFrame
+    )
+    let earlyDecision = permissionState.evaluateCapture(
+      selection: selection,
+      personHash: selection.flatMap { personHash(for: $0.account) },
+      hasExplicitGrant: hasExplicitGrant,
+      localReplayOn: policySnapshot.effectiveLocalReplayRecordingEnabled
+    )
+    switch earlyDecision {
+    case .mayCapture:
+      if let selection, !ImageInputSupport.isUsable(for: selection.modelID) {
+        return .noteOnly("This model does not accept pictures; continuing with words from the app.")
+      }
+    case .skipCapture(let offer):
+      if offer != nil {
+        return .noteOnly("Screen sharing is not decided yet; continuing with Accessibility only.")
+      }
+      return .noteOnly("Screen sharing is turned off for this account; continuing with Accessibility only.")
+    case .localReplayOnly:
+      // Keep user-enabled local replay running without delaying the task or capturing for upload.
+      if permissionGranted,
+        LiveObservationRouter.shouldStartContinuousStream(for: policySnapshot),
+        CaptureTargetTracker.isAppAllowed(screen.app, allowedApps: allowedApps)
+      {
+        if let onStartLocalReplay = testHooks.onStartLocalReplay {
+          onStartLocalReplay()
+        } else {
+          #if canImport(ScreenCaptureKit)
+            if liveSession == nil,
+              LiveObservationRouter.canRetryStart(lastFailureAt: lastLiveStreamFailureAt, policy: policySnapshot)
+            {
+              let gen = stateGeneration
+              Task { [weak self] in
+                await self?.startLiveStreamIfNeeded(taskID: taskID, generation: gen)
+              }
+            }
+          #endif
+        }
+      }
+      return .noteOnly("Local replay stays on this Mac; continuing with Accessibility only.")
+    }
     checkPermission()
     activeAllowedApps = allowedApps
 
     let running = resolveRunningApp(named: screen.app)
     let hasSecureField = VisualAdaptationPolicy.hasSecureField(in: screen)
-    var isSensitive = ScreenCaptureService.isSecureInputActive() || hasSecureField
+    var isSensitive = isSecureInputActive() || hasSecureField
     let initialBundleID = running.bundleID
     let initialPID = running.pid
     var resolvedBundleID = initialBundleID
@@ -1684,15 +1498,9 @@ import OpenfallCore
           guard activeTaskID == taskID, !Task.isCancelled else {
             return .noteOnly("Task is no longer active; skipping visual capture.")
           }
-          stateGeneration &+= 1
-          consentGeneration &+= 1
-          lastAuthorizedConsentGeneration = nil
-          lastAuthorizedStateGeneration = nil
-          lastAuthorizedCapturedAt = nil
-          lastAuthorizedConsumedOnce = false
-          lastAuthorizedOnceFrameID = nil
-          clearPendingConsent(notifyDismissed: true)
+          clearPendingPreview()
           consentStore.revokeTaskScopedConsent()
+          publishGuardState(bumpConsent: true, bumpState: true)
           await stopLiveSession(reason: "Front task window is no longer available.", abortedForSensitivity: false)
           activeTarget = nil
           refreshConsentSummary()
@@ -1708,7 +1516,7 @@ import OpenfallCore
       }
     #endif
 
-    isSensitive = isSensitive || ScreenCaptureService.isSecureInputActive()
+    isSensitive = isSensitive || isSecureInputActive()
 
     let currentTarget: ActiveCaptureTarget = {
       if policySnapshot.target == .frontTaskWindow {
@@ -1763,13 +1571,9 @@ import OpenfallCore
     }()
 
     if isTargetExcluded || isSensitive {
-      stateGeneration &+= 1
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
       lastLiveStreamFailureAt = nil
-      clearPendingConsent(notifyDismissed: true)
+      clearPendingPreview()
+      publishGuardState(bumpState: true)
       await stopLiveSession(reason: "Sensitive or excluded target became active.", abortedForSensitivity: true)
       if policySnapshot.target == .frontTaskWindow {
         activeTarget = nil
@@ -1786,15 +1590,9 @@ import OpenfallCore
     }
 
     if policySnapshot.target == .frontTaskWindow && !isTargetAuthorized {
-      stateGeneration &+= 1
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      clearPendingConsent(notifyDismissed: true)
+      clearPendingPreview()
       consentStore.revokeTaskScopedConsent()
+      publishGuardState(bumpConsent: true, bumpState: true)
       await stopLiveSession(reason: "Active app is not authorized for this task.", abortedForSensitivity: false)
       activeTarget = nil
       resetLiveStreamState()
@@ -1804,17 +1602,11 @@ import OpenfallCore
     }
 
     if targetChange == .reboundRequired || liveSessionMismatch {
-      stateGeneration &+= 1
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
       resetLiveStreamState()
-      clearPendingConsent(notifyDismissed: true)
+      clearPendingPreview()
       // Switching among approved front-window apps keeps `.session`/`.provider`; only task/once expire.
       consentStore.revokeTaskScopedConsent()
+      publishGuardState(bumpConsent: true, bumpState: true)
       await stopLiveSession(reason: "Capture target changed.", abortedForSensitivity: false)
       if policySnapshot.target == .frontTaskWindow {
         activeTarget = currentTarget
@@ -1822,12 +1614,8 @@ import OpenfallCore
       refreshConsentSummary()
       refreshStatus()
     } else if targetChange == .windowContentChanged {
-      stateGeneration &+= 1
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      clearPendingConsent(notifyDismissed: true)
+      clearPendingPreview()
+      publishGuardState(bumpState: true)
       #if canImport(ScreenCaptureKit)
         if let session = liveSession {
           session.clearBufferedFrames()
@@ -1885,9 +1673,11 @@ import OpenfallCore
 
     _ = expireConsentIfSelectionChanged(selection: selection)
     _ = expireConsentIfPolicyChanged(policySnapshot)
-    renewAlwaysShare(for: selection)
     let planningScopeKey = currentTarget.scopeKey ?? policySnapshot.target.scopeKey
-    let hasVision = selection.map { $0.model.isVerified && $0.model.capabilities.supportsImageInput } ?? false
+    let hasVision = selection.map {
+      $0.model.isVerified && $0.model.capabilities.supportsImageInput
+        && ImageInputSupport.isUsable(for: $0.modelID)
+    } ?? false
     let expectedSource: CaptureFrameSource? = {
       switch policySnapshot.mode {
       case .live: .liveSample
@@ -1895,6 +1685,7 @@ import OpenfallCore
       case .adaptive, .accessibility: nil
       }
     }()
+    renewAlwaysShare(for: selection)
     let hasConsent = consentStore.matchesForSessionPlanning(
       selection: selection,
       taskID: taskID,
@@ -1923,181 +1714,45 @@ import OpenfallCore
     case .accessibilityOnly(let reason):
       return .noteOnly(reason)
     case .pauseSensitive(let reason):
-      stateGeneration &+= 1
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
-      clearPendingConsent(notifyDismissed: true)
+      clearPendingPreview()
+      publishGuardState(bumpState: true)
       await stopLiveSession(reason: reason, abortedForSensitivity: true)
       liveStreamState = .pausedSensitive(reason: reason)
       status = .pausedSensitive(reason: reason)
       onStatusMessage?(status.label)
       return .noteOnly(reason)
     case .askUser(let question, _):
-      return .askUser(question)
-    case .captureLocalOnly(let preferredSource, let reason):
-      #if canImport(ScreenCaptureKit)
-        if permissionGranted {
-          let acquired = await acquireFrame(
-            preferredSource: preferredSource,
-            taskID: taskID,
-            expectedGeneration: gen,
-            expectedTarget: currentTarget,
-            allowedApps: allowedApps,
-            policySnapshot: policySnapshot
-          )
-          guard let frame = acquired.frame else {
-            return .noteOnly(acquired.fallbackReason ?? reason)
-          }
-          guard activeTaskID == taskID,
-            stateGeneration == gen,
-            !Task.isCancelled,
-            policy == policySnapshot,
-            !ScreenCaptureService.isSecureInputActive()
-          else {
-            return .noteOnly("Capture cancelled or target changed; discarded preview.")
-          }
-          _ = expireConsentIfSelectionChanged(selection: selection)
-          _ = expireConsentIfPolicyChanged(policySnapshot)
-          if !hasVision {
-            clearPendingConsent(notifyDismissed: pendingConsentRequestID != nil)
-            pendingPreviewFrame = frame
-            pendingConsentTaskID = taskID
-            pendingConsentSelection = selection
-            pendingConsentRequestID = nil
-            pendingPreviewGeneration = gen
-            pendingConsentReason = reason
-            return .noteOnly(reason)
-          }
-          let decision = visualConsentPromptTracker.evaluate(
-            selection: selection,
-            policy: policySnapshot,
-            consentStore: consentStore,
-            sessionID: activeSessionID,
-            taskID: taskID,
-            appName: frame.targetAppName,
-            bundleID: frame.targetBundleID,
-            windowID: frame.targetWindowID,
-            frameScopeKey: frame.targetScopeKey,
-            source: frame.source,
-            isSensitiveContext: frame.isSensitiveContext || ScreenCaptureService.isSecureInputActive(),
-            targetApproved: frame.targetApproved,
-            allowedTargetApps: allowedApps,
-            candidateSessionApps: candidateSessionApps(
-              fallbackAppName: frame.targetAppName, allowedApps: allowedApps),
-            pendingFrame: frame,
-            isExplicitUserAction: false
-          )
-          switch decision {
-          case .alreadyAuthorized:
-            // Never attach from the local-only branch; the next planning turn uses the gate.
-            return .noteOnly(reason)
-          case .alreadyPending:
-            return .noteOnly("Visual consent review is already pending; nothing was sent.")
-          case .promptRequired(let requestID, let prompt, _, _):
-            pendingPreviewFrame = frame
-            pendingConsentTaskID = taskID
-            pendingConsentSelection = selection
-            pendingConsentRequestID = requestID
-            pendingPreviewGeneration = gen
-            pendingConsentReason = prompt
-            showsConsentSheet = true
-            onConsentSheetRequested?()
-            return .requestConsent(id: requestID, prompt: prompt)
-          case .declined(let declinedReason):
-            return .noteOnly(declinedReason)
-          case .blocked(let denial):
-            return .noteOnly(denial.localizedDescription)
-          }
-        }
-      #endif
+      return .noteOnly(question)
+    case .captureLocalOnly(_, let reason):
       return .noteOnly(reason)
     case .captureAndAttach(let preferredSource, let reason):
       guard let selection else {
         return .noteOnly("No model selected for visual capture; continuing with Accessibility only.")
       }
-      // If the user just approved the exact previewed frame (one-time, task, session, persistent,
-      // or legacy provider consent from the preview sheet), send THAT previewed frame instead of
-      // discarding it or falling back to an unseen capture.
-      let expectedSource: CaptureFrameSource? = {
-        switch policySnapshot.mode {
-        case .live: .liveSample
-        case .screenshot: .still
-        case .adaptive, .accessibility: nil
-        }
-      }()
-      let approvedPendingFrame: CapturedFrame? = {
-        guard let pending = pendingPreviewFrame,
-          pendingPreviewGeneration == gen
-        else { return nil }
-        let matchesSessionPending = consentStore.matchesSession(
-          sessionID: activeSessionID,
-          selection: selection,
-          policy: policySnapshot,
-          appName: pending.targetAppName,
-          bundleID: pending.targetBundleID,
-          targetScopeKey: pending.targetScopeKey,
-          source: pending.source
-        )
-        let matchesPersistentPending = consentStore.matchesPersistent(
-          selection: selection,
-          policy: policySnapshot,
-          appName: pending.targetAppName,
-          bundleID: pending.targetBundleID,
-          targetScopeKey: pending.targetScopeKey,
-          source: pending.source
-        )
-        guard
-          consentStore.matchesOnce(frame: pending, selection: selection, taskID: taskID)
-            || consentStore.matchesTaskOrProvider(
-              selection: selection,
-              taskID: taskID,
-              targetScopeKey: pending.targetScopeKey
-            )
-            || matchesSessionPending
-            || matchesPersistentPending,
-          LiveObservationRouter.isFrameEligible(
-            pending,
-            expectedSource: expectedSource,
-            policy: policySnapshot,
-            currentTarget: currentTarget,
-            sessionPID: currentTarget.pid,
-            taskID: taskID,
-            allowedApps: allowedApps
-          )
-        else { return nil }
-        return pending
-      }()
       let frame: CapturedFrame?
       let fallbackReason: String?
-      if let approvedPendingFrame {
-        frame = approvedPendingFrame
-        fallbackReason = nil
-      } else {
-        #if canImport(ScreenCaptureKit)
-          let acquired = await acquireFrame(
-            preferredSource: preferredSource,
-            taskID: taskID,
-            expectedGeneration: gen,
-            expectedTarget: currentTarget,
-            allowedApps: allowedApps,
-            policySnapshot: policySnapshot
-          )
-          frame = acquired.frame
-          fallbackReason = acquired.fallbackReason
-        #else
-          frame = nil
-          fallbackReason = policySnapshot.mode == .live
-            ? "Live stream is unavailable (ScreenCaptureKit is unavailable on this platform); continuing with Accessibility only."
-            : "No visual frame was available; continuing with Accessibility only."
-        #endif
-      }
+      #if canImport(ScreenCaptureKit)
+        let acquired = await acquireFrame(
+          preferredSource: preferredSource,
+          taskID: taskID,
+          expectedGeneration: gen,
+          expectedTarget: currentTarget,
+          allowedApps: allowedApps,
+          policySnapshot: policySnapshot
+        )
+        frame = acquired.frame
+        fallbackReason = acquired.fallbackReason
+      #else
+        frame = nil
+        fallbackReason = policySnapshot.mode == .live
+          ? "Live stream is unavailable (ScreenCaptureKit is unavailable on this platform); continuing with Accessibility only."
+          : "No visual frame was available; continuing with Accessibility only."
+      #endif
       guard activeTaskID == taskID,
         stateGeneration == gen,
         !Task.isCancelled,
         policy == policySnapshot,
-        !ScreenCaptureService.isSecureInputActive()
+        !isSecureInputActive()
       else {
         return .noteOnly("Capture cancelled, revoked, or target changed before upload; continuing with Accessibility only.")
       }
@@ -2106,10 +1761,6 @@ import OpenfallCore
       }
       _ = expireConsentIfSelectionChanged(selection: selection)
       _ = expireConsentIfPolicyChanged(policySnapshot)
-      let hadOnce: Bool = {
-        if case .once = consentStore.current()?.scope { return true }
-        return false
-      }()
       let verdict = VisualUploadGate.authorize(
         frame: frame,
         policy: policySnapshot,
@@ -2117,64 +1768,61 @@ import OpenfallCore
         consentStore: consentStore,
         activeTaskID: taskID,
         allowedTargetApps: allowedApps,
-        activeSessionID: activeSessionID
+        activeSessionID: activeSessionID,
+        now: now()
       )
       refreshConsentSummary()
       switch verdict {
       case .success(let authorized):
-        clearPendingConsent(notifyDismissed: false)
+        clearPendingPreview()
         lastAuthorizedConsentGeneration = consentGeneration
         lastAuthorizedStateGeneration = stateGeneration
         lastAuthorizedCapturedAt = frame.capturedAt
-        lastAuthorizedConsumedOnce = hadOnce
-        lastAuthorizedOnceFrameID = hadOnce ? frame.id : nil
+        lastAuthorizedFrameMeta = (frame.targetAppName, frame.targetBundleID, frame.targetWindowID)
+        publishGuardState()
         return .attached(authorized, note: reason)
       case .failure(let denial):
         if case .consentRequired = denial {
-          let decision = visualConsentPromptTracker.evaluate(
+          _ = permissionState.evaluateCapture(
             selection: selection,
-            policy: policySnapshot,
-            consentStore: consentStore,
-            sessionID: activeSessionID,
-            taskID: taskID,
-            appName: frame.targetAppName,
-            bundleID: frame.targetBundleID,
-            windowID: frame.targetWindowID,
-            frameScopeKey: frame.targetScopeKey,
-            source: frame.source,
-            isSensitiveContext: frame.isSensitiveContext || ScreenCaptureService.isSecureInputActive(),
-            targetApproved: frame.targetApproved,
-            allowedTargetApps: allowedApps,
-            candidateSessionApps: candidateSessionApps(
-              fallbackAppName: frame.targetAppName, allowedApps: allowedApps),
-            pendingFrame: frame,
-            isExplicitUserAction: false
+            personHash: personHash(for: selection.account),
+            hasExplicitGrant: false,
+            localReplayOn: policySnapshot.effectiveLocalReplayRecordingEnabled
           )
-          switch decision {
-          case .alreadyAuthorized:
-            // Consent changed after gate rejection; never send without a fresh gate check.
-            return .noteOnly("Visual consent changed; capture again before upload.")
-          case .alreadyPending:
-            return .noteOnly("Visual consent review is already pending; nothing was sent.")
-          case .promptRequired(let requestID, let prompt, _, _):
-            pendingPreviewFrame = frame
-            pendingConsentTaskID = taskID
-            pendingConsentSelection = selection
-            pendingConsentRequestID = requestID
-            pendingPreviewGeneration = gen
-            pendingConsentReason = prompt
-            showsConsentSheet = true
-            onConsentSheetRequested?()
-            return .requestConsent(id: requestID, prompt: prompt)
-          case .declined(let declinedReason):
-            return .noteOnly(declinedReason)
-          case .blocked(let blockedDenial):
-            return .noteOnly(blockedDenial.localizedDescription)
-          }
+          return .noteOnly("Screen sharing is not decided yet; continuing with Accessibility only.")
         }
         return .noteOnly(denial.localizedDescription)
       }
     }
+  }
+
+  /// Test helper: authorizes a caller-supplied fake frame through the real controller gate & guard.
+  func authorizeFrameForTest(
+    _ frame: CapturedFrame,
+    screen: ScreenState,
+    taskID: UUID,
+    selection: ModelSelection,
+    allowedApps: Set<String>
+  ) -> Result<AuthorizedVisualFrame, VisualUploadDenial> {
+    renewAlwaysShare(for: selection)
+    let verdict = VisualUploadGate.authorize(
+      frame: frame,
+      policy: policy,
+      selection: selection,
+      consentStore: consentStore,
+      activeTaskID: taskID,
+      allowedTargetApps: allowedApps,
+      activeSessionID: activeSessionID,
+      now: now()
+    )
+    if case .success = verdict {
+      lastAuthorizedConsentGeneration = consentGeneration
+      lastAuthorizedStateGeneration = stateGeneration
+      lastAuthorizedCapturedAt = frame.capturedAt
+      lastAuthorizedFrameMeta = (frame.targetAppName, frame.targetBundleID, frame.targetWindowID)
+      publishGuardState()
+    }
+    return verdict
   }
 
   func confirmUploadStillAllowed(
@@ -2186,8 +1834,10 @@ import OpenfallCore
   ) -> Bool {
     guard activeTaskID == taskID,
       policy.mode.usesScreenCapture,
+      visualPermission(for: selection) != .no,
+      ImageInputSupport.isUsable(for: selection.modelID),
       !declinedTaskIDs.contains(taskID),
-      !ScreenCaptureService.isSecureInputActive(),
+      !isSecureInputActive(),
       !VisualAdaptationPolicy.hasSecureField(in: screen),
       frame.taskID == taskID,
       frame.account == selection.account,
@@ -2197,18 +1847,12 @@ import OpenfallCore
       lastAuthorizedStateGeneration == stateGeneration
     else { return false }
 
-    // Re-verify current selection/policy and fail closed on any drift or direct store mutation.
     if let current = currentSelection(),
       current.account != selection.account || current.provider != selection.provider
         || current.modelID != selection.modelID
     {
       visualConsentPromptTracker.resetAll()
-      consentGeneration &+= 1
-      lastAuthorizedConsentGeneration = nil
-      lastAuthorizedStateGeneration = nil
-      lastAuthorizedCapturedAt = nil
-      lastAuthorizedConsumedOnce = false
-      lastAuthorizedOnceFrameID = nil
+      publishGuardState(bumpConsent: true, bumpState: true)
       return false
     }
     if expireConsentIfSelectionChanged(selection: selection) { return false }
@@ -2225,13 +1869,13 @@ import OpenfallCore
       return false
     }
 
-    let now = Date()
-    guard frame.authorizedAt <= now.addingTimeInterval(5),
-      now.timeIntervalSince(frame.authorizedAt) <= policy.maxFrameAgeSeconds
+    let currentTime = now()
+    guard frame.authorizedAt <= currentTime.addingTimeInterval(5),
+      currentTime.timeIntervalSince(frame.authorizedAt) <= policy.maxFrameAgeSeconds
     else { return false }
     guard let capturedAt = lastAuthorizedCapturedAt,
-      capturedAt <= now.addingTimeInterval(5),
-      now.timeIntervalSince(capturedAt) <= policy.maxFrameAgeSeconds
+      capturedAt <= currentTime.addingTimeInterval(5),
+      currentTime.timeIntervalSince(capturedAt) <= policy.maxFrameAgeSeconds
     else { return false }
 
     switch policy.target {
@@ -2265,48 +1909,87 @@ import OpenfallCore
       return false
     }
 
-    let current = consentStore.current()
-    if let current, current.isActive {
-      switch current.scope {
-      case .session:
-        guard consentStore.matchesSession(
-          sessionID: activeSessionID,
-          selection: selection,
-          policy: policy,
-          appName: frame.targetAppName,
-          bundleID: running.bundleID,
-          targetScopeKey: frame.targetScopeKey,
-          source: frame.source
-        ) else { return false }
-      case .task, .provider:
-        guard consentStore.matchesTaskOrProvider(
-          selection: selection,
-          taskID: taskID,
-          targetScopeKey: frame.targetScopeKey
-        ) else { return false }
-      case .persistent:
-        guard consentStore.matchesPersistent(
-          selection: selection,
-          policy: policy,
-          appName: frame.targetAppName,
-          bundleID: running.bundleID,
-          targetScopeKey: frame.targetScopeKey,
-          source: frame.source
-        ) else { return false }
-      case .once:
-        // A fresh active `.once` record here is never the one just consumed by authorize().
-        return false
-      case .none:
+    guard let current = consentStore.current(), current.isActive else { return false }
+    switch current.scope {
+    case .session:
+      return consentStore.matchesSession(
+        sessionID: activeSessionID,
+        selection: selection,
+        policy: policy,
+        appName: frame.targetAppName,
+        bundleID: running.bundleID,
+        targetScopeKey: frame.targetScopeKey,
+        source: frame.source
+      )
+    case .task, .provider:
+      return consentStore.matchesTaskOrProvider(
+        selection: selection,
+        taskID: taskID,
+        targetScopeKey: frame.targetScopeKey
+      )
+    case .persistent:
+      return consentStore.matchesPersistent(
+        selection: selection,
+        policy: policy,
+        appName: frame.targetAppName,
+        bundleID: running.bundleID,
+        targetScopeKey: frame.targetScopeKey,
+        source: frame.source
+      )
+    case .once, .none:
+      return false
+    }
+  }
+
+  /// Returns a thread-safe check evaluated synchronously after encoding/building the request,
+  /// immediately before transport sends (including retries).
+  func imageSendGuard(
+    frame: AuthorizedVisualFrame,
+    screen: ScreenState,
+    taskID: UUID,
+    selection: ModelSelection,
+    allowedApps: Set<String>
+  ) -> (@Sendable () -> Bool)? {
+    publishGuardState()
+    let expectedConsentGen = consentGeneration
+    let expectedStateGen = stateGeneration
+    let expectedRev = consentStore.revision()
+    let store = consentStore
+    let guardState = liveImageGuard
+    let expectedAccount = selection.account
+    let expectedModelID = selection.modelID
+    let nowProvider = testHooks.now
+    return {
+      guard !Task.isCancelled else { return false }
+      let snap = guardState.read()
+      guard snap.allowed,
+        snap.consentGeneration == expectedConsentGen,
+        snap.stateGeneration == expectedStateGen,
+        snap.activeTaskID == taskID,
+        snap.activeAccount == expectedAccount,
+        snap.modelID == expectedModelID,
+        ImageInputSupport.isUsable(for: expectedModelID)
+      else { return false }
+      if let capturedAt = snap.capturedAt {
+        let currentTime = nowProvider?() ?? Date()
+        guard capturedAt <= currentTime.addingTimeInterval(5),
+          currentTime.timeIntervalSince(capturedAt) <= snap.maxFrameAgeSeconds
+        else { return false }
+      }
+      if let appName = snap.frameAppName,
+        snap.exclusions.isExcludedWindow(
+          windowID: snap.frameWindowID,
+          ownerName: appName,
+          ownerBundleID: snap.frameBundleID
+        )
+      {
         return false
       }
-    } else {
-      // The only valid nil-consent window is the atomic one-shot consumed by this authorize().
-      guard lastAuthorizedConsumedOnce,
-        lastAuthorizedOnceFrameID == frame.frameID,
-        consentStore.lastExpirationReason() == .onceConsumed
-      else { return false }
+      guard store.revision() == expectedRev, store.current()?.isActive == true else {
+        return false
+      }
+      return true
     }
-    return true
   }
 
   func endTask(taskID: UUID, reason: String) async {
@@ -2314,6 +1997,9 @@ import OpenfallCore
   }
 
   private func resolveRunningApp(named appName: String) -> (bundleID: String?, pid: pid_t?) {
+    if let injected = testHooks.resolveRunningApp {
+      return injected(appName)
+    }
     #if canImport(AppKit)
       let targetKey = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       if let front = NSWorkspace.shared.frontmostApplication,
@@ -2497,6 +2183,11 @@ import OpenfallCore
       let decoded = try? JSONDecoder().decode(VisualConsentRecord.self, from: data)
     else { return nil }
     return decoded.validatedForPersistedRestore(policy: policy)
+  }
+
+  private static func loadVisualPermissionState(defaults: UserDefaults) -> VisualPermissionState {
+    let raw = defaults.dictionary(forKey: visualPermissionsKey) as? [String: String] ?? [:]
+    return VisualPermissionState(stored: raw)
   }
 
   private static func loadPolicy(defaults: UserDefaults) -> CapturePolicy {

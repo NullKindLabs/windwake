@@ -90,9 +90,34 @@ public struct Context: Codable, Sendable {
   }
 }
 
+/// Remembers models that reject `stream_options` on streaming Chat Completions requests.
+public enum StreamOptionsSupport {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var refusedBy: Set<String> = []
+
+  public static func isUsable(for modelID: String) -> Bool {
+    lock.withLock { !refusedBy.contains(modelID) }
+  }
+
+  public static func noteRefusal(status: Int, body: Data, of modelID: String) -> Bool {
+    guard status == 400,
+      String(decoding: body.prefix(4096), as: UTF8.self).lowercased().contains("stream_options")
+    else { return false }
+    lock.withLock { _ = refusedBy.insert(modelID) }
+    return true
+  }
+
+  public static func resetForTests() {
+    lock.withLock { refusedBy.removeAll() }
+  }
+}
+
 public enum Planner {
   public static let model = "deepseek-v4.1-flash"
   public static let defaultTransport: any HTTPTransport = EphemeralHTTPTransport()
+  /// For replies that take minutes to write. Made only when one is asked for.
+  public static let patientTransport: any HTTPTransport = EphemeralHTTPTransport(
+    protocolClasses: nil, defaultLimits: HTTPStreamLimits(requestTimeout: 300, resourceTimeout: 300))
 
   public static func legacyDefaultDescriptor(for provider: Provider) -> ModelDescriptor {
     ModelDescriptor(
@@ -203,7 +228,8 @@ public enum Planner {
     selection: ModelSelection,
     sessionID: UUID,
     preferredReasoning: String = "low",
-    maxTokens: Int = 4096
+    maxTokens: Int = 4096,
+    stream: Bool = false
   ) throws -> URLRequest {
     try buildChatCompletionsRequest(
       instructions: system,
@@ -212,7 +238,8 @@ public enum Planner {
       selection: selection,
       sessionID: sessionID,
       preferredReasoning: preferredReasoning,
-      maxTokens: maxTokens
+      maxTokens: maxTokens,
+      stream: stream
     )
   }
 
@@ -221,7 +248,9 @@ public enum Planner {
     instructions: String,
     user: String,
     preferredReasoning: String,
-    maxTokens: Int
+    maxTokens: Int,
+    stream: Bool = false,
+    includeUsage: Bool = true
   ) throws -> Data {
     var payload: [String: Any] = [
       "model": model.id,
@@ -230,6 +259,12 @@ public enum Planner {
         ["role": "user", "content": user],
       ],
     ]
+    if stream {
+      payload["stream"] = true
+      if includeUsage && StreamOptionsSupport.isUsable(for: model.id) {
+        payload["stream_options"] = ["include_usage": true]
+      }
+    }
     if let effort = model.capabilities.supportedReasoningEffort(preferred: preferredReasoning) {
       payload["reasoning_effort"] = effort
     }
@@ -250,7 +285,8 @@ public enum Planner {
     selection: ModelSelection,
     sessionID: UUID,
     preferredReasoning: String,
-    maxTokens: Int
+    maxTokens: Int,
+    stream: Bool = false
   ) throws -> URLRequest {
     guard selection.provider.isOpenCode, selection.model.transport == .chatCompletions else {
       throw Problem("Chat Completions requests require an OpenCode model selection.")
@@ -266,12 +302,16 @@ public enum Planner {
     req.setValue(sessionID.uuidString, forHTTPHeaderField: "x-opencode-session")
     req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if stream {
+      req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    }
     req.httpBody = try buildChatCompletionsBody(
       model: selection.model,
       instructions: instructions,
       user: user,
       preferredReasoning: preferredReasoning,
-      maxTokens: maxTokens
+      maxTokens: maxTokens,
+      stream: stream
     )
     return req
   }
@@ -300,7 +340,19 @@ public enum Planner {
       struct Message: Decodable { let content: String }
       let message: Message
     }
-    struct Usage: Decodable { let total_tokens: Int }
+    struct Usage: Decodable {
+      struct Details: Decodable { let cached_tokens: Int? }
+      let total_tokens: Int
+      let prompt_tokens, completion_tokens, prompt_cache_hit_tokens: Int?
+      let prompt_tokens_details: Details?
+      /// Nil when it only says how much it was in all.
+      var use: TokenUse? {
+        guard let prompt_tokens else { return nil }
+        return TokenUse(
+          input: prompt_tokens, cached: prompt_tokens_details?.cached_tokens ?? prompt_cache_hit_tokens ?? 0,
+          output: completion_tokens ?? max(0, total_tokens - prompt_tokens))
+      }
+    }
     let choices: [Choice]
     let usage: Usage?
   }
@@ -416,22 +468,235 @@ public enum Planner {
   }
   private static func fetch(
     _ request: URLRequest,
-    provider: Provider,
-    modelID: String,
+    _ selection: ModelSelection,
     secrets: [String],
     transport: any HTTPTransport
   ) async throws -> Data {
-    let (data, http) = try await transport.data(for: request)
+    try await Spending.shared.metered(selection, sent: request.httpBody?.count ?? 0) {
+      let (data, http) = try await transport.data(for: request)
+      guard http.statusCode == 200 else {
+        throw ProviderHTTPErrorClassifier.error(
+          statusCode: http.statusCode,
+          data: data,
+          provider: selection.provider,
+          modelID: selection.modelID,
+          secrets: secrets,
+          retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
+        )
+      }
+      return (data, use(in: data))
+    }
+  }
+
+  /// Streams a Chat Completions request (SSE `data: {...}` chunks) and fires `ResponseTimingHook`
+  /// callbacks as text deltas arrive. Falls back cleanly to decoding a plain JSON body if the
+  /// server returns non-SSE JSON. Shared by `Planner.complete` and `VisualRequestBuilder.send`.
+  static func readChatCompletionsStream(
+    _ request: URLRequest,
+    _ selection: ModelSelection,
+    secrets: [String],
+    transport: any HTTPTransport,
+    limits: HTTPStreamLimits = .default,
+    onUse: ((TokenUse?) -> Void)? = nil,
+    onHTTPError: ((_ statusCode: Int, _ body: Data, _ retryAfter: String?) async throws -> (String, tokens: Int, use: TokenUse?)?)? = nil
+  ) async throws -> (String, tokens: Int, use: TokenUse?) {
+    let (http, lines) = try await transport.streamLines(for: request, limits: limits, onEvent: { _ in })
     guard http.statusCode == 200 else {
+      var errorBody = Data()
+      for try await line in lines {
+        try Task.checkCancellation()
+        if errorBody.count >= limits.maxErrorBodyBytes { break }
+        if !errorBody.isEmpty { errorBody.append(0x0A) }
+        errorBody.append(contentsOf: line.utf8.prefix(limits.maxErrorBodyBytes - errorBody.count))
+      }
+      let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+      if let recovered = try await onHTTPError?(http.statusCode, errorBody, retryAfter) {
+        return recovered
+      }
       throw ProviderHTTPErrorClassifier.error(
         statusCode: http.statusCode,
-        data: data,
-        provider: provider,
-        modelID: modelID,
-        secrets: secrets
+        data: errorBody,
+        provider: selection.provider,
+        modelID: selection.modelID,
+        secrets: secrets,
+        retryAfterHeader: retryAfter
       )
     }
-    return data
+    let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+    let isJSONBody = contentType.contains("application/json") && !contentType.contains("event-stream")
+    if isJSONBody {
+      var body = Data()
+      for try await line in lines {
+        try Task.checkCancellation()
+        if !body.isEmpty { body.append(0x0A) }
+        body.append(contentsOf: line.utf8)
+      }
+      let reply = try JSONDecoder().decode(Reply.self, from: body)
+      onUse?(reply.usage?.use)
+      guard let content = reply.choices.first?.message.content else { throw Problem("Empty response.") }
+      if !content.isEmpty {
+        ResponseTimingHook.onFirstTextDelta?()
+        ResponseTimingHook.onTextDelta?(content)
+      }
+      return (content, reply.usage?.total_tokens ?? 0, reply.usage?.use)
+    }
+    var parser = ChatCompletionsSSEParser(provider: selection.provider, modelID: selection.modelID, secrets: secrets)
+    var notifiedFirst = false
+    let onDelta = ResponseTimingHook.onTextDelta
+    for try await line in lines {
+      try Task.checkCancellation()
+      let delta: String?
+      do {
+        delta = try parser.feed(line: line)
+      } catch {
+        onUse?(parser.usage)
+        throw error
+      }
+      if let usage = parser.usage { onUse?(usage) }
+      if let delta, !delta.isEmpty {
+        if !notifiedFirst {
+          notifiedFirst = true
+          ResponseTimingHook.onFirstTextDelta?()
+        }
+        onDelta?(delta)
+      }
+    }
+    let result: (text: String, tokens: Int, use: TokenUse?, wasSSE: Bool)
+    do {
+      result = try parser.finish()
+    } catch {
+      onUse?(parser.usage)
+      throw error
+    }
+    if let usage = result.use { onUse?(usage) }
+    if !result.wasSSE && !result.text.isEmpty {
+      if !notifiedFirst { ResponseTimingHook.onFirstTextDelta?() }
+      onDelta?(result.text)
+    }
+    return (result.text, result.tokens, result.use)
+  }
+
+  static func fetchStream(
+    _ request: URLRequest,
+    _ selection: ModelSelection,
+    secrets: [String],
+    transport: any HTTPTransport,
+    limits: HTTPStreamLimits = .default,
+    rebuildWithoutStreamOptions: (() throws -> URLRequest)? = nil
+  ) async throws -> (String, tokens: Int, use: TokenUse?) {
+    let sent = request.httpBody?.count ?? 0
+    let last = LastUse()
+    return try await Spending.shared.metered(selection, sent: sent, wasted: { last.value }) {
+      let result = try await readChatCompletionsStream(
+        request, selection, secrets: secrets, transport: transport, limits: limits,
+        onUse: { if let use = $0 { last.value = use } },
+        onHTTPError: { status, body, _ in
+          if let rebuildWithoutStreamOptions,
+            StreamOptionsSupport.noteRefusal(status: status, body: body, of: selection.modelID)
+          {
+            let retryReq = try rebuildWithoutStreamOptions()
+            return try await readChatCompletionsStream(
+              retryReq, selection, secrets: secrets, transport: transport, limits: limits,
+              onUse: { if let use = $0 { last.value = use } })
+          }
+          return nil
+        })
+      return (result, result.use)
+    }
+  }
+
+  /// Minimal incremental parser for OpenAI-compatible Chat Completions SSE streams.
+  struct ChatCompletionsSSEParser: Sendable {
+    private struct Chunk: Decodable {
+      struct Choice: Decodable {
+        struct Delta: Decodable { let content: String? }
+        struct Message: Decodable { let content: String? }
+        let delta: Delta?
+        let message: Message?
+        let finish_reason: String?
+      }
+      struct ErrorBody: Decodable {
+        let message: String?
+        let type: String?
+        let code: String?
+      }
+      let choices: [Choice]?
+      let usage: Reply.Usage?
+      let error: ErrorBody?
+    }
+    private let provider: Provider
+    private let modelID: String
+    private let secrets: [String]
+    private var text = ""
+    private var rawNonSSE = ""
+    private var sawDataLine = false
+    private var finishReason: String?
+    private var lastUsage: Reply.Usage?
+
+    var usage: TokenUse? { lastUsage?.use }
+
+    init(provider: Provider = .go, modelID: String = "", secrets: [String] = []) {
+      self.provider = provider
+      self.modelID = modelID
+      self.secrets = secrets
+    }
+
+    mutating func feed(line rawLine: String) throws -> String? {
+      var line = rawLine
+      if line.hasSuffix("\r") { line.removeLast() }
+      if line.isEmpty || line.hasPrefix(":") { return nil }
+      guard line.hasPrefix("data:") else {
+        if !sawDataLine { rawNonSSE += line + "\n" }
+        return nil
+      }
+      sawDataLine = true
+      var payload = line.dropFirst(5)
+      if payload.hasPrefix(" ") { payload = payload.dropFirst() }
+      if payload == "[DONE]" { return nil }
+      let data = Data(payload.utf8)
+      guard let chunk = try? JSONDecoder().decode(Chunk.self, from: data) else {
+        return nil
+      }
+      if chunk.error != nil {
+        let code = (chunk.error?.code ?? chunk.error?.type ?? "").lowercased()
+        let status = code == "rate_limit_exceeded" ? 429 : (code == "model_not_found" ? 404 : 500)
+        throw ProviderHTTPErrorClassifier.error(
+          statusCode: status,
+          data: data,
+          provider: provider,
+          modelID: modelID.isEmpty ? nil : modelID,
+          secrets: secrets)
+      }
+      if let usage = chunk.usage { lastUsage = usage }
+      if let reason = chunk.choices?.first?.finish_reason, !reason.isEmpty {
+        finishReason = reason
+      }
+      guard let piece = chunk.choices?.first?.delta?.content ?? chunk.choices?.first?.message?.content,
+        !piece.isEmpty
+      else { return nil }
+      text += piece
+      return piece
+    }
+
+    mutating func finish() throws -> (text: String, tokens: Int, use: TokenUse?, wasSSE: Bool) {
+      if !sawDataLine, !rawNonSSE.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let reply = try JSONDecoder().decode(Reply.self, from: Data(rawNonSSE.utf8))
+        guard let content = reply.choices.first?.message.content else { throw Problem("Empty response.") }
+        return (content, reply.usage?.total_tokens ?? 0, reply.usage?.use, false)
+      }
+      if finishReason == "length" {
+        throw Problem("Response was cut off (length limit).")
+      }
+      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        throw Problem("Empty response.")
+      }
+      return (text, lastUsage?.total_tokens ?? 0, lastUsage?.use, true)
+    }
+  }
+  /// Read by itself: an answer that turns out to be useless was paid for all the same.
+  static func use(in data: Data) -> TokenUse? {
+    struct Only: Decodable { let usage: Reply.Usage? }
+    return (try? JSONDecoder().decode(Only.self, from: data))?.usage?.use
   }
   static func rawPlan(
     _ context: Context,
@@ -444,7 +709,7 @@ public enum Planner {
     let req = try request(
       context, credential: credential, selection: selection, sessionID: sessionID)
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     let reply = try JSONDecoder().decode(Reply.self, from: data)
     guard let content = reply.choices.first?.message.content else {
@@ -472,20 +737,46 @@ public enum Planner {
     selection: ModelSelection,
     sessionID: UUID,
     effort: String = "low",
+    isLong: Bool = false,
     transport: any HTTPTransport = defaultTransport
   ) async throws -> (String, tokens: Int) {
     let token = try credential.bearerToken()
-    let req = try completionRequest(
+    let useStream = ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil
+    var req = try completionRequest(
       system: system,
       user: user,
       credential: credential,
       selection: selection,
       sessionID: sessionID,
       preferredReasoning: effort,
-      maxTokens: 4096
+      maxTokens: isLong ? 16_000 : 4096,
+      stream: useStream
     )
+    if isLong { req.timeoutInterval = 300 }
+    if useStream {
+      let limits = isLong
+        ? HTTPStreamLimits(requestTimeout: 300, resourceTimeout: 300)
+        : .default
+      let (content, tokens, _) = try await fetchStream(
+        req, selection, secrets: [token], transport: transport, limits: limits,
+        rebuildWithoutStreamOptions: {
+          var retryReq = try completionRequest(
+            system: system,
+            user: user,
+            credential: credential,
+            selection: selection,
+            sessionID: sessionID,
+            preferredReasoning: effort,
+            maxTokens: isLong ? 16_000 : 4096,
+            stream: true
+          )
+          if isLong { retryReq.timeoutInterval = 300 }
+          return retryReq
+        })
+      return (content, tokens)
+    }
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     let reply = try JSONDecoder().decode(Reply.self, from: data)
     guard let content = reply.choices.first?.message.content else { throw Problem("Empty response.") }
@@ -513,7 +804,7 @@ public enum Planner {
     let req = try request(
       context, credential: credential, selection: selection, sessionID: sessionID)
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     return try decode(data, context: context)
   }
@@ -544,7 +835,7 @@ public enum Planner {
     let req = try suggestRequest(
       context, credential: credential, selection: selection, sessionID: sessionID)
     let data = try await fetch(
-      req, provider: selection.provider, modelID: selection.modelID, secrets: [token],
+      req, selection, secrets: [token],
       transport: transport)
     return try decodeSuggestion(data, context: context)
   }

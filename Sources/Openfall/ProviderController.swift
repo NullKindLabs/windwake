@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import OpenfallCore
 import SwiftUI
 
@@ -32,6 +33,7 @@ import SwiftUI
         if connection != nil { connection = nil }
         if testResult != nil { testResult = nil }
       }
+      noteEffectiveKeyChange()
       if !isTestHost, !isStarting, provider.isOpenCode {
         scheduleKeyCatalogRefresh()
       }
@@ -39,6 +41,7 @@ import SwiftUI
   }
 
   private(set) var savedKey: String?
+  private static let keyMarkKey = "windwake.opencode.keyMark.v1"
   var isKeySaved: Bool { savedKey != nil && savedKey == key }
   var hasSavedKey: Bool { savedKey != nil }
 
@@ -224,6 +227,8 @@ import SwiftUI
   @ObservationIgnored var onDisconnectAccount: ((ProviderAccountRef) -> Void)?
   /// Invoked whenever the active provider, account, or model selection changes.
   @ObservationIgnored var onSelectionChange: ((ModelSelection?) -> Void)?
+  /// Invoked when an OpenCode API key is replaced or forgotten so identity-less visual choices reset.
+  @ObservationIgnored var onKeyChanged: ((Provider) -> Void)?
   /// Reports token usage returned from explicit connection tests.
   @ObservationIgnored var onTokensUsed: ((Int) -> Void)?
 
@@ -308,6 +313,7 @@ import SwiftUI
       key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
     }
     loadSavedOpenCodeKey()
+    noteEffectiveKeyChange()
     if !isTestHost { resumePendingChatGPTCleanups() }
     // Initial account state was already synchronized in init; refreshCatalog below reloads the
     // cache/fresh catalog once without cancelling a redundant cached sync task.
@@ -442,6 +448,29 @@ import SwiftUI
 
   // MARK: OpenCode Key Management
 
+  private func noteEffectiveKeyChange() {
+    let raw = [
+      key,
+      savedKey ?? "",
+      ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? "",
+    ]
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .first { !$0.isEmpty }
+    let digest = raw.map { value -> String in
+      let hash = SHA256.hash(data: Data(value.utf8))
+      return hash.map { String(format: "%02x", $0) }.joined()
+    }
+    // Kept, because another key can come in while Windwake is closed or ChatGPT is chosen. A hash of a
+    // random key tells nothing about it.
+    let store = preferences.defaults
+    let previous = store.string(forKey: Self.keyMarkKey)
+    guard previous != digest else { return }
+    // No key at all for a moment, while it is typed or the Keychain is locked, is no other person.
+    guard let digest else { return }
+    store.set(digest, forKey: Self.keyMarkKey)
+    if previous != nil { onKeyChanged?(provider) }
+  }
+
   func saveKey() {
     key = key.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty else { return }
@@ -449,6 +478,7 @@ import SwiftUI
     case .success:
       savedKey = key
       clearOpenCodeKeychainFailure()
+      noteEffectiveKeyChange()
     case .failed(let error):
       recordOpenCodeKeychainFailure(error, retry: .save)
       connection = (false, error.safeMessage)
@@ -464,6 +494,7 @@ import SwiftUI
     let affected = activeAccount
     cancelInFlightProviderWork(for: affected)
     if provider.isOpenCode { onDisconnectAccount?(affected) }
+    onKeyChanged?(provider)
     key = ""
     testResult = nil
     switch OpenCodeKeyStore.removeResult() {
@@ -512,9 +543,11 @@ import SwiftUI
       savedKey = value
       clearOpenCodeKeychainFailure()
       if key.isEmpty { key = value }
+      noteEffectiveKeyChange()
     case .notFound:
       savedKey = nil
       clearOpenCodeKeychainFailure()
+      noteEffectiveKeyChange()
     case .failed(let error):
       savedKey = nil
       recordOpenCodeKeychainFailure(error, retry: .load)
@@ -527,6 +560,8 @@ import SwiftUI
     case .success:
       savedKey = nil
       clearOpenCodeKeychainFailure()
+      noteEffectiveKeyChange()
+      onKeyChanged?(provider)
     case .failed(let error):
       recordOpenCodeKeychainFailure(error, retry: .delete)
       connection = (false, error.safeMessage)
