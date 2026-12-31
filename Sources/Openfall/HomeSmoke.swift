@@ -17,7 +17,7 @@
     /// Checks that need no window run without one, and without the menu bar icon: whoever uses this Mac
     /// meanwhile must not take a check for the app.
     static let isUnseen = CommandLine.arguments.contains {
-      $0 == "--early-speech" || $0 == "--hear-wav" || $0 == "--door-check" || $0 == "--numbers-picture"
+      $0 == "--early-speech" || $0 == "--hear-wav" || $0 == "--door-check" || $0 == "--numbers-picture" || $0 == "--numbers-front"
         || $0 == "--voice-order-check" || $0 == "--predictive-check" || $0 == "--local-model-check"
     }
 
@@ -26,6 +26,7 @@
       app.setActivationPolicy(.prohibited)
       Task { @MainActor in
         ScreenNumbers.savePictureIfAsked()
+        await ScreenNumbers.checkFrontIfAsked()
         await EarlySmoke.runIfAsked()
         await LocalModel.checkIfAsked()
         await DoorSmoke.runIfAsked()

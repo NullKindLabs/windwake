@@ -212,6 +212,33 @@ import QuartzCore
 
 #if DEBUG
   extension ScreenNumbers {
+    /// `--numbers-front`: reads the app in front and says how much would get a number, and how fast.
+    /// Nothing is drawn, and nothing of the app is printed.
+    static func checkFrontIfAsked() async {
+      guard CommandLine.arguments.contains("--numbers-front") else { return }
+      guard AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication else {
+        print("SKIP numbers: no Accessibility access here")
+        exit(0)
+      }
+      let world = DesktopWorld(), clock = ContinuousClock()
+      world.begin(in: app)
+      do {
+        let start = clock.now
+        let screen = try await world.observe()
+        let read = clock.now
+        let places = await world.places()
+        let frames = places.items.map(\.frame)
+        let chosen = NumberPlaces.chosen(frames, in: places.window)
+        print(
+          "PASS numbers: \(screen.controls.count) controls, \(frames.count) places, \(chosen.count) numbers; read \(read - start), places \(clock.now - read)")
+        world.end()
+        exit(0)
+      } catch {
+        print("FAIL numbers: \(error.localizedDescription)")
+        exit(1)
+      }
+    }
+
     /// `--numbers-picture FILE`: draws numbers on a light and a dark ground, without showing anything.
     static func savePictureIfAsked() {
       guard let flag = CommandLine.arguments.firstIndex(of: "--numbers-picture"), CommandLine.arguments.count > flag + 1

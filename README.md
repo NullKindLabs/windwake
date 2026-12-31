@@ -68,6 +68,9 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - **“Put Notes on the left and Safari on the right”**, **“arrange all windows in a grid”**, **“put my windows back”**: said plainly in English it happens at once, without a model; in any other words the model does it. Terminals and password managers are never moved
 - **“Draw a house on the screen”**, **“circle the total”**: draws over whatever is open, line by line while the answer comes in. **“Clear the drawing”** or `Esc` takes it away
 - **“Make me a tip calculator”** writes a small app of your own. It runs sealed off: no network, no files, nothing but its own notes
+- **“Show numbers”** puts a number on everything you can click, and **“click 12”** clicks it, at once and without a model. The numbers follow the screen until you take the mouse, the keys or say **“hide numbers”**
+- **“Remember that my sister is Asha”**, **“what do you know about me?”**, **“forget my sister”**: Settings → Saved shows it all
+- **Your own words**: teach it names it mishears and short words for long ones, give it another name to listen for, choose the microphone, and have answers to spoken requests read aloud (Settings → Voice). “Notes kholo” works as fast as “open Notes”
 - Optional wake phrase (off by default) responds to `“Hey Windwake”` and the legacy `“Hey Openfall”` name
 
 </td>
@@ -88,6 +91,7 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - Paying always asks while *Ask before something serious* is on; sending, deleting and running ask unless your request said so, or you chose **Always allow** for that app (Settings → Permissions lists them)
 - A message that Windwake wrote itself is shown in full before it goes out
 - Password fields (`AXSecureTextField`), password managers, terminals and System Settings are **off limits**
+- **Your own limits** (Settings → Permissions): apps and sites it never reads, pictures or uses, and **Only look**, with which it opens, reads and searches but does not type, send, save or delete
 - A limit for each day in dollars (Settings → AI, $5 at first). It is checked before a request is sent, and Windwake asks before it goes on
 - Policy rules live in `AgentPolicy`, not in the model prompt
 - Untrusted page text is separated inside `SCREEN … (end of SCREEN)`
@@ -154,6 +158,8 @@ shasum -a 256 -c SHA256SUMS.txt
 ## Provider setup
 
 - **OpenCode Go** (default coding plan), **OpenCode Console** (pay-as-you-go), and optional **Sign in with ChatGPT** (`Sources/OpenfallCore/ChatGPTAuth.swift`, `ResponsesClient.swift`) are kept independent. Windwake never switches plans, providers, or models automatically on failure or when a saved model disappears.
+- **With a key of your own**: OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral and DeepSeek (Settings → AI). Each keeps its own key, and all of them stream, so that work begins with the first words of a reply.
+- **A server of your own**: any address that speaks the OpenAI format, such as LM Studio or Ollama on this Mac (`http://localhost…`) or an `https` one elsewhere. It is not counted as spending. With **This Mac only**, a server elsewhere is not used.
 - OpenCode keys are stored in your macOS Keychain (under the preserved `app.openfall.desktop` service) only when you press **Save**; without Save, keys stay in memory until Windwake quits. ChatGPT uses the browser OAuth PKCE S256 flow with loopback callback only, `store: false` streaming Responses inference, and Keychain token storage per profile — never importing Codex credentials or proxying web sessions.
 - Model catalogs are fetched dynamically from OpenCode (`go/v1/models`, `v1/models`) and OpenAI (`/v1/models`) with search, caching, stale indicators, typed errors, and manual exact-ID entry. Keep the AI reasoning model choice separate from local speech transcription.
 - Missing provider credentials do **not** disable typing or local commands (`open Calculator`, known sites, web searches).
@@ -187,6 +193,7 @@ Screen Recording is never requested in the default **Accessibility** mode.
 
 - **Audio stays on this Mac.** Spoken requests are transcribed locally and raw audio is never sent to your reasoning provider.
 - **Task text leaves this Mac for AI tasks.** Your request, step history, and the readable text and control names of apps granted to the task are sent to your configured AI provider. For browser pages, **this includes off-screen page text**: short pages are sent whole, and pages over 18,000 characters pivot to the in-view portion with `(more above, scroll up to see it)` / `(more below, scroll to see it)` markers, plus up to 25 lines from the rest that match your request. If a task asks for an app that is not found, the names of your installed apps are sent so that the right one can be picked.
+- **What you asked Windwake to remember about you** stays on this Mac and goes to your AI provider with your own requests, never with those of a coding agent. Passwords and codes are not taken.
 - **Browser history is read in place, read-only, and never copied.** For longer tasks, up to five matching page titles and addresses go to your AI provider **without query or fragment**. You can turn this off in Settings.
 - **Never sent without explicit authorization:** password field values (`AXSecureTextField`), contents of ungranted apps, contents of blocked apps (terminals, password managers, System Settings, Keychain Access, Windwake itself), raw audio, or recorded replay video. Video files are **never** uploaded.
 - **Opt-in screen capture (`Accessibility`, `Screenshot`, `Live`, `Adaptive`):** Accessibility stays the default with zero Screen Recording prompt and zero image payloads. In Screenshot, Live, or Adaptive mode, ScreenCaptureKit captures only your chosen window/app/display with mandatory exclusions, bounded local change detection, **no audio**, and immediate teardown on Stop/Esc/end/error. Still frames leave this Mac **only** after explicit remote visual consent and only when the selected provider model explicitly advertises vision support in its catalog. Optional MP4 replay recording is off by default and stored privately on this Mac (`0700`/`0600`) for local replay only.
