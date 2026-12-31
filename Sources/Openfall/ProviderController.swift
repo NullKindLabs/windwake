@@ -18,6 +18,7 @@ import SwiftUI
     didSet {
       guard provider != oldValue else { return }
       preferences.provider = provider
+      switchKey(from: keySlot(for: oldValue))
       if connection != nil { connection = nil }
       if testResult != nil { testResult = nil }
       if missingPreviousModelID != nil { missingPreviousModelID = nil }
@@ -28,13 +29,13 @@ import SwiftUI
 
   var key = "" {
     didSet {
-      guard key != oldValue else { return }
-      if provider.isOpenCode {
+      guard key != oldValue, !isSwitchingKey else { return }
+      if provider.usesKey {
         if connection != nil { connection = nil }
         if testResult != nil { testResult = nil }
       }
       noteEffectiveKeyChange()
-      if !isTestHost, !isStarting, provider.isOpenCode {
+      if !isTestHost, !isStarting, provider.usesKey {
         scheduleKeyCatalogRefresh()
       }
     }
@@ -44,6 +45,51 @@ import SwiftUI
   private static let keyMarkKey = "windwake.opencode.keyMark.v1"
   var isKeySaved: Bool { savedKey != nil && savedKey == key }
   var hasSavedKey: Bool { savedKey != nil }
+
+  /// The keys of the providers that are not chosen right now, so that going back to one asks the
+  /// Keychain nothing.
+  @ObservationIgnored private var otherKeys: [String: (key: String, saved: String?)] = [:]
+  @ObservationIgnored private var isSwitchingKey = false
+  private var keySlot: String { keySlot(for: provider) }
+  /// The name of a key in the Keychain. One for a server is for its address only.
+  private func keySlot(for provider: Provider, server: String? = nil) -> String {
+    switch provider {
+    case .go, .console, .chatGPT: OpenCodeKeyStore.account
+    case .own: "Key for " + (server ?? ownServer)
+    default: provider.keyName
+    }
+  }
+
+  private(set) var ownServer: String
+  /// Uses the server at the address the user typed. Says what is wrong with it, if something is.
+  func setOwnServer(_ typed: String) -> String? {
+    do {
+      let address = try OwnServer.address(from: typed)
+      guard address != ownServer else { return nil }
+      let before = keySlot
+      ownServer = address
+      preferences.ownServer = address
+      guard provider == .own else { return nil }
+      switchKey(from: before)
+      (connection, testResult) = (nil, nil)
+      syncActiveAccountState(loadCachedCatalog: false)
+      refreshCatalog(force: false)
+      return nil
+    } catch { return error.localizedDescription }
+  }
+
+  private func switchKey(from before: String) {
+    let now = keySlot
+    guard now != before else { return }
+    isSwitchingKey = true
+    keyRefreshTask?.cancel()
+    otherKeys[before] = (key, savedKey)
+    clearOpenCodeKeychainFailure()
+    let kept = otherKeys.removeValue(forKey: now)
+    (key, savedKey) = kept ?? ("", nil)
+    isSwitchingKey = false
+    if kept == nil, !isTestHost { loadSavedOpenCodeKey() }
+  }
 
   // MARK: ChatGPT Accounts (non-secret metadata only)
 
@@ -138,9 +184,9 @@ import SwiftUI
     guard let error = openCodeKeychainError else { return nil }
     return KeychainRecoveryNotice(
       target: .openCode,
-      accountLabel: "OpenCode key",
+      accountLabel: provider.usesKey ? provider.keyName : OpenCodeKeyStore.account,
       message: error.safeMessage,
-      requiresExplicitRecovery: error.requiresExplicitRecovery || OpenCodeKeyStore.needsRecovery,
+      requiresExplicitRecovery: error.requiresExplicitRecovery || OpenCodeKeyStore.needsRecovery(keySlot),
       isLocked: error.isLocked
     )
   }
@@ -170,12 +216,7 @@ import SwiftUI
   }
 
   var activeKeychainNotices: [KeychainRecoveryNotice] {
-    switch provider {
-    case .go, .console:
-      return openCodeKeychainNotice.map { [$0] } ?? []
-    case .chatGPT:
-      return chatGPTKeychainNotices
-    }
+    provider.usesKey ? openCodeKeychainNotice.map { [$0] } ?? [] : chatGPTKeychainNotices
   }
 
   func hasChatGPTKeychainIssue(for profileID: String) -> Bool {
@@ -227,7 +268,7 @@ import SwiftUI
   @ObservationIgnored var onDisconnectAccount: ((ProviderAccountRef) -> Void)?
   /// Invoked whenever the active provider, account, or model selection changes.
   @ObservationIgnored var onSelectionChange: ((ModelSelection?) -> Void)?
-  /// Invoked when an OpenCode API key is replaced or forgotten so identity-less visual choices reset.
+  /// Invoked when an API key is replaced or forgotten so identity-less visual choices reset.
   @ObservationIgnored var onKeyChanged: ((Provider) -> Void)?
   /// Reports token usage returned from explicit connection tests.
   @ObservationIgnored var onTokensUsed: ((Int) -> Void)?
@@ -290,6 +331,7 @@ import SwiftUI
       signatureVerifier: JWKSIDTokenSignatureVerifier(transport: transport)
     )
     self.provider = preferences.provider
+    self.ownServer = preferences.ownServer
     self.chatGPTProfiles = preferences.chatGPTProfiles
     self.activeChatGPTProfileID = preferences.activeChatGPTProfileID
     self.pendingChatGPTRegistration = preferences.pendingRegistration
@@ -310,7 +352,7 @@ import SwiftUI
       FileHandle.standardError.write(
         Data((key.isEmpty ? "Missing key\n" : "Session key loaded\n").utf8))
     } else {
-      key = ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? ""
+      key = environmentKey
     }
     loadSavedOpenCodeKey()
     noteEffectiveKeyChange()
@@ -326,8 +368,8 @@ import SwiftUI
 
   var activeAccount: ProviderAccountRef {
     switch provider {
-    case .go, .console:
-      return .openCodeDefault(provider: provider)
+    case .own:
+      return OwnServer.account(ownServer)
     case .chatGPT:
       if let profile = activeChatGPTProfile { return profile.accountRef }
       return ProviderAccountRef(
@@ -336,15 +378,17 @@ import SwiftUI
         displayLabel: "Not signed in",
         planLabel: "ChatGPT plan"
       )
+    default:
+      return .openCodeDefault(provider: provider)
     }
   }
 
   var hasActiveCredential: Bool {
     switch provider {
-    case .go, .console:
-      return !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    case .chatGPT:
-      return activeChatGPTProfile?.canUsePlan == true
+    // Whether it wants a key is for the server to say.
+    case .own: true
+    case .chatGPT: activeChatGPTProfile?.canUsePlan == true
+    default: !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
   }
 
@@ -377,15 +421,15 @@ import SwiftUI
 
   /// Explains why a cloud task cannot start right now, or returns nil when ready.
   func startBlockerMessage() -> String? {
-    switch provider {
-    case .go, .console:
-      if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    switch provider.usesKey {
+    case true:
+      if provider != .own, key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if let error = openCodeKeychainError {
           return error.safeMessage
         }
-        return "Add your OpenCode key in Settings → AI to run this request."
+        return "Add your \(provider.keyName) in Settings → AI to run this request."
       }
-    case .chatGPT:
+    case false:
       guard let profile = activeChatGPTProfile, profile.isSignedIn else {
         return "Sign in with ChatGPT in Settings → AI to run this request."
       }
@@ -410,13 +454,13 @@ import SwiftUI
   func credentialProvider(for selection: ModelSelection)
     -> @Sendable () async throws -> ProviderCredential
   {
-    switch selection.provider {
-    case .go, .console:
+    switch selection.provider.usesKey {
+    case true:
       let capturedKey = key
       return {
         .apiKey(capturedKey)
       }
-    case .chatGPT:
+    case false:
       let manager = tokenManager
       let keychainStore = chatGPTKeychainStore
       guard let profile = chatGPTProfiles.first(where: { $0.accountRef == selection.account }) else {
@@ -448,12 +492,13 @@ import SwiftUI
 
   // MARK: OpenCode Key Management
 
+  /// Given to a Windwake that is started from a terminal.
+  private var environmentKey: String {
+    keySlot == OpenCodeKeyStore.account ? ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? "" : ""
+  }
+
   private func noteEffectiveKeyChange() {
-    let raw = [
-      key,
-      savedKey ?? "",
-      ProcessInfo.processInfo.environment["OPENCODE_API_KEY"] ?? "",
-    ]
+    let raw = [key, savedKey ?? "", environmentKey]
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     .first { !$0.isEmpty }
     let digest = raw.map { value -> String in
@@ -463,18 +508,20 @@ import SwiftUI
     // Kept, because another key can come in while Windwake is closed or ChatGPT is chosen. A hash of a
     // random key tells nothing about it.
     let store = preferences.defaults
-    let previous = store.string(forKey: Self.keyMarkKey)
+    let slot = keySlot
+    let mark = slot == OpenCodeKeyStore.account ? Self.keyMarkKey : Self.keyMarkKey + "." + slot
+    let previous = store.string(forKey: mark)
     guard previous != digest else { return }
     // No key at all for a moment, while it is typed or the Keychain is locked, is no other person.
     guard let digest else { return }
-    store.set(digest, forKey: Self.keyMarkKey)
+    store.set(digest, forKey: mark)
     if previous != nil { onKeyChanged?(provider) }
   }
 
   func saveKey() {
     key = key.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty else { return }
-    switch OpenCodeKeyStore.saveResult(key) {
+    switch OpenCodeKeyStore.saveResult(key, keySlot) {
     case .success:
       savedKey = key
       clearOpenCodeKeychainFailure()
@@ -493,11 +540,11 @@ import SwiftUI
   func clearOpenCodeSessionKey() {
     let affected = activeAccount
     cancelInFlightProviderWork(for: affected)
-    if provider.isOpenCode { onDisconnectAccount?(affected) }
+    if provider.usesKey { onDisconnectAccount?(affected) }
     onKeyChanged?(provider)
     key = ""
     testResult = nil
-    switch OpenCodeKeyStore.removeResult() {
+    switch OpenCodeKeyStore.removeResult(keySlot) {
     case .success:
       savedKey = nil
       clearOpenCodeKeychainFailure()
@@ -511,7 +558,7 @@ import SwiftUI
   func retryOpenCodeKeychainAccess() {
     let retry = openCodeKeychainRetry
     let previousError = openCodeKeychainError
-    OpenCodeKeyStore.recover()
+    OpenCodeKeyStore.recover(keySlot)
     openCodeKeychainError = nil
     openCodeKeychainRetry = nil
     if let previousError, connection?.isGood == false, connection?.text == previousError.safeMessage {
@@ -538,7 +585,7 @@ import SwiftUI
   }
 
   private func loadSavedOpenCodeKey() {
-    switch OpenCodeKeyStore.loadResult() {
+    switch OpenCodeKeyStore.loadResult(keySlot) {
     case .found(let value):
       savedKey = value
       clearOpenCodeKeychainFailure()
@@ -556,7 +603,7 @@ import SwiftUI
   }
 
   private func removeSavedOpenCodeKey() {
-    switch OpenCodeKeyStore.removeResult() {
+    switch OpenCodeKeyStore.removeResult(keySlot) {
     case .success:
       savedKey = nil
       clearOpenCodeKeychainFailure()
@@ -625,7 +672,7 @@ import SwiftUI
     let account = activeAccount
     keyRefreshTask = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(450))
-      guard !Task.isCancelled, let self, self.provider.isOpenCode,
+      guard !Task.isCancelled, let self, self.provider.usesKey,
         self.activeAccount == account,
         self.key.trimmingCharacters(in: .whitespacesAndNewlines) == snapshotKey
       else { return }
@@ -647,7 +694,9 @@ import SwiftUI
     let generation = catalogGeneration
     if catalogError != nil { catalogError = nil }
 
-    if provider == .chatGPT, profile?.canUsePlan != true {
+    // The list of OpenCode and OpenRouter is open to everyone; the others want to know who asks.
+    let isListOpen = provider.isOpenCode || provider == .openRouter
+    if provider == .chatGPT ? profile?.canUsePlan != true : !isListOpen && !hasActiveCredential {
       if isLoadingCatalog { isLoadingCatalog = false }
       if catalog != nil { catalog = nil }
       return
@@ -661,11 +710,11 @@ import SwiftUI
 
     if !isLoadingCatalog { isLoadingCatalog = true }
     let credentialFetch: @Sendable () async -> ChatGPTCredentialFetch
-    switch provider {
-    case .go, .console:
+    switch provider.usesKey {
+    case true:
       let currentKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
       credentialFetch = { currentKey.isEmpty ? .unavailable : .credential(.apiKey(currentKey)) }
-    case .chatGPT:
+    case false:
       guard let profile, profile.canUsePlan else {
         if isLoadingCatalog { isLoadingCatalog = false }
         return
@@ -791,6 +840,10 @@ import SwiftUI
       account: account,
       catalog: snapshot
     )
+    // A server with one model leaves nothing to choose.
+    if case .needsChoice = resolution, let only = snapshot?.models.first, snapshot?.models.count == 1 {
+      return selectModel(only)
+    }
     apply(resolution: resolution)
   }
 

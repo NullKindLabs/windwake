@@ -467,7 +467,7 @@ struct SpeechModelDescriptor: Identifiable, Codable, Equatable, Sendable {
 }
 
 struct SpeechTranscript: Equatable, Sendable {
-  let text: String
+  private(set) var text: String
   let modelID: String
   let requestedLanguage: String
   let detectedLanguage: String?
@@ -479,6 +479,12 @@ struct SpeechTranscript: Equatable, Sendable {
   let usedFallback: Bool
   /// The preferred model ID that failed before fallback succeeded, when `usedFallback` is true.
   let fallbackFromModelID: String?
+
+  func with(text: String) -> SpeechTranscript {
+    var copy = self
+    copy.text = text
+    return copy
+  }
 
   init(
     text: String,

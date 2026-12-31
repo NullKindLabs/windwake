@@ -90,7 +90,7 @@ enum KeyStore {
     var detail: String {
       switch self {
       case .key:
-        "Needed for longer tasks. Add an OpenCode key or connect ChatGPT. Opening apps and sites works without one."
+        "Needed for longer tasks. Connect ChatGPT, add a key, or use a server of your own. Opening apps and sites works without one."
       case .localModel: "“This Mac only” needs it. Download it once in Settings → AI, or choose another mode there."
       case .control: "Lets Windwake read and use your apps."
       case .speech:
@@ -222,11 +222,12 @@ enum KeyStore {
     providers.onSelectionChange = { [weak self] selection in
       self?.agent.handleProviderSelectionChange(to: selection)
     }
-    providers.onKeyChanged = { [weak self] _ in
+    providers.onKeyChanged = { [weak self] provider in
       guard let self else { return }
-      capture.resetVisualPermissionForKeyChange()
+      if provider.isOpenCode || !provider.usesKey { capture.resetVisualPermissionForKeyChange() }
       // A running task still holds the old key.
-      if agent.activeAccount?.provider.isOpenCode == true { agent.stop("The API key changed.") }
+      let changed = provider.usesKey ? provider.keyName : OpenCodeKeyStore.account
+      if let used = agent.activeAccount?.provider, used.usesKey, used.keyName == changed { agent.stop("The API key changed.") }
     }
     providers.start()
     // The model on this Mac reads no pictures, so nobody is asked for them.
@@ -282,6 +283,8 @@ enum KeyStore {
     bar.jobs = { [agent] in agent.chain?.jobs ?? [] }
     AgentPointer.shared.onTarget = { [weak self] in self?.bar.makeRoom(for: $0) }
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
+    agent.loop.facts = { MyFacts.shared.list.lines }
+    MyLimits.shared.teach()
     agent.loop.onStandingApproval = { [weak self] in self?.approvals.standing.insert($0) }
     agent.isListening = { [bar] in bar.isAnswering }
     agent.onChange = { [weak self] in self?.changed($0) }

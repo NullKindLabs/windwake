@@ -193,6 +193,17 @@ def main() -> int:
     for forbidden_event in ("release:", "issues:", "issue_comment:", "repository_dispatch:"):
         check(forbidden_event not in ci, f"ci.yml does not run on privileged event {forbidden_event}")
 
+    # 7. The Windows/Linux workflow keeps the same limits and never holds up the macOS build.
+    desktop = read(".github/workflows/desktop.yml")
+    check("contents: read" in desktop, "desktop.yml keeps read-only contents permission")
+    check(desktop.count("persist-credentials: false") == desktop.count("actions/checkout@"), (
+        "desktop.yml disables persisted checkout credentials"
+    ))
+    for word in ("pull_request_target", "secrets.", ": write", "environment:", "gh release", "needs:"):
+        check(word not in desktop, f"desktop.yml does not use {word!r}")
+    check('"desktop/**"' in desktop, "desktop.yml only runs when the desktop app changed")
+    check("desktop" not in ci, "ci.yml does not wait for the desktop app")
+
     if failures:
         for failure in failures:
             print(f"FAIL {failure}", file=sys.stderr)

@@ -315,6 +315,7 @@ struct AgentBoundedContext: Sendable {
     screen: ScreenState,
     renderedScreen: String,
     sites: [KnownSite],
+    facts: [String] = [],
     pointed: String? = nil,
     transientObservationNote: String? = nil,
     canvas: CGSize? = nil
@@ -331,6 +332,7 @@ struct AgentBoundedContext: Sendable {
     var turnNotes = notes
     var turnDirectives = directives
     var turnSites = sites
+    var turnFacts = facts
     var turnGoal = promptGoal
     var screenBody = renderedScreen
     var isScreenTrimmed = false
@@ -346,6 +348,7 @@ struct AgentBoundedContext: Sendable {
         screen: screen,
         text: body,
         sites: turnSites,
+        facts: turnFacts,
         directives: turnDirectives,
         pointed: pointed,
         canvas: canvas
@@ -368,6 +371,10 @@ struct AgentBoundedContext: Sendable {
     }
     while prompt.count > limit && !turnSites.isEmpty {
       turnSites.removeLast()
+      prompt = render()
+    }
+    if prompt.count > limit, !turnFacts.isEmpty {
+      turnFacts = []
       prompt = render()
     }
 

@@ -140,7 +140,7 @@ public struct SpokenSteps: Equatable, Sendable {
   public private(set) var scene: SpokenScene
 
   public init(_ text: String, names: SpokenNames, scene: SpokenScene = SpokenScene()) {
-    self.init(Self.strippingEchoFragment(Self.tokens(text)), names: names, scene: scene, lastWasOpen: false)
+    self.init(Self.strippingEchoFragment(Self.tokens(HindiOrders.english(text))), names: names, scene: scene, lastWasOpen: false)
   }
 
   private init(_ words: [Token], names: SpokenNames, scene: SpokenScene, lastWasOpen: Bool) {

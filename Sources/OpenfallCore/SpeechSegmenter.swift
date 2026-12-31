@@ -798,6 +798,7 @@ public enum WakePhrase {
       /^\s*(?:hey|hi|okay|ok|a)?[\s,.!]*open[\s\-]?(?:fall|fault|fold|full)\b[\s,.!?:]*(.*)$/
       .ignoresCase()
     let openfallBare = /^\s*open[\s\-](?:fault|fold|full)\b/.ignoresCase()
+    if let own = OwnWords.shared.command(in: text) { return own }
     if let match = text.wholeMatch(of: windwake) {
       return String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -825,6 +826,7 @@ public enum BarRoute: Equatable, Sendable {
   public static func route(
     _ input: String, installedApps: [String], sites: SiteBook = SiteBook()
   ) -> BarRoute {
+    let input = HindiOrders.english(input)
     if let percentage = Percentage(input), !percentage.openCalculator {
       return .result(percentage.expression + " = " + percentage.result)
     }

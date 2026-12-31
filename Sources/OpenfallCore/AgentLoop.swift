@@ -195,7 +195,7 @@ public struct OpenCodeBrain: AgentBrain {
   }
 
   public func prepare() async {
-    await Planner.connect(to: selection.provider, transport: transport)
+    await Planner.connect(to: selection.account, transport: transport)
   }
 }
 
@@ -272,11 +272,14 @@ public enum AgentPrompt {
 
   static func user(
     goal: String, history: [String], notes: [String], screen: ScreenState, text: String,
-    sites: [KnownSite] = [], directives: [AgentDirective] = [], pointed: String? = nil,
+    sites: [KnownSite] = [], facts: [String] = [], directives: [AgentDirective] = [], pointed: String? = nil,
     canvas: CGSize? = nil
   ) -> String {
     // The screen comes before the history: providers cache the unchanged start of a prompt.
-    var parts = [
+    var parts = facts.isEmpty
+      ? []
+      : ["ABOUT THE USER (they told you for later. Use it only where GOAL needs it; a later line wins):\n- " + facts.joined(separator: "\n- ")]
+    parts += [
       "GOAL: " + goal,
       "SCREEN of \(screen.app)"
         + (screen.window.isEmpty ? "" : ", window \"\(ScreenState.clean(screen.window, 120))\"")
@@ -1310,6 +1313,8 @@ final class StreamArbiter: Sendable {
 
   /// Which steps wait for the user. May change while a task runs.
   @ObservationIgnored public var approvals: () -> Approvals = { .all }
+  /// What the user told about themselves. A program that uses Windwake never gets it.
+  @ObservationIgnored public var facts: () -> [String] = { [] }
   /// What the pending confirmation could be allowed for beyond this one step.
   public private(set) var approvalOffer: ApprovalOffer?
   public struct ApprovalOffer: Equatable, Sendable {
@@ -4021,7 +4026,7 @@ final class StreamArbiter: Sendable {
           var pictureWaitSeconds: Double?
           var visualNote: String?
           var authorizedFrame: AuthorizedVisualFrame?
-          if isShown, !isHearing, let hook = captureHook, shouldPrepareVisualContext() {
+          if isShown, !screen.isOffLimits, !isHearing, let hook = captureHook, shouldPrepareVisualContext() {
             let selection = (brain as? any VisualAgentBrain)?.selection
             let visualBegan = clock.now
             let outcome = await prepareVisualContext(
@@ -4101,6 +4106,7 @@ final class StreamArbiter: Sendable {
             screen: visible,
             renderedScreen: text,
             sites: activeSites,
+            facts: isForeign ? [] : facts(),
             pointed: thing?.rendered(on: visible),
             transientObservationNote: [visualNote, hearingNote].compactMap { $0 }.joined(separator: " "),
             canvas: world.canvas
@@ -4157,6 +4163,7 @@ final class StreamArbiter: Sendable {
                 screen: visible,
                 renderedScreen: text,
                 sites: activeSites,
+                facts: isForeign ? [] : facts(),
                 pointed: thing?.rendered(on: visible),
                 transientObservationNote:
                   "Visual upload cancelled or revoked before sending; continuing with Accessibility only.",

@@ -434,6 +434,11 @@ enum ScreenReader {
           "(insufficient Accessibility context: no readable controls or text were exposed; do not guess visual details or coordinates — ask the user for guidance or stop)"
         ))
     }
+    if let address, OwnLimits.shared.blocks(address) {
+      return ScreenRead(
+        state: .offLimits(app: app, site: address.host() ?? "this site"), elements: [:], pid: pid, hasPage: hasPage,
+        isLoaded: hasPage && isLoaded, address: address)
+    }
     let seen = marks.indices.filter { marks[$0].isPage && marks[$0].isVisible }
     return ScreenRead(
       state: ScreenState(
@@ -596,6 +601,27 @@ enum ScreenReader {
     nextIsPlanned = false
     stepClock.resetIfEnded()
     listen(to: current)
+  }
+
+  /// Works in an app that is in front already.
+  func begin(in app: NSRunningApplication) {
+    begin(with: "", allowed: false)
+    current = app
+    listen(to: app)
+  }
+  var isInFront: Bool { current?.isActive == true }
+
+  /// Where the controls of the last read are, and their window, in Accessibility coordinates.
+  func places() async -> (items: [(control: ScreenControl, frame: CGRect)], window: CGRect) {
+    guard let last else { return ([], .zero) }
+    return await Task.detached(priority: .userInitiated) {
+      let items: [(ScreenControl, CGRect)] = last.state.controls.compactMap { control in
+        guard let element = last.elements[control.id]?.element else { return nil }
+        AXUIElementSetMessagingTimeout(element, axTimeout)
+        return Self.frame(of: element).map { (control, $0) }
+      }
+      return (items, ScreenReader.window(of: last.pid).flatMap(Self.frame(of:)) ?? .infinite)
+    }.value
   }
 
   func end() {

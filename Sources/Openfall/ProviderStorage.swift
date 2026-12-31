@@ -529,20 +529,24 @@ final class KeychainAccessCoordinator: @unchecked Sendable {
   }
 }
 
-/// OpenCode API key in the user's Keychain, preserving the v0.0.2 service and account names.
+/// The keys of providers in the user's Keychain, each under a name of its own. The one for OpenCode has
+/// the service and account names of v0.0.2.
 enum OpenCodeKeyStore {
   static let service = "app.openfall.desktop"
   static let account = "OpenCode key"
-  static var item: KeychainItem { KeychainItem(service: service, account: account) }
+  static var item: KeychainItem { item(account) }
+  private static func item(_ account: String) -> KeychainItem { KeychainItem(service: service, account: account) }
 
   static func load() -> String? {
     loadResult().value
   }
 
   static func loadResult(
+    _ account: String = OpenCodeKeyStore.account,
     backend: any KeychainBackend = KeychainDefaultBackend.make(),
     coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
   ) -> KeychainValueResult<String> {
+    let item = item(account)
     switch coordinator.read(item: item, using: backend) {
     case .notFound:
       return .notFound
@@ -563,10 +567,11 @@ enum OpenCodeKeyStore {
 
   @discardableResult
   static func saveResult(
-    _ key: String,
+    _ key: String, _ account: String = OpenCodeKeyStore.account,
     backend: any KeychainBackend = KeychainDefaultBackend.make(),
     coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
   ) -> KeychainWriteResult {
+    let item = item(account)
     switch coordinator.save(item: item, data: Data(key.utf8), using: backend) {
     case .success:
       return .success
@@ -581,10 +586,11 @@ enum OpenCodeKeyStore {
 
   @discardableResult
   static func removeResult(
+    _ account: String = OpenCodeKeyStore.account,
     backend: any KeychainBackend = KeychainDefaultBackend.make(),
     coordinator: KeychainAccessCoordinator = KeychainAccessCoordinator.shared
   ) -> KeychainWriteResult {
-    switch coordinator.delete(item: item, using: backend) {
+    switch coordinator.delete(item: item(account), using: backend) {
     case .success:
       return .success
     case .failed(let error):
@@ -596,13 +602,13 @@ enum OpenCodeKeyStore {
     KeychainAccessCoordinator.shared.lastError(for: item)
   }
 
-  static var needsRecovery: Bool {
-    KeychainAccessCoordinator.shared.requiresRecovery(for: item)
+  static func needsRecovery(_ account: String) -> Bool {
+    KeychainAccessCoordinator.shared.requiresRecovery(for: item(account))
   }
 
   /// Explicit user recovery only. Does not modify, delete, or recreate the Keychain item.
-  static func recover() {
-    KeychainAccessCoordinator.shared.recover(item)
+  static func recover(_ account: String) {
+    KeychainAccessCoordinator.shared.recover(item(account))
   }
 }
 
@@ -784,6 +790,7 @@ final class ProviderPreferences {
 
   private enum Keys {
     static let provider = "provider"
+    static let ownServer = "windwake.ownServer.v1"
     static let selectedModels = "selectedModelsByProfile.v1"
     static let hostID = "siwc.extAgentHostID.v1"
     static let chatGPTProfiles = "siwc.profiles.v1"
@@ -802,6 +809,12 @@ final class ProviderPreferences {
   var provider: Provider {
     get { Provider.fromLegacyRawValue(defaults.string(forKey: Keys.provider)) ?? .go }
     set { defaults.set(newValue.rawValue, forKey: Keys.provider) }
+  }
+
+  /// The address of the user's own server; what Ollama uses until they say otherwise.
+  var ownServer: String {
+    get { defaults.string(forKey: Keys.ownServer) ?? OwnServer.usual[0].address }
+    set { defaults.set(newValue, forKey: Keys.ownServer) }
   }
 
   var hasLegacyProviderSetting: Bool {

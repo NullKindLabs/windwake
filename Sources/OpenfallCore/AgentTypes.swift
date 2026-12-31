@@ -60,6 +60,15 @@ public struct ScreenState: Equatable, Sendable {
   public let isPartial: Bool
   /// Lines of the browser itself, such as the titles of other tabs. The page does not know them.
   public let browserLines: Set<Int>
+  /// The user keeps this site from Windwake, so there is nothing of it here.
+  public private(set) var isOffLimits = false
+  public static func offLimits(app: String, site: String) -> ScreenState {
+    var state = ScreenState(
+      app: app, window: "", isBrowser: true,
+      lines: [.text("(hidden: the user has put \(site) off limits. Say so if the task needs it, or go elsewhere with \"url\" or \"search\")")])
+    state.isOffLimits = true
+    return state
+  }
   public init(
     app: String, window: String, isBrowser: Bool = false, lines: [ScreenLine],
     inView: Range<Int>? = nil, hidden: Set<Int> = [], isPartial: Bool = false,

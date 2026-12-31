@@ -31,7 +31,7 @@ public enum ProviderCredential: Sendable, CustomStringConvertible, CustomDebugSt
 
   private var missingMessage: String {
     switch self {
-    case .apiKey: "Enter your OpenCode key."
+    case .apiKey: "Enter your key in Settings → AI."
     case .oauthAccessToken: "Sign in with ChatGPT to continue."
     }
   }
@@ -43,6 +43,7 @@ public enum SecretRedactor {
     #"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*"#,
     #"\boc_sk_[A-Za-z0-9\-_]{8,}\b"#,
     #"\bsk-[A-Za-z0-9\-_]{12,}\b"#,
+    #"\b(?:gsk_|AIza)[A-Za-z0-9\-_]{16,}\b"#,
     #"\beyJ[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{4,}\b"#,
     #"(?i)(access_token|refresh_token|id_token_hint|id_token|login_hint|code_verifier|authorization_code|code|client_secret|api_key|state|nonce)=([^&\s]+)"#,
     #"(?i)"(access_token|refresh_token|id_token|code_verifier|client_secret|api_key)"\s*:\s*"[^"]+""#,
@@ -114,7 +115,25 @@ public enum TrustedEndpointPolicy {
       return url.path.hasPrefix("/inference/") && !url.path.hasPrefix("/inference/go/")
     case .chatGPT:
       return isTrustedOpenAIAPIURL(url)
+    default:
+      guard let place = provider.place, isSafeHTTPS(url, host: place.host) else { return false }
+      return url.absoluteString.hasPrefix(place.base + "/")
     }
+  }
+
+  /// A server of the user's own is trusted only at the very address it was set up with.
+  static func isTrusted(url: URL, for account: ProviderAccountRef) -> Bool {
+    guard account.provider == .own else { return isTrusted(url: url, for: account.provider) }
+    guard let address = try? OwnServer.address(from: account.accountID), address == account.accountID,
+      url.user == nil, url.password == nil
+    else { return false }
+    return url.absoluteString.hasPrefix(address + "/")
+  }
+
+  /// The places where a connection may be opened ahead of a request.
+  static func isKnownPlace(_ url: URL) -> Bool {
+    isTrustedOpenCodeURL(url) || isTrustedOpenAIAPIURL(url) || isTrustedOpenAIAuthURL(url)
+      || Provider.allCases.contains { $0.place != nil && isTrusted(url: url, for: $0) }
   }
 
   public static func isLoopbackRedirectURI(_ url: URL) -> Bool {
@@ -1432,9 +1451,7 @@ public final class EphemeralHTTPTransport: HTTPTransport, @unchecked Sendable {
   public func head(url: URL, userAgent: String, timeout: TimeInterval) async {
     guard !Task.isCancelled else { return }
     guard
-      TrustedEndpointPolicy.isTrustedOpenCodeURL(url)
-        || TrustedEndpointPolicy.isTrustedOpenAIAPIURL(url)
-        || TrustedEndpointPolicy.isTrustedOpenAIAuthURL(url)
+      TrustedEndpointPolicy.isKnownPlace(url)
     else { return }
     let clampedTimeout = timeout.isFinite ? min(max(timeout, 1), 30) : 10
     var request = URLRequest(url: url, timeoutInterval: clampedTimeout)

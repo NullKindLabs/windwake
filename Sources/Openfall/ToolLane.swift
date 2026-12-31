@@ -177,6 +177,7 @@ struct OpenedAppInfo: Equatable, Sendable {
   }
 
   private func runWrite(jobID: Int, body: () async -> (JobResult, didStartWrite: Bool)) async -> JobResult {
+    if OwnLimits.shared.looksOnly { return .failed(OwnLimits.looksOnlyNote) }
     if reservedWriteIDs.contains(jobID) {
       return .unsure("This step was already started. Check the app before trying again.")
     }
@@ -320,6 +321,7 @@ struct OpenedAppInfo: Equatable, Sendable {
     }
     if Task.isCancelled { return .stopped }
     let label = validated.host() ?? validated.absoluteString
+    guard !OwnLimits.shared.blocks(validated) else { return .failed("\(label) is off limits.") }
     do {
       let info = try await opener.openAddress(validated, handler: handler)
       openedTargets[jobID] = (info.bundleID, info.name)

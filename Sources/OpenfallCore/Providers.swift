@@ -13,37 +13,40 @@ public enum Provider: String, CaseIterable, Codable, Identifiable, Sendable {
   case go = "OpenCode Go"
   case console = "Console · pay as you go"
   case chatGPT = "ChatGPT"
+  case openAI = "OpenAI"
+  case anthropic = "Anthropic"
+  case gemini = "Google Gemini"
+  case openRouter = "OpenRouter"
+  case groq = "Groq"
+  case mistral = "Mistral"
+  case deepSeek = "DeepSeek"
+  case own = "Your own server"
 
   public var id: String { rawValue }
 
-  public var isOpenCode: Bool {
-    switch self {
-    case .go, .console: true
-    case .chatGPT: false
-    }
-  }
+  public var isOpenCode: Bool { self == .go || self == .console }
 
-  public var shortName: String {
-    switch self {
-    case .go: "OpenCode Go"
-    case .console: "OpenCode Console"
-    case .chatGPT: "ChatGPT"
-    }
-  }
+  /// Everything but ChatGPT, which is signed in to. A server of the user's own may do without a key.
+  public var usesKey: Bool { self != .chatGPT }
+
+  public var shortName: String { self == .console ? "OpenCode Console" : rawValue }
+
+  /// Both plans of OpenCode share one key.
+  public var keyName: String { (isOpenCode ? "OpenCode" : rawValue) + " key" }
+
+  public var place: ProviderPlace? { ProviderPlace.all[self] }
 
   public var planLabel: String {
     switch self {
     case .go: "OpenCode Go plan"
-    case .console: "Pay as you go"
     case .chatGPT: "ChatGPT plan"
+    case .own: "Your own server"
+    default: "Pay as you go"
     }
   }
 
   public var transport: ModelTransport {
-    switch self {
-    case .go, .console: .chatCompletions
-    case .chatGPT: .responses
-    }
+    self == .chatGPT ? .responses : place?.transport ?? .chatCompletions
   }
 
   public var inferenceURL: URL {
@@ -51,14 +54,20 @@ public enum Provider: String, CaseIterable, Codable, Identifiable, Sendable {
     case .go: URL(string: "https://opencode.ai/inference/go/openai/v1/chat/completions")!
     case .console: URL(string: "https://opencode.ai/inference/openai/v1/chat/completions")!
     case .chatGPT: URL(string: "https://api.openai.com/v1/responses")!
+    default:
+      URL(string: (place?.base ?? OwnServer.usual[0].address) + (Self.paths[transport] ?? "/chat/completions"))!
     }
   }
+  private static let paths: [ModelTransport: String] = [.responses: "/responses", .messages: "/messages"]
 
   public var modelsURL: URL {
     switch self {
     case .go: URL(string: "https://opencode.ai/inference/go/v1/models")!
     case .console: URL(string: "https://opencode.ai/inference/v1/models")!
     case .chatGPT: URL(string: "https://api.openai.com/v1/models")!
+    // The list of Anthropic comes in pages of twenty.
+    case .anthropic: URL(string: place!.base + "/models?limit=1000")!
+    default: URL(string: (place?.base ?? OwnServer.usual[0].address) + "/models")!
     }
   }
 
@@ -82,9 +91,9 @@ public enum Provider: String, CaseIterable, Codable, Identifiable, Sendable {
 
 public enum ModelTransport: String, Codable, CaseIterable, Sendable {
   case chatCompletions
-  /// ChatGPT's own streaming client.
+  /// The streaming client for ChatGPT and OpenAI.
   case responses
-  /// OpenCode models that only speak the Messages format, such as Claude Haiku.
+  /// Anthropic, and models of OpenCode that only speak the Messages format, such as Claude Haiku.
   case messages
   /// OpenCode models that only speak the Responses format, such as GPT‑6 Luna.
   case openResponses
@@ -340,6 +349,8 @@ public struct ModelDescriptor: Equatable, Codable, Identifiable, Sendable {
   public let capabilities: ModelCapabilities
   public let isCustom: Bool
   public let sourceNote: String?
+  /// Only when the provider's own list says it.
+  public let price: ModelPrice?
 
   public init(
     id: String,
@@ -349,8 +360,10 @@ public struct ModelDescriptor: Equatable, Codable, Identifiable, Sendable {
     transport: ModelTransport? = nil,
     capabilities: ModelCapabilities,
     isCustom: Bool = false,
-    sourceNote: String? = nil
+    sourceNote: String? = nil,
+    price: ModelPrice? = nil
   ) {
+    self.price = price
     self.id = id
     self.displayName = displayName
     self.provider = provider
@@ -719,7 +732,11 @@ public enum ModelCatalogParser {
 
     var seen = Set<String>()
     var results: [ModelDescriptor] = []
-    for item in entries {
+    // Only these two list their models in no order. The newest are what one looks for.
+    let sorted =
+      provider == .openAI || provider == .groq
+      ? entries.sorted { created($0) > created($1) } : entries
+    for item in sorted {
       guard let obj = item as? [String: Any] else { continue }
       if isOpenAIModelsShape {
         // OpenAI SIWC docs: filter to visibility == "list" and preserve server order.
@@ -727,13 +744,14 @@ public enum ModelCatalogParser {
           continue
         }
       }
-      let rawID = (obj["slug"] as? String) ?? (obj["id"] as? String)
+      var rawID = (obj["slug"] as? String) ?? (obj["id"] as? String)
+      if provider == .gemini, let long = rawID, long.hasPrefix("models/") { rawID = String(long.dropFirst(7)) }
       guard let id = rawID?.trimmingCharacters(in: .whitespacesAndNewlines),
         !id.isEmpty,
         !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
       else { continue }
       guard seen.insert(id).inserted else { continue }
-      guard isCompatibleChatModel(id: id, object: obj) else { continue }
+      guard isCompatibleChatModel(id: id, object: obj), !isOtherKind(id, of: provider) else { continue }
 
       let displayName = parseDisplayName(id: id, object: obj)
       let ownedBy = (obj["owned_by"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -749,7 +767,8 @@ public enum ModelCatalogParser {
             : provider.transport,
           capabilities: capabilities,
           isCustom: false,
-          sourceNote: "Catalog"
+          sourceNote: "Catalog",
+          price: provider == .openRouter ? price(obj["pricing"]) : nil
         ))
     }
 
@@ -758,6 +777,29 @@ public enum ModelCatalogParser {
     }
     return results
   }
+
+  private static func created(_ entry: Any) -> Double {
+    ((entry as? [String: Any])?["created"] as? NSNumber)?.doubleValue ?? 0
+  }
+
+  /// Dollars for one token, written as text.
+  private static func price(_ raw: Any?) -> ModelPrice? {
+    guard let raw = raw as? [String: Any] else { return nil }
+    func dollars(_ key: String) -> Double? { (raw[key] as? String).flatMap(Double.init).map { $0 * 1_000_000 } }
+    guard let input = dollars("prompt"), let output = dollars("completion"), input >= 0, output >= 0 else { return nil }
+    return ModelPrice(input: input, cached: dollars("input_cache_read") ?? input, output: output)
+  }
+
+  /// Models for sound, pictures or search, in lists that only give names.
+  private static func isOtherKind(_ id: String, of provider: Provider) -> Bool {
+    guard provider.place != nil || provider == .own, provider != .openRouter, provider != .anthropic else { return false }
+    let name = id.lowercased()
+    return otherKinds.contains { name.contains($0) }
+  }
+  private static let otherKinds = [
+    "embed", "whisper", "tts", "-image", "imagen", "veo-", "lyria", "aqa", "realtime", "-audio", "-live", "transcribe",
+    "moderation", "sora", "guard", "orpheus", "turbo-instruct", "deep-research", "ocr", "rerank", "robotics",
+  ]
 
   private static func parseDisplayName(id: String, object: [String: Any]) -> String {
     for key in ["display_name", "name"] {
@@ -796,8 +838,10 @@ public enum ModelCatalogParser {
         return false
       }
     }
+    let output = (object["architecture"] as? [String: Any])?["output_modalities"] ?? object["output_modalities"]
+    if let output = output as? [String], !output.isEmpty, !output.contains("text") { return false }
     if let caps = object["capabilities"] as? [String: Any] {
-      if let chat = caps["chat"] as? Bool, !chat { return false }
+      if let chat = (caps["chat"] ?? caps["completion_chat"]) as? Bool, !chat { return false }
       if let textOut = caps["text_output"] as? Bool, !textOut { return false }
     }
     return true
@@ -829,7 +873,8 @@ public enum ModelCatalogParser {
       supportsImageInput = true
     }
     if !supportsImageInput,
-      let inputModalities = object["input_modalities"] as? [String],
+      let inputModalities = ((object["architecture"] as? [String: Any])?["input_modalities"]
+        ?? object["input_modalities"]) as? [String],
       hasImageModality(inputModalities)
     {
       supportsImageInput = true
@@ -838,6 +883,7 @@ public enum ModelCatalogParser {
     if let caps = object["capabilities"] as? [String: Any] {
       if caps["vision"] as? Bool == true
         || caps["image_input"] as? Bool == true
+        || (caps["image_input"] as? [String: Any])?["supported"] as? Bool == true
         || caps["images"] as? Bool == true
       {
         supportsImageInput = true
@@ -897,6 +943,27 @@ public enum ModelCatalogParser {
       }
     }
 
+    // Anthropic, DeepSeek and OpenRouter each have a way of their own to say how hard a model may think.
+    if reasoningEfforts.isEmpty {
+      let byName = ((object["capabilities"] as? [String: Any])?["effort"] as? [String: Any] ?? [:])
+        .filter { ($0.value as? [String: Any])?["supported"] as? Bool == true }.map(\.key)
+      let listed =
+        ((object["effort"] as? [String: Any])?["supported_levels"]
+          ?? (object["reasoning"] as? [String: Any])?["supported_efforts"]) as? [String]
+      reasoningEfforts = normalizedEfforts(listed ?? byName)
+      if !reasoningEfforts.isEmpty { supportsReasoning = true }
+    }
+    if provider.place != nil {
+      let known = ModelCapabilities.known(for: id, of: provider)
+      if known.readsImages { supportsImageInput = true }
+      if reasoningEfforts.isEmpty, !known.efforts.isEmpty { (supportsReasoning, reasoningEfforts) = (true, known.efforts) }
+      if provider == .groq { tokenParam = .maxCompletionTokens }
+      if provider == .anthropic { maxOutputTokens = intValue(object["max_tokens"]) }
+      if provider == .openRouter {
+        maxOutputTokens = intValue((object["top_provider"] as? [String: Any])?["max_completion_tokens"])
+      }
+    }
+
     if maxOutputTokens == nil {
       if let limitObj = object["limit"] as? [String: Any] {
         maxOutputTokens = intValue(limitObj["output"])
@@ -906,7 +973,8 @@ public enum ModelCatalogParser {
       }
     }
     if contextWindow == nil {
-      contextWindow = intValue(object["context_window"] ?? object["context_length"])
+      contextWindow = intValue(
+        object["context_window"] ?? object["context_length"] ?? object["max_context_length"] ?? object["max_input_tokens"])
     }
 
     // Explicitly avoid guessing reasoning_effort for unknown OpenCode models.
@@ -1064,8 +1132,8 @@ public actor ModelCatalogLoader {
     let transport = self.transport
     let storage = self.storage
     let task = Task<CatalogLoadResult, Never> {
-      let url = account.provider.modelsURL
-      guard TrustedEndpointPolicy.isTrusted(url: url, for: account.provider) else {
+      let url = account.modelsURL
+      guard TrustedEndpointPolicy.isTrusted(url: url, for: account) else {
         return CatalogLoadResult(
           snapshot: cachedSnapshot,
           error: .untrustedEndpoint("Catalog URL is outside trusted provider origin."))
@@ -1076,10 +1144,11 @@ public actor ModelCatalogLoader {
       request.setValue(ProviderClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
       request.setValue("application/json", forHTTPHeaderField: "Accept")
       var secretList: [String] = []
+      if account.provider == .anthropic { request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version") }
       if let credential {
-        if let token = try? credential.bearerToken() {
-          request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-          secretList.append(token)
+        if !credential.secrets.isEmpty {
+          try? credential.authorize(&request, for: account.provider)
+          secretList = credential.secrets
         } else if account.provider == .chatGPT {
           return CatalogLoadResult(
             snapshot: cachedSnapshot, error: .unauthorized(.chatGPT))

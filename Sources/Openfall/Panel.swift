@@ -423,18 +423,14 @@ struct Panel: View {
         .pickerStyle(.menu)
         .fixedSize()
         Text(
-          activeProviders.provider == .go
-            ? "Go is designed for coding workflows. Check your plan’s balance fallback setting."
-            : activeProviders.provider == .console
-              ? "Console requests use paid credits."
-              : "Optional ChatGPT plan usage via Sign in with ChatGPT."
+          activeProviders.provider.advice
         )
         .font(.system(size: 11))
         .foregroundStyle(Palette.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
-        if activeProviders.provider.isOpenCode {
+        if activeProviders.provider.usesKey {
           SecureField(
-            "OpenCode key · session only",
+            "\(activeProviders.provider.keyName) · session only",
             text: Binding(
               get: { activeProviders.key },
               set: {
@@ -1330,7 +1326,7 @@ struct Panel: View {
         if let model {
           if key != model.key {
             key = model.key
-            if cloudTask != nil, activeCloudAccount?.provider.isOpenCode == true {
+            if cloudTask != nil, activeCloudAccount?.provider.usesKey == true {
               cancelCloudRequest()
             }
           }
