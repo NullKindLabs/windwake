@@ -137,6 +137,7 @@ BarTests().gatesHandsFreeRequestsFromChatter()
 if wants("ProviderTests") { try await ProviderTests().all() }
 if wants("MoreProviderTests") { try await MoreProviderTests().all() }
 if wants("OwnWordsTests") { OwnWordsTests().all() }
+if wants("OwnFactsTests") { OwnFactsTests().all() }
 if wants("NumberOrderTests") { NumberOrderTests().all() }
 if wants("ChatGPTTests") { try await ChatGPTTests().all() }
 if wants("PrivacyTests") { try await PrivacyTests().all() }

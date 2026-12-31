@@ -17,7 +17,7 @@ public enum AgentPolicy {
   public static func isBlocked(app: String) -> Bool {
     let name = app.lowercased().trimmingCharacters(in: .whitespaces)
     return blockedApps.contains(name) || blockedApps.contains(AppNames.plain(name))
-      || AppNames.isRegisteredAsBlocked(name)
+      || AppNames.isRegisteredAsBlocked(name) || OwnLimits.shared.blocks(app: name)
   }
 
   /// The same apps by what they are. A name can be changed or have a "(Beta)" after it.
@@ -30,7 +30,7 @@ public enum AgentPolicy {
   ]
   public static func isBlocked(bundleID: String?) -> Bool {
     guard let id = bundleID?.lowercased() else { return false }
-    return blockedIDs.contains { id.hasPrefix($0) }
+    return blockedIDs.contains { id.hasPrefix($0) } || OwnLimits.shared.blocks(bundleID: id)
   }
 
   /// A name or number that exists only on this Mac or its own network.
@@ -118,6 +118,7 @@ public enum AgentPolicy {
       guard ["http", "https"].contains(url.scheme), let host = url.host()?.lowercased(),
         url.user() == nil
       else { return .refuse("Only web addresses can be opened.") }
+      if OwnLimits.shared.blocks(url) { return .refuse("The user has put \(host) off limits.") }
       // Sites of the user's own that fit the request.
       let origin = KnownSite.origin(of: url)
       if KnownPlace.isSearch(url, for: goal) { return .allow }
@@ -137,6 +138,7 @@ public enum AgentPolicy {
 
     // Everything below acts inside the front app.
     if isBlocked(app: screen.app) { return .refuse("\(screen.app) is off limits to the agent.") }
+    if screen.isOffLimits { return .refuse("The user has put this site off limits.") }
     guard granted.contains(screen.app) else {
       return .confirm("First action in \(screen.app).")
     }

@@ -165,11 +165,11 @@ public struct CaptureExclusions: Equatable, Codable, Sendable {
   }
 
   public var effectiveBlockedBundleIDs: Set<String> {
-    Self.alwaysBlockedBundleIDs.union(userExcludedBundleIDs.map(Self.normalize))
+    Self.alwaysBlockedBundleIDs.union(userExcludedBundleIDs.map(Self.normalize)).union(OwnLimits.shared.bundleIDs)
   }
 
   public var effectiveBlockedAppNames: Set<String> {
-    Self.alwaysBlockedAppNames.union(userExcludedAppNames.map(Self.normalize))
+    Self.alwaysBlockedAppNames.union(userExcludedAppNames.map(Self.normalize)).union(OwnLimits.shared.appNames)
   }
 
   public var userExclusionCount: Int {
@@ -199,6 +199,7 @@ public struct CaptureExclusions: Equatable, Codable, Sendable {
   public func isExcludedApplication(name: String?, bundleID: String?) -> Bool {
     if isOwnApp(bundleID: bundleID, name: name) { return true }
     if isAlwaysBlocked(name: name, bundleID: bundleID) { return true }
+    if AgentPolicy.isBlocked(bundleID: bundleID) || name.map({ OwnLimits.shared.appNames.contains($0.lowercased()) }) == true { return true }
     if let bundleID = bundleID.map(Self.normalize), userExcludedBundleIDs.contains(bundleID) {
       return true
     }

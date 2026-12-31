@@ -4506,6 +4506,7 @@ import SwiftUI
     case .number(.show): "Numbering…"
     case .number(.hide): "Hiding numbers…"
     case .number: "Clicking…"
+    case .fact: ""
     }
     message = working
     releaseKeyboard()
@@ -4538,6 +4539,7 @@ import SwiftUI
         }()
       case .number(.click(let number)): await ScreenNumbers.shared.click(number, opens: false)
       case .number(.open(let number)): await ScreenNumbers.shared.click(number, opens: true)
+      case .fact(let order): MyFacts.shared.follow(order)
       }
       self.onInstant?(request, result.text)
       // Only the latest order may change what the bar says now.

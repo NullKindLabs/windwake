@@ -434,6 +434,11 @@ enum ScreenReader {
           "(insufficient Accessibility context: no readable controls or text were exposed; do not guess visual details or coordinates — ask the user for guidance or stop)"
         ))
     }
+    if let address, OwnLimits.shared.blocks(address) {
+      return ScreenRead(
+        state: .offLimits(app: app, site: address.host() ?? "this site"), elements: [:], pid: pid, hasPage: hasPage,
+        isLoaded: hasPage && isLoaded, address: address)
+    }
     let seen = marks.indices.filter { marks[$0].isPage && marks[$0].isVisible }
     return ScreenRead(
       state: ScreenState(

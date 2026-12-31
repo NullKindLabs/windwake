@@ -300,6 +300,7 @@ struct SettingsForm: View {
       Text("Password fields, password managers, terminals and System Settings stay off limits either way.")
         .foregroundStyle(.secondary)
     }
+    OwnLimitsSection()
     if model.approvals.serious, !model.approvals.standing.isEmpty {
       Section("Always allowed") {
         ForEach(
@@ -445,6 +446,7 @@ private struct SavedPage: View {
         }
       }
     }
+    OwnFactsSection()
     if !miniApps.apps.isEmpty {
       Section("Mini apps") {
         ForEach(miniApps.apps) { app in

@@ -283,6 +283,8 @@ enum KeyStore {
     bar.jobs = { [agent] in agent.chain?.jobs ?? [] }
     AgentPointer.shared.onTarget = { [weak self] in self?.bar.makeRoom(for: $0) }
     agent.loop.approvals = { [weak self] in self?.approvals ?? .all }
+    agent.loop.facts = { MyFacts.shared.list.lines }
+    MyLimits.shared.teach()
     agent.loop.onStandingApproval = { [weak self] in self?.approvals.standing.insert($0) }
     agent.isListening = { [bar] in bar.isAnswering }
     agent.onChange = { [weak self] in self?.changed($0) }

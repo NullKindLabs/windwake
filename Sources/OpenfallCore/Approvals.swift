@@ -186,6 +186,7 @@ extension AgentPolicy {
     let verdict = decided(
       step, on: screen, goal: goal, granted: granted, known: known, approvals: approvals, elsewhere: elsewhere, carried: carried)
     if case .refuse = verdict { return verdict }
+    if OwnLimits.shared.looksOnly, changes(step, on: screen) { return .refuse(OwnLimits.looksOnlyNote) }
     // Typing into an app that is not part of the task yet has its own question first.
     if case .type = step, case .confirm = verdict { return verdict }
     if let text = searched(step, on: screen), ([goal] + said).contains(where: { JobPlanValidator.givesAway(text, in: $0) }) {
@@ -392,7 +393,7 @@ extension AgentPolicy {
     return field.isSearch && found?.kind != .paying ? nil : found
   }
 
-  private static func doesMore(_ step: AgentStep, on screen: ScreenState) -> Bool {
+  static func doesMore(_ step: AgentStep, on screen: ScreenState) -> Bool {
     // The notice that stands before many pages may be answered; nobody is signed in there.
     // It is the notice when what stands around the button speaks of it, not a link at the end of the page.
     func isNotice(_ label: String, _ id: Int?) -> Bool {

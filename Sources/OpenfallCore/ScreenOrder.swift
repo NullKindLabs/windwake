@@ -8,6 +8,7 @@ public enum ScreenOrder: Equatable, Sendable {
   case clearDrawing
   case undoDrawing
   case number(NumberOrder)
+  case fact(FactOrder)
 
   /// Parses `text` using `resolve` to map spoken app names to installed app names.
   /// Returns nil whenever any word is not part of a known window or drawing order.
@@ -20,6 +21,7 @@ public enum ScreenOrder: Equatable, Sendable {
     numbers: Int = 0,
     resolve: (String) -> String?
   ) -> ScreenOrder? {
+    if let order = FactOrder(text) { return .fact(order) }
     guard text.count <= 200, !text.contains(where: \.isNewline) else { return nil }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }

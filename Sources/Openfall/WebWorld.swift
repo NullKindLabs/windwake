@@ -171,6 +171,11 @@ import WebKit
     lines.append(
       .control(
         ScreenControl(id: 0, kind: .field, label: "Address", value: page.url, isAddressBar: true, isBrowserUI: true)))
+    if let address = URL(string: page.url), OwnLimits.shared.blocks(address) {
+      let state = ScreenState.offLimits(app: Self.name, site: address.host() ?? "this site")
+      last = state
+      return state
+    }
     let bars = Set(lines.indices)
     var id = 0
     for line in page.lines {
