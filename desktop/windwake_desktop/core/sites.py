@@ -13,11 +13,10 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Optional, Sequence
 from urllib.parse import urlsplit
 
 from .policy import FILLERS as _POLICY_FILLERS, origin_of, url_acts, words as policy_words
-from .types import Problem
 
 
 @dataclass(frozen=True)
@@ -36,15 +35,6 @@ class KnownSite:
         parts = urlsplit(self.url)
         path = parts.path or ""
         return self.origin + path
-
-    def as_policy_like(self) -> "PolicySite":
-        return PolicySite(url=self.url, origin=self.origin)
-
-
-@dataclass(frozen=True)
-class PolicySite:
-    url: str
-    origin: str
 
 
 @dataclass
@@ -376,20 +366,14 @@ def _one_edit_apart(a: str, b: str) -> bool:
 # ---------------------------------------------------------------------------
 # Read-only history file access
 
-CHROMIUM_BROWSERS: tuple[tuple[str, str, str], ...] = (
-    # (platform folder under browser data root, sqlite filename, browser label)
-    ("google-chrome", "History", "chrome"),
-    ("google-chrome-beta", "History", "chrome"),
-    ("chromium", "History", "chromium"),
-    ("BraveSoftware/Brave-Browser", "History", "brave"),
-    ("microsoft-edge", "History", "edge"),
-    ("vivaldi", "History", "vivaldi"),
-    ("opera", "History", "opera"),
-)
-FIREFOX_BROWSERS: tuple[tuple[str, str, str], ...] = (
-    ("firefox", "places.sqlite", "firefox"),
-    ("zen", "places.sqlite", "zen"),
-)
+# Pages seen only once are never a clear match, and every row costs memory for as long as the app runs.
+_NEWEST = 5000
+_QUERIES = {
+    "urls": "select url, title, visit_count from urls where hidden = 0 and visit_count > 1 and url not like '%?%' "
+    f"and length(url) < 500 order by last_visit_time desc limit {_NEWEST}",
+    "moz_places": "select url, title, visit_count from moz_places where hidden = 0 and visit_count > 1 "
+    f"and url not like '%?%' and length(url) < 500 order by last_visit_date desc limit {_NEWEST}",
+}
 
 
 def read_history_files(candidates: Sequence[tuple[Path, str]]) -> list[KnownSite]:
@@ -399,36 +383,16 @@ def read_history_files(candidates: Sequence[tuple[Path, str]]) -> list[KnownSite
         try:
             if not path.is_file():
                 continue
-            uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
-            connection = sqlite3.connect(uri, uri=True, timeout=0.2)
+            connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0.2)
             try:
-                names = {
-                    row[0]
-                    for row in connection.execute("select name from sqlite_master where type in ('table','view')")
-                }
-            finally:
-                connection.close()
-            if "urls" in names:
-                query = (
-                    "select url, title, visit_count from urls where hidden = 0 and url not like '%?%' "
-                    "and length(url) < 500 order by last_visit_time desc limit 20000"
-                )
-            elif "moz_places" in names:
-                query = (
-                    "select url, title, visit_count from moz_places where hidden = 0 and visit_count > 0 "
-                    "and url not like '%?%' and length(url) < 500 order by last_visit_date desc limit 20000"
-                )
-            else:
-                continue
-            connection = sqlite3.connect(uri, uri=True, timeout=0.2)
-            try:
-                for url, title, visits in connection.execute(query):
-                    if not isinstance(url, str) or not url:
-                        continue
-                    try:
-                        result.append(KnownSite(url=url, title=title or "", visits=int(visits or 0), browser=browser))
-                    except (ValueError, TypeError):
-                        continue
+                tables = {row[0] for row in connection.execute("select name from sqlite_master where type in ('table','view')")}
+                query = next((query for table, query in _QUERIES.items() if table in tables), None)
+                for url, title, visits in connection.execute(query) if query else ():
+                    if isinstance(url, str) and url:
+                        try:
+                            result.append(KnownSite(url=url, title=title or "", visits=int(visits or 0), browser=browser))
+                        except (ValueError, TypeError):
+                            continue
             finally:
                 connection.close()
         except (sqlite3.Error, OSError, ValueError):

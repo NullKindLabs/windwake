@@ -12,9 +12,6 @@ class UnsupportedAdapter:
     platform_key = "unsupported"
     display_name = "Unsupported platform"
 
-    def __init__(self) -> None:
-        self.on_status = None
-
     def installed_apps(self) -> list[str]:
         return []
 
@@ -33,21 +30,18 @@ class UnsupportedAdapter:
         raise Problem("Windwake desktop supports Windows 11 and Linux only.")
 
     def perform(self, step, screen):
-        from ..core.types import Problem
+        self.observe()
 
-        raise Problem("Windwake desktop supports Windows 11 and Linux only.")
+    def quick(self, step) -> None:
+        self.observe()
 
-    def launch_app(self, name: str) -> None:
-        from ..core.types import Problem
+    def bring_to_front(self, app: str) -> bool:
+        return self.observe()
 
-        raise Problem("Windwake desktop supports Windows 11 and Linux only.")
+    def begin(self, cancel) -> None:
+        return None
 
-    def open_url(self, url: str) -> None:
-        from ..core.types import Problem
-
-        raise Problem("Windwake desktop supports Windows 11 and Linux only.")
-
-    def front_app_name(self):
+    def note_front(self) -> None:
         return None
 
     def capabilities(self) -> list[Capability]:

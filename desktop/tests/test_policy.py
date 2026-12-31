@@ -1,6 +1,8 @@
-import pytest
+from dataclasses import replace
 
 from windwake_desktop.core.policy import (
+    COMPOSED,
+    NOT_ASKED,
     AgentPolicy,
     Approvals,
     apps_named,
@@ -9,7 +11,6 @@ from windwake_desktop.core.policy import (
     is_blocked_executable,
     is_private,
     is_risky,
-    mentioned_apps,
     resolve_app,
     words,
 )
@@ -42,7 +43,10 @@ def test_blocked_apps_and_executables():
     assert not is_blocked("Files")
     assert is_blocked_executable("C:\\Windows\\System32\\cmd.exe")
     assert is_blocked_executable("/usr/bin/gnome-terminal-server")
-    assert is_blocked_executable("msedge.exe") is False
+    for name in ("ptyxis", "foot", "gnome-terminal-", "wt.exe", "mmc.exe", "wsl.exe", "Bitwarden (Beta)", "kwalletd6"):
+        assert is_blocked_executable(name), name
+    for name in ("msedge.exe", "football", "gnome-text-edit", "consolation"):
+        assert not is_blocked_executable(name), name
 
 
 def test_words_risky_and_goal_words():
@@ -71,109 +75,149 @@ def test_app_resolution_and_safe_names():
     assert resolve_app("not installed", installed) is None
     assert resolve_app("calcuator", installed) is None
     assert set(apps_named("open Calculator and check Files", installed)) == {"Calculator", "Files"}
-    assert mentioned_apps("open Windwake", ["Windwake"]) == []
+    assert apps_named("open Windwake and Terminal", ["Windwake", "Terminal"]) == []
     assert resolve_app("vs code", ["Visual Studio Code"]) == "Visual Studio Code"
-
-
-def test_open_blocked_refused():
-    verdict = AgentPolicy.judge(AgentStep.open("Terminal"), CALC, "open terminal", {"Calculator"})
-    assert verdict[0] == "refuse"
 
 
 def test_url_rules():
     known = [KnownSite("https://ci.example.com/team/jobs", "CI jobs", 5), KnownSite("http://home.lan/dash", "Home", 3)]
     screen = ScreenState(app="Firefox", window="", is_browser=True, lines=())
-    # https named plain address allowed
-    assert AgentPolicy.judge(AgentStep.go_to("https://example.com/docs"), screen, "open https://example.com/docs", {"Firefox"})[0] == "allow"
-    # unnamed https address asks
-    verdict = AgentPolicy.judge(AgentStep.go_to("https://example.com/docs"), screen, "find docs", {"Firefox"})
-    assert verdict == ("confirm", "You did not name this address in your request.")
-    # public plain http refused
-    assert AgentPolicy.judge(AgentStep.go_to("http://example.com/"), screen, "open example.com", {"Firefox"})[0] == "refuse"
-    # private http allowed when named
-    assert AgentPolicy.judge(AgentStep.go_to("http://printer.local/status"), screen, "open printer.local", {"Firefox"})[0] == "allow"
-    # exact known site allowed even if not named
-    assert AgentPolicy.judge(AgentStep.go_to("https://ci.example.com/team/jobs"), screen, "work", {"Firefox"}, known)[0] == "allow"
-    # known origin plain allowed
-    assert AgentPolicy.judge(AgentStep.go_to("https://ci.example.com/other"), screen, "work", {"Firefox"}, known)[0] == "allow"
-    # query on known origin asks; with everyday off it is refused
-    q = AgentStep.go_to("https://ci.example.com/other?token=1")
-    assert AgentPolicy.judge(q, screen, "work", {"Firefox"}, known)[0] == "confirm"
-    assert AgentPolicy.decide(q, screen, "work", {"Firefox"}, known, Approvals(everyday=False, serious=True))[0] == "refuse"
-    # acting path refused with everyday off
-    act = AgentStep.go_to("https://ci.example.com/logout")
-    assert AgentPolicy.decide(act, screen, "work", {"Firefox"}, known, Approvals(everyday=False, serious=True))[0] == "refuse"
-    # only http/https and no credentials
-    assert AgentPolicy.judge(AgentStep.go_to("file:///etc/passwd"), screen, "open", set())[0] == "refuse"
-    assert AgentPolicy.judge(AgentStep.go_to("https://user:pw@example.com/"), screen, "open", set())[0] == "refuse"
+
+    def judge(url, goal):
+        return AgentPolicy.judge(AgentStep.go_to(url), screen, goal, {"Firefox"}, known)
+
+    def decide(url, goal="work"):
+        return AgentPolicy.decide(AgentStep.go_to(url), screen, goal, {"Firefox"}, known)[0]
+
+    assert judge("https://example.com/docs", "open https://example.com/docs")[0] == "allow"
+    assert judge("https://example.com/docs", "find docs") == ("confirm", "You did not name this address in your request.")
+    assert judge("http://example.com/", "open example.com")[0] == "refuse"
+    assert judge("http://printer.local/status", "open printer.local")[0] == "allow"
+    # The user's own pages, and plain addresses on the same site.
+    assert judge("https://ci.example.com/team/jobs", "work")[0] == "allow"
+    assert judge("https://ci.example.com/other", "work")[0] == "allow"
+    assert judge("https://ci.example.com/other?token=1", "work")[0] == "confirm"
+    # By default a plain address is just opened. One that could carry text away, or act, is not, and nobody is asked.
+    assert decide("https://example.com/docs") == "allow"
+    assert decide("https://ci.example.com/other?token=1") == "refuse"
+    assert decide("https://ci.example.com/logout") == "refuse"
+    for bad in ("file:///etc/passwd", "https://user:pw@example.com/", "https://[bad"):
+        assert decide(bad, "open") == "refuse"
 
 
-def test_click_type_press_rules():
+def test_off_limits_and_impossible_steps():
     granted = {"Calculator"}
-    # first action in ungranted app asks
-    assert AgentPolicy.judge(AgentStep.click(1), CALC, "click 1", set())[0] == "confirm"
-    # secure controls always refused
-    assert AgentPolicy.judge(AgentStep.click(6), CALC, "click password", granted)[0] == "refuse"
-    assert AgentPolicy.judge(AgentStep.type_into(6, "secret"), CALC, "type secret", granted)[0] == "refuse"
-    # password value never rendered
-    rendered = CALC.rendered
-    assert "(password, off limits)" in rendered
-    # unnamed control asks
-    assert AgentPolicy.judge(AgentStep.click(7), CALC, "click 7", granted) == ("confirm", "This control has no name.")
-    # risky label asks (everyday)
-    assert AgentPolicy.judge(AgentStep.click(2), CALC, "click 2", granted) == ("confirm", "This may be hard to undo.")
-    # long link opens a page
-    assert AgentPolicy.judge(AgentStep.click(8), CALC, "click 8", granted)[0] == "allow"
-    # type in text field allowed; submit ask; newline into single-line field refused
-    assert AgentPolicy.judge(AgentStep.type_into(5, "cats"), CALC, "cats", granted)[0] == "allow"
-    assert AgentPolicy.judge(AgentStep.type_into(5, "cats", submit=True), CALC, "cats", granted)[0] == "allow"
-    assert AgentPolicy.judge(AgentStep.type_into(5, "other", submit=True), CALC, "cats", granted)[0] == "confirm"
-    assert AgentPolicy.judge(AgentStep.type_into(5, "a\nb"), CALC, "a", granted)[0] == "refuse"
-    assert AgentPolicy.judge(AgentStep.type_into(1, "x"), CALC, "x", granted)[0] == "refuse"
-    assert AgentPolicy.judge(AgentStep.press(AgentKey.ENTER), CALC, "x", granted) == ("confirm", "Return may submit or send something.")
-    assert AgentPolicy.judge(AgentStep.press(AgentKey.CLOSE_TAB), CALC, "x", granted) == ("confirm", "This closes a tab.")
-    assert AgentPolicy.judge(AgentStep.press(AgentKey.TAB), CALC, "x", granted)[0] == "allow"
-    assert AgentPolicy.judge(AgentStep.wait(), CALC, "x", set())[0] == "allow"
+
+    def verdict(step, goal="x", screen=CALC, granted=granted):
+        return AgentPolicy.decide(step, screen, goal, granted)[0]
+
+    assert verdict(AgentStep.open("Terminal"), "open terminal") == "refuse"
+    assert verdict(AgentStep.click(6), "click password") == "refuse"
+    assert verdict(AgentStep.type_into(6, "secret"), "type secret") == "refuse"
+    assert "(password, off limits)" in CALC.rendered
+    assert verdict(AgentStep.type_into(5, "a\nb"), "a") == "refuse"
+    assert verdict(AgentStep.type_into(1, "x")) == "refuse"
+    assert verdict(AgentStep.click(99)) == "refuse"
+    bash = ScreenState(app="Terminal", window="", lines=CALC.lines)
+    assert verdict(AgentStep.press(AgentKey.TAB), screen=bash, granted={"Terminal"}) == "refuse"
+    # An app that is not part of the task is not shown to the model, so it cannot act in it either.
+    assert verdict(AgentStep.click(1), "do it", granted=set()) == "refuse"
+    assert verdict(AgentStep.wait(), granted=set()) == "allow"
 
 
-def test_everyday_off_and_serious_approvals():
-    everydays_off = Approvals(everyday=False, serious=True)
-    # Unknown app not named in the request is refused (model cannot act blindly).
-    verdict = AgentPolicy.decide(AgentStep.click(1), CALC, "do it", set(), approvals=everydays_off)
-    assert verdict[0] == "refuse" and "not part of this task" in verdict[1]
-    # Named/opened app is used without asking for ordinary actions.
-    assert AgentPolicy.decide(AgentStep.click(1), CALC, "open calculator and press 1", {"Calculator"}, approvals=everydays_off)[0] == "allow"
-    # Serious action not asked for still asks.
-    verdict = AgentPolicy.decide(AgentStep.click(2), CALC, "press 1", {"Calculator"}, approvals=everydays_off)
-    assert verdict[0] == "confirm" and "hard to undo" in verdict[1]
-    # Asked for in the request -> allowed.
-    assert AgentPolicy.decide(AgentStep.click(2), CALC, "delete it", {"Calculator"}, approvals=everydays_off)[0] == "allow"
-    # Spending always asks unless... buying is always a serious reason.
-    assert AgentPolicy.decide(AgentStep.click(4), CALC, "click buy now", {"Calculator"}, approvals=everydays_off)[0] == "confirm"
-    # Everyday mode asks first action in app.
-    assert AgentPolicy.decide(AgentStep.click(1), CALC, "press 1", set(), approvals=Approvals.all())[0] == "confirm"
+def test_everyday_questions_are_off_until_wanted():
+    every = Approvals.all()
+
+    def reason(step, goal="x", granted=("Calculator",), approvals=every):
+        kind, why = AgentPolicy.decide(step, CALC, goal, set(granted), approvals=approvals)
+        assert kind in ("allow", "confirm")
+        return why if kind == "confirm" else None
+
+    cases = {
+        AgentStep.click(7): "This control has no name.",
+        AgentStep.click(3): "This may be hard to undo.",
+        AgentStep.press(AgentKey.ENTER): "Return may submit or send something.",
+        AgentStep.press(AgentKey.CLOSE_TAB): "This closes a tab.",
+        AgentStep.type_into(5, "other", submit=True): "Return may send this text.",
+    }
+    for step, why in cases.items():
+        assert reason(step) == why
+        assert reason(step, "send it", approvals=Approvals()) is None
+    assert reason(AgentStep.click(1), granted=()) == "First action in Calculator."
+    # A long link is a title: it only opens a page. A search the user asked for is what they asked for.
+    assert reason(AgentStep.click(8)) is None
+    assert reason(AgentStep.type_into(5, "cats", submit=True), "look for cats") is None
 
 
-def test_type_serious_reasons_and_browser_text():
-    browser = ScreenState(
-        app="Firefox",
-        window="Example",
-        is_browser=True,
-        lines=(
-            ScreenControl(1, ControlKind.FIELD, "Search", is_search=True),
-            ScreenControl(2, ControlKind.FIELD, "Comment", value=""),
-            ScreenControl(3, ControlKind.AREA, "Message", value="hello"),
-            ScreenControl(4, ControlKind.BUTTON, "Send", is_browser_ui=False),
-        ),
-    )
-    approvals = Approvals(everyday=False, serious=True)
-    # Search field submit with goal words allowed
-    assert AgentPolicy.decide(AgentStep.type_into(1, "weather paris", True), browser, "weather in paris", {"Firefox"}, approvals=approvals)[0] == "allow"
-    verdict = AgentPolicy.decide(AgentStep.type_into(2, "buy now"), browser, "read this page", {"Firefox"}, approvals=approvals)
-    assert verdict[0] == "confirm"
-    # Return after a message draft asks unless the request wants a message sent
-    assert AgentPolicy.serious_reason(AgentStep.press(AgentKey.ENTER), browser, "read the page") is not None
-    assert AgentPolicy.serious_reason(AgentStep.press(AgentKey.ENTER), browser, "send the message") is None
+def test_paying_always_asks_and_the_rest_only_when_nobody_wanted_it():
+    def reason(control_id, goal):
+        return AgentPolicy.decide(AgentStep.click(control_id), CALC, goal, {"Calculator"})[1]
+
+    for goal in ("press 1", "click buy now", "buy it, do not ask me"):
+        assert reason(4, goal) == "This may spend money."
+    assert reason(2, "press 1") == NOT_ASKED and reason(3, "press 1") == NOT_ASKED
+    assert reason(2, "delete it") == "" and reason(3, "tell Sam I am late") == ""
+    assert reason(2, "don't delete it") == NOT_ASKED
+    assert reason(3, "tell me what is on this page") == NOT_ASKED
+    off = Approvals(everyday=False, serious=False)
+    assert AgentPolicy.decide(AgentStep.click(4), CALC, "x", {"Calculator"}, approvals=off)[0] == "allow"
+
+
+def test_what_a_request_wants():
+    for goal in ("send it", "wish her luck", "let Sam know I am late", "reply that I agree", "write to Lee", "say hi to Sam"):
+        assert AgentPolicy.wants_to_send(goal), goal
+    for goal in ("tell me the price", "open the blog post", "do not send it", "say what is next to the button", "how to say no"):
+        assert not AgentPolicy.wants_to_send(goal), goal
+
+
+PAGE = ScreenState(
+    app="Firefox",
+    window="Example",
+    is_browser=True,
+    lines=(
+        ScreenControl(1, ControlKind.FIELD, "Search products"),
+        ScreenControl(2, ControlKind.FIELD, "Your phone"),
+        ScreenControl(3, ControlKind.AREA, "Message", value="hello"),
+        ScreenControl(4, ControlKind.BUTTON, "Send"),
+        "Order AB12CD34EF56GH78",
+    ),
+)
+
+
+def test_typing_asks_only_when_something_private_or_unwanted_would_go():
+    def reason(control_id, text, goal="read this page", submit=False):
+        kind, why = AgentPolicy.decide(AgentStep.type_into(control_id, text, submit), PAGE, goal, {"Firefox"})
+        assert kind == ("confirm" if why else "allow")
+        return why
+
+    # Words the model came up with may go into a search and into one line of a form.
+    assert reason(1, "blue lamp for a desk", submit=True) == ""
+    assert reason(2, "VNS") == ""
+    # What belongs to the user and was not said may not.
+    assert "a long number" in reason(2, "0170 1234 5678")
+    assert reason(2, "0170 1234 5678", "my phone is 0170 1234 5678") == ""
+    assert "an email address" in reason(1, "sam@example.com", submit=True)
+    assert "a long code" in reason(1, "ZX98YW76VU54TS32", submit=True)
+    assert reason(1, "AB12CD34EF56GH78", submit=True) == ""  # it stands on the page already
+    assert "not from your request" in reason(3, "Some words of its own")
+    assert "Return may send" in reason(3, "Some words of its own", submit=True)
+    assert reason(3, "I am late", "tell Sam I am late", submit=True) == ""
+    long = "Dear Sam, unfortunately the train has been delayed again this morning"
+    assert reason(3, long, "tell Sam I am late", submit=True) == COMPOSED
+
+
+def test_return_asks_only_where_a_message_waits():
+    def reason(goal, focused):
+        lines = tuple(
+            replace(line, is_focused=line.id == focused) if isinstance(line, ScreenControl) else line for line in PAGE.lines
+        )
+        return AgentPolicy.serious_reason(AgentStep.press(AgentKey.ENTER), replace(PAGE, lines=lines), goal)
+
+    assert "Return may send" in reason("read the page", None)
+    assert reason("send the message", None) is None
+    assert reason("read the page", 1) is None
+    assert "Return may send" in reason("read the page", 3)
+    assert reason("read the page", 4) == NOT_ASKED
 
 
 def test_task_phase_mapping_and_approval_parse():
@@ -195,5 +239,6 @@ def test_task_phase_mapping_and_approval_parse():
     assert classify_stopped("Stopped with Esc.").kind == PhaseKind.CANCELLED
     assert classify_stopped("Stopped.").kind == PhaseKind.CANCELLED
     assert classify_stopped("The provider rejected the key.").kind == PhaseKind.FAILED
-    assert TaskPhase.preparing().source == ActivitySource.REMOTE_REQUEST
-    assert TaskPhase.preparing(1.0).source == ActivitySource.LOCAL_PROCESSING
+    # Only a provider on the internet is called remote, and only while it is asked.
+    assert TaskPhase.preparing(is_remote=True).source == ActivitySource.REMOTE_REQUEST
+    assert TaskPhase.preparing().source == TaskPhase.acting().source == ActivitySource.LOCAL_PROCESSING

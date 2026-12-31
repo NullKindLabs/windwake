@@ -211,7 +211,8 @@ class _X11Hotkey(threading.Thread):
         running = True
         while running:
             try:
-                readable, _, _ = select.select([x_fd, self._stop_read], [], [], 0.25)
+                # Sleeps until a key or `stop` comes; nothing wakes the computer meanwhile.
+                readable, _, _ = select.select([x_fd, self._stop_read], [], [], 0 if x11.XPending(display) else None)
             except (OSError, ValueError):
                 break
             if self._stop_read in readable:

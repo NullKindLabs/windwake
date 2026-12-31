@@ -13,31 +13,27 @@ import ctypes
 import os
 import queue
 import re
-import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..core.policy import (
-    apps_named,
-    is_blocked,
-    is_blocked_executable,
-    resolve_app,
-)
+from ..core.policy import is_blocked, is_blocked_executable, resolve_app
 from ..core.types import (
     AgentKey,
     AgentStep,
+    Cancel,
     ControlKind,
     Problem,
     ScreenControl,
     ScreenLine,
     ScreenState,
+    Uncertain,
     validate_url_text,
 )
 from ..core.intake import WebSearch
-from .base import Capability, DesktopAdapter
+from .base import Capability, DesktopAdapter, check_quick_key
 
 
 class PermissionProblem(Problem):
@@ -377,6 +373,11 @@ def _point_owner_pid(x: int, y: int) -> int:
     return _window_pid(int(root or hwnd))
 
 
+def _plain(value: Any) -> str:
+    """The text of a field with the line ends that Python uses."""
+    return str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 # --- UIA executor ------------------------------------------------------------
 
 
@@ -418,7 +419,8 @@ class _UiaExecutor:
             except BaseException as exc:  # propagate to the caller thread
                 reply.put((False, exc))
 
-    def submit(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0, **kwargs: Any) -> Any:
+    def submit(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0, acts: bool = False) -> Any:
+        """Runs `fn` over there. `acts` says that it does something: then a failure leaves open whether it happened."""
         if self._thread is None or not self._thread.is_alive():
             self._ready.clear()
             self._ensure_thread()
@@ -429,16 +431,17 @@ class _UiaExecutor:
                 + (self._import_error or "uiautomation could not start")
             )
         reply: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
-        self._queue.put((fn, args, kwargs, reply))
+        self._queue.put((fn, args, {}, reply))
+        kind = Uncertain if acts else Problem
         try:
             ok, value = reply.get(timeout=timeout)
         except queue.Empty as exc:
-            raise Problem("UI Automation took too long to respond.") from exc
-        if not ok:
-            if isinstance(value, Problem):
-                raise value
-            raise Problem(f"UI Automation failed: {value}")
-        return value
+            raise kind("UI Automation took too long to respond.") from exc
+        if ok:
+            return value
+        if isinstance(value, Problem):
+            raise value
+        raise kind(f"UI Automation failed ({type(value).__name__}).")
 
 
 # --- Adapter -----------------------------------------------------------------
@@ -453,10 +456,10 @@ class WindowsDesktopAdapter(DesktopAdapter):
         self._last_screen: Optional[ScreenState] = None
         self._target_hwnd: Optional[int] = None
         self._preferred_hwnd: Optional[int] = None
-        self._launches: list[tuple[str, float, set[int]]] = []
+        self._launch: tuple[str, frozenset[int]] = ("", frozenset())  # the app started last, and the windows before
+        self._cancel = Cancel()
         self._executor = _UiaExecutor()
         self._lock = threading.RLock()
-        self.on_status: Optional[Callable[[str], None]] = None
 
     @property
     def platform_key(self) -> str:
@@ -466,14 +469,6 @@ class WindowsDesktopAdapter(DesktopAdapter):
     def display_name(self) -> str:
         return "Windows 11"
 
-    def _status(self, text: str) -> None:
-        if self.on_status is not None:
-            try:
-                self.on_status(text)
-            except Exception:
-                pass
-
-    # App catalog ------------------------------------------------------------
     def _start_menu_dirs(self) -> list[Path]:
         dirs: list[Path] = []
         appdata = os.environ.get("APPDATA")
@@ -637,6 +632,14 @@ class WindowsDesktopAdapter(DesktopAdapter):
         return result
 
     # Window selection -------------------------------------------------------
+    def begin(self, cancel: Cancel) -> None:
+        self._cancel = cancel
+        self._preferred_hwnd = None
+        self._launch = ("", frozenset())
+
+    def note_front(self) -> None:
+        return  # Windows can tell the order of the windows at any time
+
     def _eligible_windows(self) -> list[WindowInfo]:
         return [w for w in list_top_windows() if w.pid != self._own_pid]
 
@@ -655,15 +658,6 @@ class WindowsDesktopAdapter(DesktopAdapter):
                     return window
         return windows[0]
 
-    def front_app_name(self) -> Optional[str]:
-        if os.name != "nt":
-            return None
-        try:
-            window = self._select_window()
-        except Exception:
-            return None
-        return window.name if window else None
-
     # Observation (runs on the UIA executor thread) -------------------------
     def _observe_uia(self, auto: Any) -> ScreenState:
         window = self._select_window()
@@ -676,9 +670,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
             self._elements = {}
             self._last_screen = None
             self._target_hwnd = None
-            self._status(f"Blocked: {window.name} is off limits")
             return ScreenState(app=window.name, window="", lines=())
-        self._status(f"Reading {window.name} page text and controls" if window.is_browser else f"Reading {window.name} controls")
         try:
             root = auto.ControlFromHandle(window.hwnd)
         except Exception:
@@ -1034,7 +1026,6 @@ class WindowsDesktopAdapter(DesktopAdapter):
         self._target_hwnd = window.hwnd
         if self._preferred_hwnd is None and self._select_window_foreground() != window.hwnd:
             self._preferred_hwnd = window.hwnd
-        self._status("")
         return state_screen
 
     def _select_window_foreground(self) -> int:
@@ -1127,11 +1118,14 @@ class WindowsDesktopAdapter(DesktopAdapter):
         ):
             try:
                 pattern = control.GetPattern(pattern_id)
-                if pattern is not None:
-                    getattr(pattern, method)()
-                    return True
             except Exception:
                 continue
+            if pattern is not None:
+                try:
+                    getattr(pattern, method)(waitTime=0)
+                except Exception as exc:  # it may have been pressed all the same, so not in another way as well
+                    raise Uncertain("The app did not say whether the control was pressed.") from exc
+                return True
         return False
 
     def _set_focus(self, auto: Any, control: Any) -> bool:
@@ -1162,14 +1156,13 @@ class WindowsDesktopAdapter(DesktopAdapter):
             raise Problem("That control cannot be clicked.")
         if _point_owner_pid(x, y) != window.pid:
             raise Problem("Another window covers that control.")
-        auto.Click(x, y)
+        auto.Click(x, y, waitTime=0)
 
-    def _send_enter(self, auto: Any) -> None:
-        auto.SendKeys("{Enter}")
+    @staticmethod
+    def _send(auto: Any, chord: str) -> None:
+        auto.SendKeys(chord, waitTime=0)
 
-    def _send_chord(self, auto: Any, chord: str) -> None:
-        auto.SendKeys(chord)
-
+    # In the notation of the uiautomation package: a key in braces is held for the one after it.
     _CHORDS = {
         AgentKey.ENTER: "{Enter}",
         AgentKey.ESCAPE: "{Esc}",
@@ -1178,24 +1171,47 @@ class WindowsDesktopAdapter(DesktopAdapter):
         AgentKey.DOWN: "{Down}",
         AgentKey.LEFT: "{Left}",
         AgentKey.RIGHT: "{Right}",
-        AgentKey.NEW_TAB: "^t",
-        AgentKey.CLOSE_TAB: "^w",
-        AgentKey.FIND: "^f",
-        AgentKey.RELOAD: "^r",
-        AgentKey.BACK: "%{Left}",
-        AgentKey.ADDRESS: "^l",
-        AgentKey.NEW: "^n",
+        AgentKey.PAGE_UP: "{PageUp}",
+        AgentKey.PAGE_DOWN: "{PageDown}",
+        AgentKey.HOME: "{Home}",
+        AgentKey.END: "{End}",
+        AgentKey.TOP: "{Ctrl}{Home}",
+        AgentKey.BOTTOM: "{Ctrl}{End}",
+        AgentKey.NEW_TAB: "{Ctrl}t",
+        AgentKey.CLOSE_TAB: "{Ctrl}w",
+        AgentKey.REOPEN_TAB: "{Ctrl}{Shift}t",
+        AgentKey.NEXT_TAB: "{Ctrl}{Tab}",
+        AgentKey.PREVIOUS_TAB: "{Ctrl}{Shift}{Tab}",
+        AgentKey.FIND: "{Ctrl}f",
+        AgentKey.RELOAD: "{Ctrl}r",
+        AgentKey.BACK: "{Alt}{Left}",
+        AgentKey.FORWARD: "{Alt}{Right}",
+        AgentKey.ADDRESS: "{Ctrl}l",
+        AgentKey.NEW: "{Ctrl}n",
+        AgentKey.COPY: "{Ctrl}c",
+        AgentKey.PASTE: "{Ctrl}v",
+        AgentKey.CUT: "{Ctrl}x",
+        AgentKey.UNDO: "{Ctrl}z",
+        AgentKey.REDO: "{Ctrl}y",
+        AgentKey.SELECT_ALL: "{Ctrl}a",
+        AgentKey.SAVE: "{Ctrl}s",
+        AgentKey.ZOOM_IN: "{Ctrl}=",
+        AgentKey.ZOOM_OUT: "{Ctrl}-",
+        AgentKey.ACTUAL_SIZE: "{Ctrl}0",
+        AgentKey.VOLUME_UP: "{Volume_Up}",
+        AgentKey.VOLUME_DOWN: "{Volume_Down}",
+        AgentKey.NEXT_TRACK: "{Media_Next_Track}",
+        AgentKey.PREVIOUS_TRACK: "{Media_Prev_Track}",
     }
 
-    def _type_text_via_keys(self, text: str) -> None:
-        import uiautomation as auto  # type: ignore
-
+    def _type_text_via_keys(self, auto: Any, text: str) -> None:
         for char in text:
+            if self._cancel.is_set():
+                raise Problem("Stopped.")
             if char == "\n":
-                auto.SendKeys("{Enter}")
+                self._send(auto, "{Shift}{Enter}")  # a new line; Enter alone would send a message
             else:
                 auto.SendUnicodeChar(char, True)
-            time.sleep(0.004)
 
     def _perform_ui(self, auto: Any, step: AgentStep, screen: ScreenState) -> None:
         window = self._active_window_info(self._target_hwnd) if self._target_hwnd else None
@@ -1208,12 +1224,10 @@ class WindowsDesktopAdapter(DesktopAdapter):
             window, ref, _control = self._resolve_target(auto, step.control_id, screen)
             control = ref.control
             if self._click_control(auto, control):
-                time.sleep(0.12)
                 return
             if not _activate_window(window.hwnd):
                 raise Problem(f"{window.name} could not be brought to the front.")
             self._click_via_pointer(auto, window, control)
-            time.sleep(0.12)
             return
 
         if step.kind == "type":
@@ -1224,7 +1238,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
             try:
                 value_pattern = uia_control.GetPattern(auto.PatternId.ValuePattern)
                 if value_pattern is not None:
-                    existing = str(value_pattern.Value or "")
+                    existing = _plain(value_pattern.Value)
             except Exception:
                 value_pattern = None
                 existing = ""
@@ -1240,14 +1254,14 @@ class WindowsDesktopAdapter(DesktopAdapter):
             if value_pattern is not None and not (control.kind == ControlKind.FIELD and existing == text):
                 try:
                     if not value_pattern.IsReadOnly:
-                        value_pattern.SetValue(new_text)
+                        value_pattern.SetValue(new_text, waitTime=0)
                         set_ok = True
                 except Exception:
                     set_ok = False
             if set_ok:
                 # Verify by reading back when the pattern allows it.
                 try:
-                    current = str(value_pattern.Value or "")
+                    current = _plain(value_pattern.Value)
                     if current != new_text:
                         set_ok = False
                 except Exception:
@@ -1263,13 +1277,12 @@ class WindowsDesktopAdapter(DesktopAdapter):
                         self._click_via_pointer(auto, window, uia_control)
                     if not self._set_focus(auto, uia_control):
                         raise Problem("The field did not take focus.")
-                if existing:
-                    auto.SendKeys("^a")
-                self._type_text_via_keys(new_text)
+                self._send(auto, "{Ctrl}a")  # also when SetValue got half of it in
+                self._type_text_via_keys(auto, new_text)
                 if value_pattern is not None:
                     time.sleep(0.05)
                     try:
-                        current = str(value_pattern.Value or "")
+                        current = _plain(value_pattern.Value)
                     except Exception:
                         current = new_text
                     if current != new_text:
@@ -1284,8 +1297,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
                         self._click_via_pointer(auto, window, uia_control)
                     if not self._set_focus(auto, uia_control):
                         raise Problem("The field did not take focus.")
-                self._send_enter(auto)
-            time.sleep(0.08)
+                self._send(auto, "{Enter}")
             return
 
         if step.kind == "press":
@@ -1294,8 +1306,7 @@ class WindowsDesktopAdapter(DesktopAdapter):
                 raise Problem("That key is not available.")
             if not _activate_window(window.hwnd):
                 raise Problem(f"{window.name} could not be brought to the front.")
-            self._send_chord(auto, self._CHORDS[key])
-            time.sleep(0.06)
+            self._send(auto, self._CHORDS[key])
             return
 
         if step.kind == "scroll":
@@ -1317,96 +1328,91 @@ class WindowsDesktopAdapter(DesktopAdapter):
             auto.SetCursorPos(point[0], point[1])
             time.sleep(0.04)
             if direction == "up":
-                auto.WheelUp(wheelTimes=6, interval=0.03)
+                auto.WheelUp(wheelTimes=6, interval=0.03, waitTime=0)
             else:
-                auto.WheelDown(wheelTimes=6, interval=0.03)
-            time.sleep(0.06)
+                auto.WheelDown(wheelTimes=6, interval=0.03, waitTime=0)
             return
         raise Problem("That step cannot be performed.")
 
     # App launching / URLs ---------------------------------------------------
-    def launch_app(self, name: str) -> None:
+    @staticmethod
+    def _shell_open(target: str, args: Optional[str], directory: Optional[str], problem: str) -> None:
+        try:
+            result = int(ctypes.windll.shell32.ShellExecuteW(None, "open", target, args, directory, 1))
+        except Exception as exc:
+            raise Problem(problem) from exc
+        if result <= 32:
+            raise Problem(problem)
+
+    @staticmethod
+    def _program(entry: WindowsApp) -> str:
+        """The file name of its program, when that says which app a window belongs to."""
+        target = os.path.basename(entry.target).lower()
+        return (entry.exe or (target if target.endswith(".exe") else "")).lower() if not entry.args else ""
+
+    def _find_window(self, entry: WindowsApp) -> Optional[WindowInfo]:
+        program, name = self._program(entry), entry.name.strip().lower()
+        for window in self._eligible_windows():
+            if program and os.path.basename(window.exe).lower() == program or window.name.strip().lower() == name:
+                return window
+        return None
+
+    def _open_app(self, name: str) -> None:
+        """Starts the app, unless a window of it is there already: `bring_to_front` then switches to it."""
         entry = self._entry(name)
         if entry is None:
             raise Problem(f"No installed app is called “{name}”.")
         if is_blocked(entry.name) or (entry.exe and is_blocked_executable(entry.exe)):
             raise Problem(f"{entry.name} is off limits to the agent.")
-        before = {w.hwnd for w in list_top_windows()} if os.name == "nt" else set()
-        try:
-            result = ctypes.windll.shell32.ShellExecuteW(None, "open", entry.target, entry.args or None, entry.working_dir or None, 1)
-        except Exception as exc:
-            raise Problem(f"Could not open {entry.name}: {exc}") from exc
-        if int(result) <= 32:
-            raise Problem(f"{entry.name} did not open (ShellExecute error {int(result)}).")
-        self._launches.append((entry.name, time.monotonic(), before))
-        self._status(f"Opening {entry.name}")
+        self._launch = ("", frozenset())
+        if self._find_window(entry) is not None:
+            return
+        before = frozenset(window.hwnd for window in list_top_windows())
+        self._shell_open(entry.target, entry.args or None, entry.working_dir or None, f"{entry.name} did not open.")
+        self._launch = (entry.name, before)
 
-    def open_url(self, url: str) -> None:
-        valid = validate_url_text(url)
-        try:
-            result = ctypes.windll.shell32.ShellExecuteW(None, "open", valid, None, None, 1)
-        except Exception as exc:
-            raise Problem(f"Could not open the web address: {exc}") from exc
-        if int(result) <= 32:
-            raise Problem("Could not open the web address in the default browser.")
-        self._preferred_hwnd = None
-        self._status("Opening the web address")
+    def bring_to_front(self, app: str) -> bool:
+        entry = self._entry(app)
+        window = self._find_window(entry) if entry is not None else None
+        if window is None and entry is not None and self._launch[0] == entry.name:
+            # A packaged app may run under another name; the one new window is then the app.
+            new = [window for window in self._eligible_windows() if window.hwnd not in self._launch[1]]
+            window = new[0] if len(new) == 1 else None
+        if window is None:
+            return False
+        self._preferred_hwnd = window.hwnd
+        _activate_window(window.hwnd)
+        return True
 
-    def _wait_for_launched(self, name: str, timeout: float = 5.0) -> Optional[WindowInfo]:
-        entry = self._entry(name)
-        record = next((r for r in reversed(self._launches) if r[0] == name), None)
-        before = record[2] if record else set()
-        exe_hint = entry.exe.lower() if entry and entry.exe else ""
-        target_base = os.path.basename(entry.target).lower() if entry and entry.target else ""
-        if not exe_hint and target_base.endswith(".exe"):
-            exe_hint = target_base
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            windows = [w for w in list_top_windows() if w.pid != self._own_pid]
-            new_windows: list[WindowInfo] = []
-            for window in windows:
-                base = os.path.basename(window.exe).lower()
-                if exe_hint and base == exe_hint:
-                    return window
-                if window.hwnd not in before:
-                    new_windows.append(window)
-                if window.name.strip().lower() == name.strip().lower() and (window.hwnd in before or not exe_hint):
-                    return window
-            # Packaged apps may expose a different process name; one new window is the launched app.
-            if len(new_windows) == 1 and time.monotonic() + 0.35 < deadline:
-                return new_windows[0]
-            time.sleep(0.12)
-        return None
+    # Engine actions ---------------------------------------------------------
+    def quick(self, step: AgentStep) -> None:
+        self._executor.submit(self._quick_ui, step, acts=True)
 
-    # Engine perform ---------------------------------------------------------
+    def _quick_ui(self, auto: Any, step: AgentStep) -> None:
+        if step.key is None or not step.key.is_media:
+            window = self._select_window()
+            if window is None:
+                raise Problem("No app window is open.")
+            if window.blocked:
+                raise Problem(f"{window.name} is off limits to the agent.")
+            check_quick_key(step.key, window.name, window.is_browser)
+            if not _activate_window(window.hwnd):
+                raise Problem(f"{window.name} could not be brought to the front.")
+        self._send(auto, self._CHORDS[step.key])
+
     def perform(self, step: AgentStep, screen: ScreenState) -> None:
         if step.kind == "open":
-            name = step.app or ""
-            self.launch_app(name)
-            window = self._wait_for_launched(name)
-            if window is None:
-                raise Problem(f"{name} did not open.")
-            self._preferred_hwnd = window.hwnd
-            _activate_window(window.hwnd)
-            return
-        if step.kind == "search":
-            self.open_url(WebSearch.url_for(step.text or ""))
-            return
-        if step.kind == "url":
-            valid = validate_url_text(step.url or "")
-            self.open_url(valid)
-            return
-        if step.kind == "wait":
-            time.sleep(1.0)
-            return
-        if step.kind in ("answer", "ask"):
-            return
-        if step.kind in ("click", "type", "press", "scroll"):
-            self._executor.submit(self._perform_ui, step, screen)
-            return
-        raise Problem("That step cannot be performed.")
+            self._open_app(step.app or "")
+        elif step.kind in ("search", "url"):
+            url = validate_url_text(WebSearch.url_for(step.text or "") if step.kind == "search" else step.url or "")
+            self._shell_open(url, None, None, "The web address could not be opened in a browser.")
+            self._preferred_hwnd = None
+        elif step.kind in ("click", "type", "press", "scroll"):
+            self._executor.submit(self._perform_ui, step, screen, acts=True)
+        else:
+            raise Problem("That step cannot be performed.")
 
-    # Capabilities -----------------------------------------------------------
+    # Capabilities ------------------------------------------------------------
     def _probe_uia(self, auto: Any) -> tuple[bool, str]:
         try:
             root = auto.GetRootControl()

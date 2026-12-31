@@ -17,7 +17,6 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
-from .theme import qcolor
 
 SKY_TOP = "#E5FAFF"
 SKY_MID = "#94D9FF"

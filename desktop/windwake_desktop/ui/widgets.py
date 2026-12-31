@@ -5,11 +5,10 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
-    QFont,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -24,12 +23,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
-    QVBoxLayout,
     QWidget,
 )
 
 from ..core.task_phase import PhaseKind, TaskPhase
-from .icons import paint_glyph, paint_windwake, windwake_pixmap
+from .icons import paint_glyph, paint_windwake
 from .theme import qcolor, theme
 
 

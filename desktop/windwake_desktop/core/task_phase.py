@@ -127,24 +127,10 @@ class PhaseKind(str, Enum):
     FAILED = "failed"
 
 
-_CANCEL_MARKERS = (
-    "stopped with esc",
-    "stopped by voice",
-    "stopped.",
-    "stopped by user",
-    "cancelled",
-    "canceled",
-    "replaced by a new task",
-    "test does not answer",
-    "stopped by pause",  # not used to stop, kept explicit for clarity
-)
-
-
 def classify_stopped(reason: str) -> "TaskPhase":
-    lower = reason.strip().lower()
-    if not lower or any(lower.startswith(marker) or lower == marker for marker in _CANCEL_MARKERS):
-        return TaskPhase.cancelled(reason or "Stopped.")
-    return TaskPhase.failed(reason)
+    """The user stopped it, or it went wrong."""
+    is_wanted = reason.strip().lower() in ("", "stopped.", "stopped with esc.", "stopped by voice.")
+    return TaskPhase.cancelled(reason or "Stopped.") if is_wanted else TaskPhase.failed(reason)
 
 
 @dataclass(frozen=True)
@@ -153,7 +139,7 @@ class TaskPhase:
     detail: Optional[str] = None
     target: Optional[str] = None
     approval: Optional[ApprovalDetails] = None
-    grace: Optional[float] = None
+    is_remote: bool = False
 
     # Constructors -----------------------------------------------------------
     @classmethod
@@ -173,8 +159,9 @@ class TaskPhase:
         return cls(PhaseKind.TRANSCRIBING)
 
     @classmethod
-    def preparing(cls, grace: Optional[float] = None) -> "TaskPhase":
-        return cls(PhaseKind.PREPARING, grace=grace)
+    def preparing(cls, is_remote: bool = False) -> "TaskPhase":
+        """`is_remote`: a provider on the internet is asked, and not a model on this computer."""
+        return cls(PhaseKind.PREPARING, is_remote=is_remote)
 
     @classmethod
     def acting(cls, target: Optional[str] = None, detail: Optional[str] = None) -> "TaskPhase":
@@ -239,34 +226,15 @@ class TaskPhase:
             return ActivitySource.IDLE
         if self.kind == PhaseKind.LISTENING:
             return ActivitySource.MICROPHONE_LIVE
-        if self.kind == PhaseKind.TRANSCRIBING:
-            return ActivitySource.LOCAL_PROCESSING
-        if self.kind == PhaseKind.PREPARING:
-            return ActivitySource.LOCAL_PROCESSING if self.grace else ActivitySource.REMOTE_REQUEST
-        if self.kind == PhaseKind.ACTING:
-            return ActivitySource.REMOTE_REQUEST
+        if self.kind in (PhaseKind.TRANSCRIBING, PhaseKind.PREPARING, PhaseKind.ACTING):
+            return ActivitySource.REMOTE_REQUEST if self.is_remote else ActivitySource.LOCAL_PROCESSING
         if self.kind in (PhaseKind.NEEDS_APPROVAL, PhaseKind.NEEDS_INPUT):
             return ActivitySource.WAITING_FOR_USER
         return ActivitySource.IDLE
 
     @property
-    def is_active(self) -> bool:
-        return self.kind in (
-            PhaseKind.LISTENING,
-            PhaseKind.TRANSCRIBING,
-            PhaseKind.PREPARING,
-            PhaseKind.ACTING,
-            PhaseKind.NEEDS_APPROVAL,
-            PhaseKind.NEEDS_INPUT,
-        )
-
-    @property
     def shows_progress_line(self) -> bool:
         return self.kind in (PhaseKind.TRANSCRIBING, PhaseKind.PREPARING, PhaseKind.ACTING)
-
-    @property
-    def is_mic_live(self) -> bool:
-        return self.kind == PhaseKind.LISTENING
 
     @property
     def tint(self) -> str:

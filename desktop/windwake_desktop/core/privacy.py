@@ -7,7 +7,7 @@ logs or snapshots. Mirrors `SecretRedactor` from the macOS core.
 from __future__ import annotations
 
 import re
-from typing import Iterable, Optional
+from typing import Iterable
 
 _PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*"),

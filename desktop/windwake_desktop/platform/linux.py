@@ -17,20 +17,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..core.policy import apps_named, is_blocked, is_blocked_executable, resolve_app
+from ..core.policy import is_blocked, is_blocked_executable
 from ..core.speech import sanitized_subprocess_env
 from ..core.types import (
     AgentKey,
     AgentStep,
+    Cancel,
     ControlKind,
     Problem,
     ScreenControl,
     ScreenState,
+    Uncertain,
     validate_url_text,
 )
 from ..core.intake import WebSearch
 from .apps_linux import LinuxApp, LinuxAppCatalog, history_candidates
-from .base import Capability, DesktopAdapter
+from .base import Capability, DesktopAdapter, check_quick_key
 from .linux_portals import PortalClient, PortalError
 from .linux_x11 import X11Input
 
@@ -123,10 +125,8 @@ class _ElementRef:
 
 @dataclass
 class _LaunchRecord:
-    pid: Optional[int]
+    process: subprocess.Popen
     name: str
-    entry: Optional[LinuxApp]
-    time: float
     before_pids: frozenset[int] = frozenset()
 
 
@@ -167,9 +167,9 @@ class LinuxDesktopAdapter(DesktopAdapter):
         self._last_screen: Optional[ScreenState] = None
         self._target_pid: Optional[int] = None
         self._preferred_pid: Optional[int] = None
-        self._launches: list[_LaunchRecord] = []
+        self._noted_pid: Optional[int] = None  # the app in front when the bar opened
+        self._launch: Optional[_LaunchRecord] = None
         self._lock = threading.RLock()
-        self.on_status: Optional[Callable[[str], None]] = None
         self._atspi_failed_reason: Optional[str] = None
 
     # Basic info -------------------------------------------------------------
@@ -197,13 +197,6 @@ class LinuxDesktopAdapter(DesktopAdapter):
             return "X11 XTest (XWayland fallback)"
         return "Unavailable"
 
-    def _status(self, text: str) -> None:
-        if self.on_status is not None:
-            try:
-                self.on_status(text)
-            except Exception:
-                pass
-
     def _portal_safe(self) -> Optional[PortalClient]:
         if self._portal_initialized:
             return self._portals
@@ -230,12 +223,25 @@ class LinuxDesktopAdapter(DesktopAdapter):
     def history_candidates(self) -> list[tuple[Path, str]]:
         return history_candidates()
 
-    def front_app_name(self) -> Optional[str]:
-        try:
-            candidate = self._select_target()
-        except Exception:
-            return None
-        return candidate["name"] if candidate else None
+    def begin(self, cancel: Cancel) -> None:
+        self._preferred_pid, self._noted_pid = self._noted_pid, None
+        self._launch = None
+        if session_type() == "x11" and self._x11.available:
+            self._preferred_pid = self._x11.top_window_pid(self._own_pid)
+
+    def note_front(self) -> None:
+        """Only Wayland needs this: X11 can tell the order of the windows at any time."""
+        if session_type() == "x11" or Atspi is None:
+            return
+
+        def look() -> None:
+            active = next((item for item in _safe_call(self._candidates, []) if item["active"]), None)
+            if active is not None:
+                self._noted_pid = active["pid"]
+
+        looking = threading.Thread(target=look, name="windwake-front", daemon=True)
+        looking.start()
+        looking.join(0.15)
 
     # AT-SPI helpers ---------------------------------------------------------
     def _atspi_ready(self) -> bool:
@@ -706,13 +712,11 @@ class LinuxDesktopAdapter(DesktopAdapter):
             raise PermissionProblem(
                 "Accessibility (AT-SPI) is not available. Install python3-gi and gir1.2-atspi-2.0, and enable screen-reader accessibility."
             )
-        self._status("Looking for the front window")
         item = self._select_target()
         if item is None:
             self._elements = {}
             self._last_screen = None
             self._target_pid = None
-            self._status("")
             return ScreenState(
                 app="Desktop",
                 window="",
@@ -722,19 +726,14 @@ class LinuxDesktopAdapter(DesktopAdapter):
             self._elements = {}
             self._last_screen = None
             self._target_pid = None
-            self._status(f"Blocked: {item['name']} is off limits")
             return ScreenState(app=item["name"], window="", lines=())
         browser = item["name"].strip().lower() in BROWSER_NAMES
-        self._status(f"Reading {item['name']} page text and controls" if browser else f"Reading {item['name']} controls")
         state, elements = self._read_window(item)
         self._elements = elements
         self._last_screen = state
         self._target_pid = item["pid"]
-        if not any(c["pid"] == item["pid"] and c["active"] for c in self._candidates()):
-            # Keep the chosen pid only while it is still the preferred target.
-            if self._preferred_pid is None:
-                self._preferred_pid = item["pid"]
-        self._status("")
+        if not item["active"] and self._preferred_pid is None:
+            self._preferred_pid = item["pid"]
         return state
 
     # Target verification ----------------------------------------------------
@@ -793,9 +792,6 @@ class LinuxDesktopAdapter(DesktopAdapter):
         return None
 
     # Window activation and input -------------------------------------------
-    def _acknowledge_preferred(self, pid: int) -> None:
-        self._preferred_pid = pid
-
     def _ensure_active(self, pid: int, frame: Any) -> bool:
         if self._frame_active(frame):
             return True
@@ -850,9 +846,11 @@ class LinuxDesktopAdapter(DesktopAdapter):
                     break
             if chosen is None:
                 chosen = 0
-            result = _safe_call(lambda: acc.do_action(chosen))
-            if result:
-                return
+            try:
+                if acc.do_action(chosen):
+                    return
+            except Exception as exc:  # it may have been pressed all the same, so not once more with the pointer
+                raise Uncertain("The app did not say whether the control was pressed.") from exc
         # Pointer fallback only for real X11/XWayland windows where XTest can reach them and
         # we can prove focus moved to the target (never a blind Wayland click).
         if session_type() != "wayland" and self._x11.available:
@@ -936,112 +934,10 @@ class LinuxDesktopAdapter(DesktopAdapter):
         raise PermissionProblem("Scrolling is not available on this desktop session.")
 
     # App launching / URLs ---------------------------------------------------
-    def launch_app(self, name: str) -> None:
-        resolved = self._catalog.resolve(name)
-        if not resolved:
-            raise Problem(f"No installed app is called “{name}”.")
-        entry = self._catalog.get(resolved)
-        if entry is None:
-            raise Problem(f"{resolved} is unavailable.")
-        if is_blocked(resolved) or is_blocked_executable(entry.argv[0]):
-            raise Problem(f"{resolved} is off limits to the agent.")
-        before_pids = {self._app_pid(a) for a in _safe_call(self._desktop_apps, []) or []}
+    @staticmethod
+    def _spawn(argv: list[str], problem: str) -> subprocess.Popen:
         try:
-            proc = subprocess.Popen(
-                list(entry.argv),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                start_new_session=True,
-                env=sanitized_subprocess_env(),
-            )
-        except OSError as exc:
-            raise Problem(f"Could not open {resolved}: {exc}") from exc
-        record = _LaunchRecord(
-            pid=proc.pid,
-            name=resolved,
-            entry=entry,
-            time=time.monotonic(),
-            before_pids=frozenset(pid for pid in before_pids if pid is not None),
-        )
-        self._launches.append(record)
-        # Catch desktop files that exit immediately with an error.
-        time.sleep(0.12)
-        code = proc.poll()
-        if code not in (None, 0):
-            existing = self._find_app_for_entry(entry, resolved, before_pids, proc.pid)
-            if not existing:
-                raise Problem(f"{resolved} did not open.")
-        self._status(f"Opening {resolved}")
-
-    def _matches_entry(self, item: dict, entry: Optional[LinuxApp], name: str, launched_pid: Optional[int]) -> bool:
-        if launched_pid is not None and item["pid"] == launched_pid:
-            return True
-        app_name = item["name"].strip().lower()
-        target = name.strip().lower()
-        if app_name == target or app_name in target or target in app_name and len(target) >= 4:
-            return True
-        if entry is not None:
-            candidates = {entry.desktop_id.lower(), entry.desktop_id.lower().rsplit(".", 1)[-1]}
-            if entry.startup_wm_class:
-                candidates.add(entry.startup_wm_class.lower())
-            if entry.argv:
-                candidates.add(Path(entry.argv[0]).name.lower())
-                candidates.add(Path(entry.argv[0]).stem.lower())
-            if app_name in candidates:
-                return True
-            proc = self._proc_name(item["pid"]).lower()
-            exe = Path(self._proc_exe(item["pid"]) or "").name.lower()
-            if proc and proc in candidates:
-                return True
-            if exe and exe in candidates:
-                return True
-        return False
-
-    def _find_app_for_entry(
-        self, entry: Optional[LinuxApp], name: str, before_pids: set, launched_pid: Optional[int]
-    ) -> Optional[dict]:
-        candidates = _safe_call(self._candidates, []) or []
-        for item in candidates:
-            if self._matches_entry(item, entry, name, launched_pid):
-                return item
-        for item in candidates:
-            if item["pid"] not in before_pids and item["pid"] != self._own_pid:
-                # A newly created application window is the best remaining signal.
-                if entry is None:
-                    return item
-        return None
-
-    def _wait_for_launched_app(self, name: str, timeout: float = 5.0) -> Optional[dict]:
-        resolved = self._catalog.resolve(name) or name
-        entry = self._catalog.get(resolved)
-        record = next((r for r in reversed(self._launches) if r.name == resolved), None)
-        before_pids: set = set(record.before_pids) if record is not None else set()
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            item = self._find_app_for_entry(entry, resolved, before_pids, record.pid if record else None)
-            if item is not None:
-                return item
-            time.sleep(0.12)
-        return None
-
-    def _foreground_for(self, name: str) -> Optional[dict]:
-        item = self._wait_for_launched_app(name)
-        if item is not None:
-            self._preferred_pid = item["pid"]
-            frame = item["frames"][0]
-            self._ensure_active(item["pid"], frame)
-        return item
-
-    def open_url(self, url: str) -> None:
-        valid = validate_url_text(url)
-        launcher = shutil_which("xdg-open") or shutil_which("gio")
-        if not launcher:
-            raise Problem("No browser launcher (xdg-open) is available.")
-        argv = [launcher, valid] if Path(launcher).name == "xdg-open" else [launcher, "open", valid]
-        try:
-            proc = subprocess.Popen(
+            return subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -1051,75 +947,129 @@ class LinuxDesktopAdapter(DesktopAdapter):
                 env=sanitized_subprocess_env(),
             )
         except OSError as exc:
-            raise Problem(f"Could not open the web address: {exc}") from exc
+            raise Problem(problem) from exc
+
+    def _open_app(self, name: str) -> None:
+        """Starts the app, unless a window of it is there already: `bring_to_front` then switches to it."""
+        resolved = self._catalog.resolve(name)
+        entry = self._catalog.get(resolved) if resolved else None
+        if not resolved or entry is None:
+            raise Problem(f"No installed app is called “{name}”.")
+        if is_blocked(resolved) or is_blocked_executable(entry.argv[0]):
+            raise Problem(f"{resolved} is off limits to the agent.")
+        self._launch = None
+        items = _safe_call(self._candidates, []) or []
+        if any(self._is_entry(item, entry, resolved) for item in items):
+            return
+        before = frozenset(item["pid"] for item in items)
+        self._launch = _LaunchRecord(self._spawn(list(entry.argv), f"{resolved} did not open."), resolved, before)
+
+    def _is_entry(self, item: dict, entry: Optional[LinuxApp], name: str) -> bool:
+        """The window belongs to exactly this app."""
+        app_name = item["name"].strip().lower()
+        if app_name == name.strip().lower():
+            return True
+        if entry is None:
+            return False
+        names = {entry.desktop_id.lower(), entry.desktop_id.lower().rsplit(".", 1)[-1]}
+        if entry.startup_wm_class:
+            names.add(entry.startup_wm_class.lower())
+        if entry.argv:
+            names |= {Path(entry.argv[0]).name.lower(), Path(entry.argv[0]).stem.lower()}
+        program = Path(self._proc_exe(item["pid"]) or "").name.lower()
+        return bool({app_name, self._proc_name(item["pid"]).lower(), program} & (names - {""}))
+
+    def bring_to_front(self, app: str) -> bool:
+        resolved = self._catalog.resolve(app) or app
+        entry = self._catalog.get(resolved)
+        launch = self._launch if self._launch is not None and self._launch.name == resolved else None
+        items = self._candidates()
+        item = next((item for item in items if self._is_entry(item, entry, resolved)), None)
+        if item is None and launch is not None:  # its window may have a name of its own
+            new = [item for item in items if item["pid"] not in launch.before_pids]
+            item = next((item for item in new if item["pid"] == launch.process.pid), None)
+            if item is None and len(new) == 1 and launch.process.poll() is not None:
+                item = new[0]
+        if item is None:
+            if launch is not None and launch.process.poll() not in (None, 0):
+                raise Problem(f"{resolved} did not open.")
+            return False
+        self._preferred_pid = item["pid"]
+        self._ensure_active(item["pid"], item["frames"][0])
+        return True
+
+    def _open_url(self, url: str) -> None:
+        valid = validate_url_text(url)
+        launcher = shutil_which("xdg-open") or shutil_which("gio")
+        if not launcher:
+            raise Problem("No browser launcher (xdg-open) is available.")
+        argv = [launcher, valid] if Path(launcher).name == "xdg-open" else [launcher, "open", valid]
+        process = self._spawn(argv, "The web address could not be opened.")
         self._preferred_pid = None
-        self._status("Opening the web address")
-        # Wait briefly for an error exit; launchers often daemonize and return 0.
-        time.sleep(0.25)
-        code = proc.poll()
-        if code not in (None, 0):
-            raise Problem("Could not open the web address in a browser.")
+        try:  # a launcher that fails does so at once
+            code = process.wait(0.25)
+        except subprocess.TimeoutExpired:
+            return
+        if code:
+            raise Problem("The web address could not be opened in a browser.")
 
     # Engine actions ---------------------------------------------------------
-    def perform(self, step: AgentStep, screen: ScreenState) -> None:
-        if step.kind == "open":
-            name = step.app or ""
-            self.launch_app(name)
-            item = self._foreground_for(name)
-            if item is None:
-                # Some apps reuse an existing window or expose no AT-SPI app window yet.
-                raise Problem(f"{name} did not open.")
+    def quick(self, step: AgentStep) -> None:
+        if step.key is not None and step.key.is_media:
+            self._send_key(step.key)
             return
-        if step.kind == "search":
-            url = WebSearch.url_for(step.text or "")
-            self.open_url(url)
-            return
-        if step.kind == "url":
-            raw = step.url or ""
-            valid = validate_url_text(raw)
-            self.open_url(valid)
-            return
-        if step.kind == "wait":
-            time.sleep(1.0)
-            return
-        if step.kind in ("answer", "ask"):
-            return
-
-        if self._target_pid is None or self._last_screen is None:
-            raise Problem("No app window is open for this step.")
-        item = self._select_target(self._target_pid)
+        items = self._candidates()
+        item = next((item for item in items if item["active"]), None) or next(
+            (item for item in items if item["pid"] == self._preferred_pid), items[0] if len(items) == 1 else None
+        )
         if item is None:
-            raise Problem("The app changed since the screen was read.")
+            raise Problem("Windwake cannot tell which app you mean. Click its window, then say it again.")
         if item["blocked"]:
             raise Problem(f"{item['name']} is off limits to the agent.")
-        frame = item["frames"][0]
+        check_quick_key(step.key, item["name"], item["name"].strip().lower() in BROWSER_NAMES)
+        self._press_key_on_target(item["pid"], item["frames"][0], step.key)
 
+    def _send_key(self, key: AgentKey) -> None:
+        """To the computer and not to one app, such as louder."""
+        portals = self._portal_safe()
+        if session_type() == "wayland" and portals is not None and portals.remote_desktop_info().get("available"):
+            try:
+                portals.press_agent_key(key)
+            except PortalError as exc:
+                raise PermissionProblem(exc.message) from exc
+        else:
+            self._x11.press_agent_key(key)
+
+    def perform(self, step: AgentStep, screen: ScreenState) -> None:
+        if step.kind == "open":
+            self._open_app(step.app or "")
+            return
+        if step.kind in ("search", "url"):
+            self._open_url(WebSearch.url_for(step.text or "") if step.kind == "search" else step.url or "")
+            return
+        if self._target_pid is None or self._last_screen is None:
+            raise Problem("No app window is open for this step.")
         if step.kind == "click":
-            item, ref, control = self._resolve_target(step.control_id, screen)
+            item, ref, _control = self._resolve_target(step.control_id, screen)
             self._press_control(item, ref)
-            time.sleep(0.2)
-            self._status("")
             return
         if step.kind == "type":
             item, ref, control = self._resolve_target(step.control_id, screen)
             if not control.accepts_text:
                 raise Problem(f"Control {step.control_id} does not accept text.")
             self._type_into(item, ref, control, step.text or "", bool(step.submit))
-            self._status("")
             return
-        if step.kind == "press":
-            key = step.key
-            if key is None:
-                raise Problem("That key is not available.")
-            self._press_key_on_target(item["pid"], frame, key)
-            return
-        if step.kind == "scroll":
-            direction = step.direction or ""
-            if direction not in ("up", "down"):
-                raise Problem('Scroll "up" or "down".')
-            self._scroll_target(item, direction)
-            return
-        raise Problem("That step cannot be performed.")
+        item = self._select_target(self._target_pid)
+        if item is None:
+            raise Problem("The app changed since the screen was read.")
+        if item["blocked"]:
+            raise Problem(f"{item['name']} is off limits to the agent.")
+        if step.kind == "press" and step.key is not None:
+            self._press_key_on_target(item["pid"], item["frames"][0], step.key)
+        elif step.kind == "scroll" and step.direction in ("up", "down"):
+            self._scroll_target(item, step.direction)
+        else:
+            raise Problem("That step cannot be performed.")
 
     # Capabilities -----------------------------------------------------------
     def _atspi_status(self) -> tuple[bool, bool, str]:

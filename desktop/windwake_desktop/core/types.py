@@ -8,10 +8,12 @@ prompt text stay familiar across platforms.
 from __future__ import annotations
 
 import re
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import cached_property
-from typing import Iterator, Optional, Sequence, Union
+from typing import Callable, Iterator, Optional, Sequence, Union
 from urllib.parse import urlsplit
 
 _UNCLEAN = re.compile(r'[\x00-\x1f\x7f-\x9f"]')
@@ -29,6 +31,31 @@ class Uncertain(Problem):
 
 class InputBlocked(Problem):
     """A request/transcript that cannot be accepted."""
+
+
+class Cancel(threading.Event):
+    """Calls off what is under way. Whoever waits inside the system names a way to be woken, so nobody has to
+    look again and again whether it was set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stops: list[Callable[[], None]] = []
+
+    def set(self) -> None:
+        super().set()
+        for stop in list(self._stops):
+            stop()
+
+    @contextmanager
+    def stopping(self, stop: Callable[[], None]) -> Iterator[None]:
+        """`stop` runs the moment this is set, from the thread that sets it."""
+        self._stops.append(stop)
+        try:
+            if self.is_set():
+                stop()
+            yield
+        finally:
+            self._stops.remove(stop)
 
 
 class ControlKind(str, Enum):
@@ -351,16 +378,6 @@ def validate_url_text(text: str) -> str:
     except UnicodeEncodeError as exc:
         raise Problem("Use a plain ASCII host name in web addresses.") from exc
     return text
-
-
-def strip_code_fence(body: str) -> str:
-    body = body.strip()
-    if body.startswith("```"):
-        start = body.find("{")
-        end = body.rfind("}")
-        if start != -1 and end > start:
-            return body[start : end + 1]
-    return body
 
 
 def has_bidi_or_control(text: str, allow_newline: bool = False) -> bool:

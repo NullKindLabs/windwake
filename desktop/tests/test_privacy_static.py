@@ -48,11 +48,11 @@ def test_every_subprocess_uses_argument_lists_and_no_shell():
             head = match.group(2)
             assert "shell=True" not in head, path
             # Calls use positional argv variable/list, never a bare shell string.
-            assert re.search(r"\[\s*\"|argv|tool|cmd|launcher", head), (path, head[:160])
+            assert re.match(r"\s*(\[|list\(|argv|tool|cmd)", head), (path, head[:160])
     speech = read(PKG / "core" / "speech.py")
-    assert "sanitized_subprocess_env" in speech and "shell=False" in speech
+    assert "sanitized_subprocess_env" in speech and "shell=True" not in speech
     audio = read(PKG / "platform" / "audio.py")
-    assert "sanitized_subprocess_env" in audio and "shell=False" in audio
+    assert "sanitized_subprocess_env" in audio
     assert "shell=True" not in audio
 
 
@@ -63,7 +63,8 @@ def test_no_model_to_shell_step_exists():
     step_block = types[types.index("class AgentStep:") : types.index("def validate_url_text")]
     assert "shell" not in step_block
     assert "command" not in step_block and "script" not in step_block
-    assert 'if kind == "shell"' not in engine and '"do":"shell"' not in engine.split("SYSTEM =")[1].split('"""')[0]
+    plan = read(PKG / "core" / "plan.py")
+    assert '"shell"' not in engine and '"shell"' not in plan
 
 
 def test_adapters_and_speech_have_no_network_includes():
@@ -75,10 +76,10 @@ def test_adapters_and_speech_have_no_network_includes():
         text = read(PKG / "core" / name)
         for token in ("http.client", "urllib.request", "import socket", "requests", "import ssl"):
             assert token not in text, (name, token)
-    # Only the provider module performs AI HTTP requests; only Linux portals touch D-Bus.
+    # Only http_line, which the provider module uses, speaks HTTP; only Linux portals touch D-Bus.
     for path in python_files():
         text = read(path)
-        if path.name != "providers.py":
+        if path.name != "http_line.py":
             assert "http.client" not in text, path
         if path.name != "linux_portals.py" and path.name != "linux.py":
             assert "Gio.DBusConnection" not in text and "bus_get_sync" not in text, path
@@ -133,7 +134,7 @@ def test_no_background_screen_polling_or_watchers():
         text = read(path)
         assert "QTimer" not in text, path
     controller = read(PKG / "ui" / "controller.py")
-    assert controller.count("QTimer(self)") == 2  # speech elapsed timer + one-shot preview grace timer
+    assert controller.count("QTimer(self)") == 1  # runs only while the microphone is open
     assert "self._speech_timer.stop()" in controller
     # The speech elapsed timer only runs while recording and stops itself at the 30 s cap.
     assert "MAX_RECORDING_SECONDS" in read(PKG / "core" / "speech.py")

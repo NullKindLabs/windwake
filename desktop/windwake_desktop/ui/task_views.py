@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QScrollArea,
     QSizePolicy,
@@ -30,6 +29,9 @@ from .widgets import (
     make_label,
     set_tone,
 )
+
+# What "You decide" sends to the model as the answer.
+YOU_DECIDE = "Decide yourself what fits my request best, and go on."
 
 
 class LogMark(QWidget):
@@ -105,7 +107,6 @@ class AgentCardView(QWidget):
         self._approval_id: Optional[int] = None
         self._approval_resolved = False
         self._privacy = ""
-        self._observation = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -135,15 +136,13 @@ class AgentCardView(QWidget):
             header.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(header)
 
-        # Status row: honest state pill + observation status, always left-aligned.
+        # Status row: honest state pill, always left-aligned.
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(8)
         self._badge = StateBadge(shows_source=True)
         status_row.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self._observation_label = make_label("", 11.5, 400, "quiet", wrap=True)
-        self._observation_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        status_row.addWidget(self._observation_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        status_row.addStretch(1)
         status_row.addStretch(1)
         layout.addLayout(status_row)
 
@@ -216,8 +215,11 @@ class AgentCardView(QWidget):
         self._answer_button.setEnabled(False)
         self._answer_button.clicked.connect(self._submit_answer)
         answer_row.addWidget(self._answer_button)
+        decide = PillButton("You decide", "ghost")
+        decide.clicked.connect(lambda: self.answer.emit(YOU_DECIDE))
+        answer_row.addWidget(decide)
         question_layout.addLayout(answer_row)
-        question_note = make_label("Typed answers only. A spoken “yes” never approves an action.", 11, 400, "quiet", wrap=True)
+        question_note = make_label("Type or say your answer. A spoken “yes” never allows a step that needs permission.", 11, 400, "quiet", wrap=True)
         question_layout.addWidget(question_note)
         self._question_card.hide()
         layout.addWidget(self._question_card)
@@ -284,10 +286,9 @@ class AgentCardView(QWidget):
         self.update()
 
     # Public API -------------------------------------------------------------
-    def set_snapshot(self, snapshot: TaskSnapshot, privacy_label: str = "", observation_status: str = "") -> None:
+    def set_snapshot(self, snapshot: TaskSnapshot, privacy_label: str = "") -> None:
         self._snapshot = snapshot
         self._privacy = privacy_label
-        self._observation = observation_status
         self._goal.setText(snapshot.goal)
         phase = snapshot.phase
         paused = snapshot.paused
@@ -305,9 +306,6 @@ class AgentCardView(QWidget):
         self._paused_banner.setVisible(paused and active)
         self._progress.setVisible(active and phase.shows_progress_line and not paused)
         self._progress.set_active(active and phase.shows_progress_line and not paused)
-        obs = observation_status if active and observation_status else ""
-        self._observation_label.setText(obs)
-        self._observation_label.setVisible(bool(obs))
 
         # Approval
         approval = snapshot.approval if active else None

@@ -12,6 +12,7 @@ import time
 import pytest
 
 from windwake_desktop.core.types import AgentKey, AgentStep, Problem
+from wwtest_helpers import wait_until
 
 WINDOWS = sys.platform == "win32"
 REAL = WINDOWS and os.environ.get("WINDWAKE_TEST_REAL_WINDOWS") == "1"
@@ -32,7 +33,6 @@ def test_windows_adapter_imports_and_guards_on_non_windows():
     assert len(caps) == 1 and caps[0].id == "control" and caps[0].status == "unavailable"
     with pytest.raises(Exception):
         adapter.observe()
-    assert adapter.front_app_name() is None
     adapter.shutdown()
 
 
@@ -81,7 +81,8 @@ def test_windows_uia_roundtrip_when_interactive():
             pytest.skip("set WINDWAKE_TEST_REAL_WINDOWS=1 to launch real windows")
         # Open Calculator through the adapter, read its controls, then close it.
         adapter.perform(AgentStep.open("Calculator"), windows.ScreenState(app="Desktop", window="", lines=()))
-        target = adapter._target_hwnd
+        wait_until(lambda: adapter.bring_to_front("Calculator"), 12.0)
+        target = adapter._preferred_hwnd
         assert target, "Calculator window was not found"
         time.sleep(0.5)
         state = adapter.observe()
@@ -97,7 +98,8 @@ def test_windows_uia_roundtrip_when_interactive():
             pass
         # Open Notepad and verify Text/Edit/Document area is recognized as something readable.
         adapter.perform(AgentStep.open("Notepad"), windows.ScreenState(app="Desktop", window="", lines=()))
-        target2 = adapter._target_hwnd
+        wait_until(lambda: adapter.bring_to_front("Notepad"), 12.0)
+        target2 = adapter._preferred_hwnd
         assert target2
         time.sleep(0.6)
         state2 = adapter.observe()

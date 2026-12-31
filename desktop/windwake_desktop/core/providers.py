@@ -8,24 +8,23 @@ model automatically on failure or when a saved model disappears.
 
 from __future__ import annotations
 
-import http.client
 import ipaddress
 import json
 import os
-import socket
-import ssl
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Iterator, Optional, Union
 from urllib.parse import urlsplit
 
+from . import http_line
+from .http_line import LineError
+from .plan import AgentPrompt, StepFormatProblem
 from .privacy import SecretValue, redact, sanitized_excerpt
-from .types import Problem
+from .types import Cancel, Problem
 
-USER_AGENT = "Windwake-Desktop/0.2"
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-DEFAULT_TIMEOUT = 90.0
+# How long a server may say nothing. A model on this computer may have to be loaded first.
+SILENCE, LOCAL_SILENCE = 60.0, 300.0
 CATALOG_MAX_AGE_SECONDS = 3600
 
 LOCAL = "local"
@@ -112,19 +111,10 @@ class ProviderError(Problem):
         self.status = status
         self.detail = detail
 
-
-class _Cancelled(ProviderError):
-    def __init__(self) -> None:
-        super().__init__("cancelled", "Stopped.")
-
-
-def _is_cancelled(event: Any) -> bool:
-    return bool(event is not None and event.is_set())
-
-
-def _check_cancel(event: Any) -> None:
-    if _is_cancelled(event):
-        raise _Cancelled()
+    @property
+    def may_pass(self) -> bool:
+        """The same request may work a moment later."""
+        return self.kind in ("network", "offline")
 
 
 @dataclass(frozen=True)
@@ -345,207 +335,32 @@ def chat_completions_url(provider_id: str, base_url: str) -> str:
     return base + "/chat/completions"
 
 
-def is_trusted_llm_url(provider_id: str, url: str) -> bool:
-    """True when a URL is an allowed catalog/inference endpoint for the provider."""
-    try:
-        base = validate_base_url(provider_id, url)
-    except ProviderError:
-        # The full url may be models/chat path; validate from its origin/prefix.
-        try:
-            parts = urlsplit(url)
-            if not parts.hostname or parts.username is not None or parts.password is not None:
-                return False
-        except ValueError:
-            return False
-        if provider_id in (OPENCODE_GO, OPENCODE_CONSOLE):
-            descriptor = provider(provider_id)
-            expected = descriptor.default_base_url
-            if (parts.scheme or "").lower() != "https" or parts.hostname != "opencode.ai" or parts.port not in (None, 443):
-                return False
-            if provider_id == OPENCODE_GO:
-                return url.startswith(expected + "/")
-            return url.startswith(expected + "/") and not url.startswith("https://opencode.ai/inference/go/")
-        if provider_id == LOCAL:
-            return (parts.scheme or "").lower() in ("http", "https") and _is_loopback_host(parts.hostname or "")
-        if provider_id == OPENAI_COMPATIBLE:
-            return (parts.scheme or "").lower() == "https" and not _is_loopback_host(parts.hostname or "")
-        return False
-    expected = (
-        models_url(provider_id, base),
-        chat_completions_url(provider_id, base),
-    )
-    if url in expected:
-        return True
-    parts = urlsplit(url)
-    if provider_id in (OPENCODE_GO, OPENCODE_CONSOLE):
-        if (parts.scheme or "").lower() != "https" or parts.hostname != "opencode.ai" or parts.port not in (None, 443):
-            return False
-        if not url.startswith(base + "/"):
-            return False
-        return not (provider_id == OPENCODE_CONSOLE and url.startswith("https://opencode.ai/inference/go/"))
-    return (parts.scheme or "").lower() in ("http", "https") if provider_id == LOCAL else (parts.scheme or "").lower() == "https"
+# --- Trouble on the way -------------------------------------------------------
 
 
-# --- HTTP transport ----------------------------------------------------------
+def _line_problem(error: LineError, name: str) -> ProviderError:
+    kind, message = {
+        "cancelled": ("cancelled", "Stopped."),
+        "timeout": ("timeout", f"{name} took too long to respond."),
+        "dns": ("network", f"Could not find the address of {name}. Check the internet connection."),
+        "tls": ("network", f"Could not make a secure connection to {name}."),
+        "too_large": ("malformed", f"The reply of {name} was unexpectedly large."),
+    }.get(error.kind, ("network", f"Could not reach {name}."))
+    return ProviderError(kind, message)
 
 
-@dataclass
-class HttpResponse:
-    status: int
-    headers: dict[str, str]
-    body: bytes
-
-
-def http_request(
-    method: str,
-    url: str,
-    headers: Optional[dict[str, str]] = None,
-    body: Optional[bytes] = None,
-    timeout: float = DEFAULT_TIMEOUT,
-    cancel_event: Any = None,
-    max_bytes: int = MAX_RESPONSE_BYTES,
-) -> HttpResponse:
-    try:
-        parts = urlsplit(url)
-        scheme = (parts.scheme or "").lower()
-        host = parts.hostname
-        port = parts.port
-    except ValueError as exc:
-        raise ProviderError("untrusted_endpoint", "The provider URL is not valid.") from exc
-    if scheme not in ("http", "https") or not host or parts.username is not None or parts.password is not None:
-        raise ProviderError("untrusted_endpoint", "The provider URL must be http(s) with a host.")
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
-
-    deadline = time.monotonic() + timeout
-    request_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if body is not None:
-        request_headers["Content-Type"] = "application/json"
-        request_headers["Content-Length"] = str(len(body))
-    if headers:
-        request_headers.update(headers)
-
-    ssl_context = ssl.create_default_context() if scheme == "https" else None
-    conn: Optional[http.client.HTTPConnection] = None
-
-    # Connect in short waits so Stop stays responsive even while a host is slow.
-    while True:
-        _check_cancel(cancel_event)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ProviderError("timeout", "The provider took too long to respond.")
-        connect_timeout = min(3.0, remaining)
-        conn = (
-            http.client.HTTPSConnection(host, port, timeout=connect_timeout, context=ssl_context)
-            if scheme == "https"
-            else http.client.HTTPConnection(host, port, timeout=connect_timeout)
-        )
-        try:
-            conn.connect()
-            break
-        except (socket.timeout, TimeoutError):
-            conn.close()
-            if _is_cancelled(cancel_event):
-                raise _Cancelled()
-            if time.monotonic() >= deadline:
-                raise ProviderError("timeout", "The provider took too long to respond.")
-            continue
-        except ssl.SSLError as exc:
-            conn.close()
-            raise ProviderError("network", "Could not establish a secure connection to the provider.") from exc
-        except socket.gaierror as exc:
-            conn.close()
-            raise ProviderError("network", f"Could not find the provider host “{host}”.") from exc
-        except OSError as exc:
-            conn.close()
-            if _is_cancelled(cancel_event):
-                raise _Cancelled()
-            raise ProviderError("network", f"Could not connect to the provider at {host}:{port}.") from exc
-
-    def _set_sock_timeout(sock: Any, seconds: float) -> None:
-        if sock is None:
-            return
-        try:
-            sock.settimeout(seconds)
-        except (OSError, ValueError):
-            pass
-
-    try:
-        assert conn is not None
-        remaining = max(0.1, deadline - time.monotonic())
-        _set_sock_timeout(conn.sock, min(3.0, remaining))
-        conn.request(method, path, body=body, headers=request_headers)
-        _check_cancel(cancel_event)
-
-        # Wait for the response headers in short slices, checking Stop and the deadline.
-        response: Optional[http.client.HTTPResponse] = None
-        while response is None:
-            _check_cancel(cancel_event)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ProviderError("timeout", "The provider took too long to respond.")
-            _set_sock_timeout(conn.sock, min(0.25, remaining))
-            try:
-                response = conn.getresponse()
-            except (socket.timeout, TimeoutError):
-                continue
-            except ssl.SSLError as exc:
-                raise ProviderError("network", "Could not establish a secure connection to the provider.") from exc
-            except (OSError, http.client.HTTPException) as exc:
-                if _is_cancelled(cancel_event):
-                    raise _Cancelled()
-                raise ProviderError("network", "Could not reach the provider.") from exc
-
-        # Read the body in short slices; this keeps Stop responsive during long replies.
-        raw_sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None) or conn.sock
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            _check_cancel(cancel_event)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ProviderError("timeout", "The provider took too long to respond.")
-            _set_sock_timeout(raw_sock, min(0.25, remaining))
-            try:
-                chunk = response.read1(65536)
-            except (socket.timeout, TimeoutError):
-                continue
-            except (OSError, http.client.HTTPException, ValueError) as exc:
-                if _is_cancelled(cancel_event):
-                    raise _Cancelled()
-                if response.isclosed():
-                    break
-                raise ProviderError("network", "The provider connection ended unexpectedly.") from exc
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > max_bytes:
-                raise ProviderError("malformed", "The provider response was unexpectedly large.")
-        headers_out = {k.lower(): v for k, v in response.getheaders()}
-        return HttpResponse(status=response.status, headers=headers_out, body=b"".join(chunks))
-    except ProviderError:
-        raise
-    except (socket.timeout, TimeoutError) as exc:
-        if _is_cancelled(cancel_event):
-            raise _Cancelled()
-        raise ProviderError("timeout", "The provider took too long to respond.") from exc
-    finally:
-        if conn is not None:
-            conn.close()
+def _auth(secret: str) -> dict[str, str]:
+    if not secret:
+        return {}
+    if not all("!" <= ch <= "~" for ch in secret):
+        raise ProviderError("missing_key", "The key contains spaces or special characters. Paste it again.")
+    return {"Authorization": "Bearer " + secret}
 
 
 # --- Error classification ----------------------------------------------------
 
 
-def _error_envelope(data: bytes) -> tuple[str, Optional[str]]:
-    try:
-        parsed = json.loads(data.decode("utf-8", errors="replace"))
-    except (ValueError, UnicodeDecodeError):
-        return "", None
+def _error_envelope(parsed: Any) -> tuple[str, Optional[str]]:
     if not isinstance(parsed, dict):
         return "", None
     err = parsed.get("error")
@@ -572,7 +387,11 @@ def classify_http_error(
     secrets: tuple[str, ...] = (),
     model_id: Optional[str] = None,
 ) -> ProviderError:
-    code, raw_message = _error_envelope(data)
+    try:
+        code, raw_message = _error_envelope(json.loads(data))
+    except ValueError:
+        code, raw_message = "", None
+    secrets = tuple(secret for secret in secrets if secret)
     safe_message = None
     if raw_message:
         safe_message = redact(raw_message.strip(), secrets)
@@ -613,138 +432,68 @@ def classify_http_error(
 
 
 def _normalized_efforts(values: Any) -> tuple[str, ...]:
-    if isinstance(values, dict):
-        values = list(values.keys())
-    if not isinstance(values, list):
-        return ()
-    result: list[str] = []
-    for value in values:
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            if normalized and normalized not in result:
-                result.append(normalized)
-    return tuple(result)
+    names = (v.strip().lower() for v in values if isinstance(v, str)) if isinstance(values, (list, dict)) else ()
+    return tuple(dict.fromkeys(name for name in names if name))
+
+
+def _reasoning_of(item: dict[str, Any], caps: dict[str, Any]) -> tuple[bool, tuple[str, ...]]:
+    """Whether a model thinks before it answers, and how hard it can be told to. Catalogs say it in many ways."""
+    said = caps.get("reasoning")
+    places: list[Any] = [source.get(name) for source in (item, caps) for name in ("supported_reasoning_efforts", "reasoning_efforts")]
+    places += [said.get(name) for name in ("levels", "variants", "efforts")] if isinstance(said, dict) else [said]
+    efforts = next((found for place in places if (found := _normalized_efforts(place))), ())
+    is_told = said is True or item.get("reasoning") is True or isinstance(said, dict) and said.get("supported") is True
+    return is_told or bool(efforts), efforts
 
 
 def parse_models(data: bytes, provider_id: str) -> list[ModelDescriptor]:
     try:
-        parsed = json.loads(data.decode("utf-8", errors="replace"))
+        parsed = json.loads(data)
     except ValueError as exc:
         raise ProviderError("malformed", "Could not read the model catalog: it is not valid JSON.") from exc
-    items: Any
-    if isinstance(parsed, list):
-        items = parsed
-    elif isinstance(parsed, dict):
-        items = parsed.get("data")
-        if items is None:
-            items = parsed.get("models")
-    else:
-        items = None
+    items = (parsed.get("data") or parsed.get("models")) if isinstance(parsed, dict) else parsed
     if not isinstance(items, list):
         raise ProviderError("malformed", "Could not read the model catalog: missing model list.")
-    models: list[ModelDescriptor] = []
-    seen: set[str] = set()
+    models: dict[str, ModelDescriptor] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
-        model_id = item.get("id")
-        if not isinstance(model_id, str):
-            model_id = item.get("name") if isinstance(item.get("name"), str) else None
-        if not model_id:
+        model_id = item.get("id") or item.get("name")
+        model_id = model_id.strip() if isinstance(model_id, str) else ""
+        if not model_id or len(model_id) > 200 or model_id in models or any(ch.isspace() or ord(ch) < 0x20 for ch in model_id):
             continue
-        model_id = model_id.strip()
-        if not model_id or len(model_id) > 200 or model_id in seen:
+        if "embed" in model_id.lower() or str(item.get("type")).lower() in ("embedding", "embeddings", "image", "audio"):
             continue
-        if any(ch.isspace() for ch in model_id) or any(ord(ch) < 0x20 for ch in model_id):
+        caps = item["capabilities"] if isinstance(item.get("capabilities"), dict) else {}
+        if caps.get("chat") is False or caps.get("supports_chat") is False:
             continue
-        lower_id = model_id.lower()
-        item_type = str(item.get("type") or "").lower()
-        if "embed" in lower_id or item_type in ("embedding", "embeddings", "image", "audio"):
-            continue
-        caps_raw = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
-        if caps_raw.get("chat") is False or caps_raw.get("supports_chat") is False:
-            continue
-        supports_image = bool(caps_raw.get("image_input") or caps_raw.get("vision") or caps_raw.get("image"))
-        supports_reasoning = False
-        efforts: tuple[str, ...] = ()
-        reasoning = caps_raw.get("reasoning")
-        if isinstance(reasoning, bool):
-            supports_reasoning = reasoning
-        elif isinstance(reasoning, dict):
-            if isinstance(reasoning.get("supported"), bool):
-                supports_reasoning = reasoning["supported"]
-            if isinstance(reasoning.get("efforts"), list):
-                efforts = _normalized_efforts(reasoning["efforts"])
-            if isinstance(reasoning.get("variants"), dict):
-                efforts = _normalized_efforts(list(reasoning["variants"].keys()))
-            if isinstance(reasoning.get("levels"), list):
-                efforts = _normalized_efforts(reasoning["levels"])
-        if isinstance(caps_raw.get("reasoning_efforts"), list):
-            efforts = _normalized_efforts(caps_raw["reasoning_efforts"])
-        if isinstance(caps_raw.get("supported_reasoning_efforts"), list):
-            efforts = _normalized_efforts(caps_raw["supported_reasoning_efforts"])
-        if isinstance(caps_raw.get("reasoning"), list):
-            efforts = _normalized_efforts(caps_raw["reasoning"])
-            supports_reasoning = True
-        if efforts:
-            supports_reasoning = True
-        if isinstance(item.get("reasoning"), bool):
-            supports_reasoning = supports_reasoning or item["reasoning"]
-        if isinstance(item.get("reasoning_efforts"), list):
-            efforts = _normalized_efforts(item["reasoning_efforts"])
-            if efforts:
-                supports_reasoning = True
-        if isinstance(item.get("supported_reasoning_efforts"), list):
-            efforts = _normalized_efforts(item["supported_reasoning_efforts"])
-            if efforts:
-                supports_reasoning = True
-        # OpenCode-compatible catalog flags sometimes put reasoning at the top level.
-        if efforts and not supports_reasoning:
-            supports_reasoning = True
-        token_param = "max_tokens"
-        raw_param = caps_raw.get("token_limit_parameter") or item.get("token_limit_parameter")
-        if raw_param in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
-            token_param = str(raw_param)
-        top = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
-        context_window = _first_int(
-            item.get("context_length"),
-            item.get("context_window"),
-            item.get("max_context_length"),
-            caps_raw.get("context_window"),
-            caps_raw.get("context_length"),
-            top.get("context_length"),
-        )
-        max_output = _first_int(
-            item.get("max_output_tokens"),
-            caps_raw.get("max_output_tokens"),
-            caps_raw.get("max_tokens"),
-            top.get("max_completion_tokens"),
-        )
-        display = item.get("display_name") or item.get("displayName") or item.get("label")
-        if not isinstance(display, str) or not display.strip():
-            display = model_id
-        owned = item.get("owned_by") or item.get("owned") or item.get("provider") or ""
-        if not isinstance(owned, str):
-            owned = ""
-        models.append(
-            ModelDescriptor(
-                id=model_id,
-                display_name=display.strip()[:120],
-                owned_by=owned[:80],
-                capabilities=ModelCapabilities(
-                    supports_chat=True,
-                    supports_image_input=supports_image,
-                    supports_reasoning=supports_reasoning,
-                    reasoning_efforts=efforts,
-                    token_limit_parameter=token_param,
-                    max_output_tokens=max_output,
-                    context_window=context_window,
-                    is_verified=True,
+        top = item["top_provider"] if isinstance(item.get("top_provider"), dict) else {}
+        thinks, efforts = _reasoning_of(item, caps)
+        limit_name = caps.get("token_limit_parameter") or item.get("token_limit_parameter")
+        display = next((v for name in ("display_name", "displayName", "label") if isinstance(v := item.get(name), str) and v.strip()), model_id)
+        owner = next((v for name in ("owned_by", "owned", "provider") if isinstance(v := item.get(name), str)), "")
+        models[model_id] = ModelDescriptor(
+            id=model_id,
+            display_name=display.strip()[:120],
+            owned_by=owner[:80],
+            capabilities=ModelCapabilities(
+                supports_image_input=bool(caps.get("image_input") or caps.get("vision") or caps.get("image")),
+                supports_reasoning=thinks,
+                reasoning_efforts=efforts,
+                token_limit_parameter=limit_name
+                if limit_name in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                else "max_tokens",
+                context_window=_first_int(
+                    item.get("context_length"), item.get("context_window"), item.get("max_context_length"),
+                    caps.get("context_window"), caps.get("context_length"), top.get("context_length"),
                 ),
-            )
+                max_output_tokens=_first_int(
+                    item.get("max_output_tokens"), caps.get("max_output_tokens"), caps.get("max_tokens"),
+                    top.get("max_completion_tokens"),
+                ),
+            ),
         )
-        seen.add(model_id)
-    return models
+    return list(models.values())
 
 
 def _first_int(*values: Any) -> Optional[int]:
@@ -795,97 +544,140 @@ def build_chat_payload(
     max_tokens: int = 2048,
 ) -> dict[str, Any]:
     caps = model.capabilities
-    limit = caps.clamped_token_limit(max_tokens)
     payload: dict[str, Any] = {
         "model": model.id if isinstance(model, ModelDescriptor) else model.model_id,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "stream": False,
+        caps.token_limit_parameter: caps.clamped_token_limit(max_tokens),
     }
     effort = caps.supported_reasoning_effort(preferred_reasoning)
     if effort:
         payload["reasoning_effort"] = effort
-    if caps.token_limit_parameter == "max_completion_tokens":
-        payload["max_completion_tokens"] = limit
-    elif caps.token_limit_parameter == "max_output_tokens":
-        payload["max_output_tokens"] = limit
-    else:
-        payload["max_tokens"] = limit
     return payload
 
 
-def _extract_content(parsed: dict[str, Any]) -> tuple[str, int]:
-    choices = parsed.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ProviderError("malformed", "The provider returned no choices.")
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    message = first.get("message") if isinstance(first.get("message"), dict) else {}
-    content = message.get("content")
-    if isinstance(content, list):
-        pieces: list[str] = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") in (None, "text", "output_text") and isinstance(part.get("text"), str):
-                pieces.append(part["text"])
-            elif isinstance(part, str):
-                pieces.append(part)
-        content = "".join(pieces)
-    if content is None and isinstance(first.get("text"), str):
-        content = first["text"]
-    if not isinstance(content, str):
-        content = ""
-    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
-    tokens = usage.get("total_tokens")
-    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 0:
-        prompt_tokens = usage.get("prompt_tokens") if isinstance(usage.get("prompt_tokens"), int) else 0
-        completion_tokens = usage.get("completion_tokens") if isinstance(usage.get("completion_tokens"), int) else 0
-        tokens = prompt_tokens + completion_tokens if (prompt_tokens or completion_tokens) else 0
-    if not content.strip():
-        finish = first.get("finish_reason")
-        detail = f" (finish reason: {finish})" if isinstance(finish, str) else ""
-        raise ProviderError("empty_reply", "The provider returned an empty reply" + detail + ".")
-    return content, tokens
+def _text_of(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    parts = content if isinstance(content, list) else []
+    texts = (part.get("text") if isinstance(part, dict) else part for part in parts)
+    return "".join(text for text in texts if isinstance(text, str))
 
 
-def complete_chat(
-    selection: ResolvedModel,
-    system: str,
-    user: str,
-    cancel_event: Any = None,
-    max_tokens: int = 2048,
-    timeout: float = DEFAULT_TIMEOUT,
-) -> tuple[str, int]:
+def _tokens_of(usage: Any) -> int:
+    def count(name: str) -> int:
+        value = usage.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+    if not isinstance(usage, dict):
+        return 0
+    return count("total_tokens") or count("prompt_tokens") + count("completion_tokens")
+
+
+# How a server wants to be asked, from the best way to the plainest. What one refused is not tried on it again.
+_WAYS: tuple[dict[str, Any], ...] = (
+    {"stream": True, "stream_options": {"include_usage": True}},
+    {"stream": True},
+    {"stream": False},
+)
+_refused: dict[str, int] = {}
+
+
+def stream_chat(
+    selection: ResolvedModel, system: str, user: str, cancel_event: Optional[Cancel] = None, max_tokens: int = 2048
+) -> Iterator[Union[str, int]]:
+    """The reply as it comes in: pieces of text, and the number of tokens used at its end."""
     url = selection.chat_url
-    if not is_trusted_llm_url(selection.provider_id, url):
-        raise ProviderError("untrusted_endpoint", "Blocked an endpoint outside the provider's trusted origin.")
+    secret = selection.credential.reveal().strip() if selection.credential else ""
+    headers = {**_auth(secret), "Accept": "text/event-stream, application/json"}
     payload = build_chat_payload(selection, system, user, max_tokens=max_tokens)
-    body = json.dumps(payload).encode("utf-8")
-    headers: dict[str, str] = {}
-    secret_list: list[str] = []
-    if selection.credential and selection.credential:
-        token = selection.credential.reveal().strip()
-        if not token or any(ch.isspace() for ch in token):
-            raise ProviderError("missing_key", "Enter a valid API key in Settings → AI.")
-        headers["Authorization"] = "Bearer " + token
-        secret_list.append(token)
+    silence = LOCAL_SILENCE if selection.kind == "local" else SILENCE
+    while True:
+        way = _refused.get(url, 0)
+        body = json.dumps({**payload, **_WAYS[way]}, separators=(",", ":")).encode()
+        try:
+            with http_line.request("POST", url, headers, body, silence, cancel_event) as answer:
+                if answer.status == 200:
+                    yield from (_streamed if answer.is_stream else _whole)(answer, secret)
+                    return
+                said = answer.body()
+        except LineError as error:
+            raise _line_problem(error, selection.provider_name) from None
+        if answer.status in (400, 422) and way + 1 < len(_WAYS) and b"stream" in said.lower():
+            _refused[url] = way + 1
+            continue
+        raise classify_http_error(selection.provider_id, answer.status, said, (secret,), selection.model_id)
+
+
+def _streamed(answer: http_line.Answer, secret: str) -> Iterator[Union[str, int]]:
+    has_text, used, ending = False, 0, None
+    for line in answer.lines():
+        if not line.startswith(b"data:"):
+            continue  # comments keep the line alive
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            answer.finish()
+            break
+        try:
+            event = json.loads(data)
+        except ValueError as exc:
+            raise ProviderError("malformed", "The provider sent a reply that cannot be read.") from exc
+        if not isinstance(event, dict):
+            continue
+        _check_reported(event, secret)
+        used = _tokens_of(event.get("usage")) or used
+        choices = event.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        ending = first.get("finish_reason") or ending
+        delta = first.get("delta")
+        if text := _text_of(delta.get("content") if isinstance(delta, dict) else first.get("text")):
+            has_text = has_text or not text.isspace()
+            yield text
+    yield used
+    if not has_text:
+        raise _empty_reply(ending)
+
+
+def _whole(answer: http_line.Answer, secret: str) -> Iterator[Union[str, int]]:
     try:
-        response = http_request("POST", url, headers=headers, body=body, timeout=timeout, cancel_event=cancel_event)
-    except _Cancelled:
-        raise
-    if response.status != 200:
-        raise classify_http_error(selection.provider_id, response.status, response.body, tuple(secret_list), selection.model_id)
-    try:
-        parsed = json.loads(response.body.decode("utf-8", errors="replace"))
+        parsed = json.loads(answer.body())
     except ValueError as exc:
         raise ProviderError("malformed", "The provider returned a reply that was not JSON.") from exc
     if not isinstance(parsed, dict):
         raise ProviderError("malformed", "The provider returned an unexpected reply.")
+    _check_reported(parsed, secret)
+    choices = parsed.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderError("malformed", "The provider returned no choices.")
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message")
+    text = _text_of(message.get("content") if isinstance(message, dict) else first.get("text"))
+    if not text.strip():
+        raise _empty_reply(first.get("finish_reason"))
+    yield text
+    yield _tokens_of(parsed.get("usage"))
+
+
+def _check_reported(parsed: dict[str, Any], secret: str) -> None:
     if isinstance(parsed.get("error"), (dict, str)):
-        code, message = _error_envelope(response.body)
-        safe = redact(message or "The provider reported an error.", secret_list)
-        raise ProviderError("provider_error", safe[:240], detail=safe[:240])
-    return _extract_content(parsed)
+        _, message = _error_envelope(parsed)
+        safe = redact(message or "The provider reported an error.", (secret,) if secret else ())[:240]
+        raise ProviderError("provider_error", safe, detail=safe)
+
+
+def _empty_reply(ending: Any) -> ProviderError:
+    if ending == "length":
+        return ProviderError("empty_reply", "The model used up its reply before it said anything. Try a faster model.")
+    return ProviderError("empty_reply", "The provider returned an empty reply.")
+
+
+def complete_chat(
+    selection: ResolvedModel, system: str, user: str, cancel_event: Optional[Cancel] = None, max_tokens: int = 2048
+) -> tuple[str, int]:
+    pieces = list(stream_chat(selection, system, user, cancel_event, max_tokens))
+    return "".join(p for p in pieces if isinstance(p, str)), sum(p for p in pieces if isinstance(p, int))
 
 
 @dataclass(frozen=True)
@@ -910,11 +702,16 @@ class ProviderBrain:
     def __init__(self, selection: ResolvedModel) -> None:
         self.selection = selection
 
-    def reply(self, system: str, user: str, cancel_event: Any = None) -> tuple[str, int]:
-        return complete_chat(self.selection, system, user, cancel_event=cancel_event)
+    @property
+    def is_remote(self) -> bool:
+        return self.selection.kind != "local"
 
-    def prepare(self, cancel_event: Any = None) -> None:  # pragma: no cover - intentionally no extra request
-        return None
+    def prepare(self) -> None:
+        """Connects while the screen is still being read."""
+        http_line.connect(self.selection.chat_url)
+
+    def stream(self, system: str, user: str, cancel_event: Optional[Cancel] = None) -> Iterator[Union[str, int]]:
+        return stream_chat(self.selection, system, user, cancel_event)
 
 
 # --- Provider settings, keys, catalogs and connection tests ------------------
@@ -980,6 +777,7 @@ class ProviderManager:
         self.cache = cache
         self._env = env if env is not None else dict(os.environ)
         self._session_keys: dict[str, str] = {}
+        self._saved_keys: dict[str, str] = {}  # as the system's store has them; "" for none
         self._snapshots: dict[str, CatalogSnapshot] = {}
         self._disk_snapshots: dict[str, CatalogSnapshot] = {}
         self._snapshot_errors: dict[str, ProviderError] = {}
@@ -1058,15 +856,15 @@ class ProviderManager:
             self._session_keys.pop(provider_id, None)
 
     def saved_key(self, provider_id: str) -> Optional[str]:
-        if self.secret_store is None:
-            return None
-        try:
-            value = self.secret_store.load(provider_id)
-        except Exception:
-            return None
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        return None
+        """The store is asked once: every question is a call to another program, and the windows ask often."""
+        with self._lock:
+            if provider_id not in self._saved_keys and self.secret_store is not None:
+                try:
+                    value = self.secret_store.load(provider_id)
+                except Exception:
+                    return None  # locked, perhaps; ask again next time
+                self._saved_keys[provider_id] = value.strip() if isinstance(value, str) else ""
+            return self._saved_keys.get(provider_id) or None
 
     def save_key(self, provider_id: str, key: str) -> bool:
         """Save to the OS keyring. Returns False when no keyring is available (session only)."""
@@ -1078,16 +876,19 @@ class ProviderManager:
         if self.secret_store is None or not getattr(self.secret_store, "available", False):
             return False
         self.secret_store.save(provider_id, cleaned)
+        with self._lock:
+            self._saved_keys[provider_id] = cleaned
         return True
 
     def remove_saved_key(self, provider_id: str) -> None:
         with self._lock:
             self._session_keys.pop(provider_id, None)
+            self._saved_keys.pop(provider_id, None)
         if self.secret_store is not None:
             try:
                 self.secret_store.delete(provider_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ProviderError("keyring", "The key could not be removed from the system's key store.") from exc
 
     def key_for(self, provider_id: str) -> tuple[str, str]:
         """Return (secret, source) where source is session|saved|env|missing."""
@@ -1181,71 +982,38 @@ class ProviderManager:
             source_note="Manual ID · not verified in catalog",
         )
 
-    def refresh_catalog(self, provider_id: Optional[str] = None, cancel_event: Any = None, timeout: float = 25.0) -> CatalogSnapshot:
+    def refresh_catalog(self, provider_id: Optional[str] = None) -> CatalogSnapshot:
         pid = provider_id or self.settings.provider_id
-        descriptor = provider(pid)
-        base = self.current_endpoint(pid)
-        url = models_url(pid, base)
-        if not is_trusted_llm_url(pid, url):
-            error = ProviderError("untrusted_endpoint", "Blocked an endpoint outside the provider's trusted origin.")
-            self._snapshot_errors[pid] = error
-            raise error
-        secret, source = self.key_for(pid)
-        secret_list: list[str] = []
-        headers: dict[str, str] = {}
-        if descriptor.requires_key:
-            if not secret:
-                error = ProviderError("missing_key", f"Add a {descriptor.key_label.lower()} in Settings → AI to load models.")
-                self._snapshot_errors[pid] = error
-                raise error
-            if any(ch.isspace() for ch in secret):
-                error = ProviderError("missing_key", "The API key contains whitespace. Paste it again.")
-                self._snapshot_errors[pid] = error
-                raise error
-            headers["Authorization"] = "Bearer " + secret
-            secret_list.append(secret)
-        elif secret:
-            headers["Authorization"] = "Bearer " + secret
-            secret_list.append(secret)
-        _check_cancel(cancel_event)
         try:
-            response = http_request("GET", url, headers=headers, timeout=timeout, cancel_event=cancel_event)
-        except _Cancelled as exc:
-            error = ProviderError("cancelled", "Model catalog refresh cancelled.")
+            snapshot = self._fetch_catalog(pid)
+        except ProviderError as error:
             self._snapshot_errors[pid] = error
-            raise error from exc
-        except ProviderError as exc:
-            self._snapshot_errors[pid] = exc
             raise
-        if response.status != 200:
-            error = classify_http_error(pid, response.status, response.body, tuple(secret_list))
-            self._snapshot_errors[pid] = error
-            raise error
-        try:
-            models = parse_models(response.body, pid)
-        except ProviderError as exc:
-            self._snapshot_errors[pid] = exc
-            raise
-        snapshot = CatalogSnapshot(pid, base, models, time.time(), is_from_cache=False)
         with self._lock:
-            self._snapshots[pid] = snapshot
-            self._disk_snapshots[pid] = snapshot
+            self._snapshots[pid] = self._disk_snapshots[pid] = snapshot
             self._snapshot_errors.pop(pid, None)
         if self.cache is not None:
             try:
                 self.cache.save(snapshot)
-            except Exception:
-                pass
+            except OSError:
+                pass  # only a copy for the next start
         return snapshot
 
-    def load_catalog(self, provider_id: Optional[str] = None, force: bool = False, cancel_event: Any = None) -> Optional[CatalogSnapshot]:
-        pid = provider_id or self.settings.provider_id
-        snapshot = self.snapshot(pid)
-        if snapshot is not None and not force and not snapshot.is_stale():
-            return snapshot
-        if snapshot is not None and not force:
-            return snapshot
-        return self.refresh_catalog(pid, cancel_event=cancel_event)
+    def _fetch_catalog(self, pid: str) -> CatalogSnapshot:
+        descriptor = provider(pid)
+        base = self.current_endpoint(pid)
+        url = models_url(pid, base)
+        secret, _ = self.key_for(pid)
+        if descriptor.requires_key and not secret:
+            raise ProviderError("missing_key", f"Add a {descriptor.key_label} in Settings → AI to load models.")
+        try:
+            with http_line.request("GET", url, _auth(secret), silence=20.0) as answer:
+                body = answer.body()
+        except LineError as error:
+            raise _line_problem(error, descriptor.name) from None
+        if answer.status != 200:
+            raise classify_http_error(pid, answer.status, body, (secret,))
+        return CatalogSnapshot(pid, base, parse_models(body, pid), time.time())
 
     # Resolving for tasks / tests --------------------------------------------
     def resolve_for_task(self, provider_id: Optional[str] = None) -> ResolvedModel:
@@ -1258,18 +1026,10 @@ class ProviderManager:
         model = self.selected_descriptor(pid)
         if model is None:  # defensive; selected_descriptor already requires model_id
             raise ProviderError("missing_model", "Choose a model in Settings → AI.")
-        secret, source = self.key_for(pid)
-        credential: Optional[SecretValue] = None
-        if descriptor.requires_key:
-            if not secret:
-                raise ProviderError("missing_key", f"Add a {descriptor.key_label.lower()} in Settings → AI before running AI tasks.")
-            if any(ch.isspace() for ch in secret):
-                raise ProviderError("missing_key", "The API key contains whitespace. Paste it again.")
-            credential = SecretValue(secret)
-        elif secret:
-            if any(ch.isspace() for ch in secret):
-                raise ProviderError("missing_key", "The local server key contains whitespace.")
-            credential = SecretValue(secret)
+        secret, _ = self.key_for(pid)
+        if descriptor.requires_key and not secret:
+            raise ProviderError("missing_key", f"Add a {descriptor.key_label} in Settings → AI before running AI tasks.")
+        _auth(secret)  # says at once when it cannot be a key
         return ResolvedModel(
             provider_id=pid,
             provider_name=descriptor.name,
@@ -1279,54 +1039,23 @@ class ProviderManager:
             display_name=model.display_name,
             capabilities=model.capabilities,
             is_custom=model.is_custom,
-            credential=credential,
+            credential=SecretValue(secret) if secret else None,
         )
 
     def brain_for_task(self, provider_id: Optional[str] = None) -> ProviderBrain:
         return ProviderBrain(self.resolve_for_task(provider_id))
 
-    def test_connection(self, provider_id: Optional[str] = None, cancel_event: Any = None) -> ConnectionResult:
-        pid = provider_id or self.settings.provider_id
+    def test_connection(self, provider_id: Optional[str] = None, cancel_event: Optional[Cancel] = None) -> ConnectionResult:
         try:
-            selection = self.resolve_for_task(pid)
-        except ProviderError as exc:
-            return ConnectionResult(False, exc.message, exc.message, 0, exc.kind)
-        try:
-            content, tokens = complete_chat(
-                selection, _TEST_SYSTEM, _TEST_USER, cancel_event=cancel_event, max_tokens=128, timeout=45.0
-            )
-        except _Cancelled:
-            return ConnectionResult(False, "Connection test cancelled.", "Cancelled.", 0, "cancelled")
+            selection = self.resolve_for_task(provider_id)
+            content, tokens = complete_chat(selection, _TEST_SYSTEM, _TEST_USER, cancel_event, max_tokens=512)
         except ProviderError as exc:
             return ConnectionResult(False, exc.message, exc.detail or "", 0, exc.kind)
-        # Verify the model can return Windwake action JSON, without acting on it.
-        body = content.strip()
-        if body.startswith("```"):
-            start, end = body.find("{"), body.rfind("}")
-            if start != -1 and end > start:
-                body = body[start : end + 1]
+        # Can the model answer the way Windwake needs it? Nothing of it is carried out.
         try:
-            parsed = json.loads(body)
-        except ValueError:
-            return ConnectionResult(
-                False,
-                "Connected, but the model did not return the expected JSON action format.",
-                sanitized_excerpt(content, 160),
-                tokens,
-                "format",
-            )
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("do"), str):
-            return ConnectionResult(
-                False,
-                "Connected, but the model did not return the expected JSON action format.",
-                sanitized_excerpt(content, 160),
-                tokens,
-                "format",
-            )
-        return ConnectionResult(
-            True,
-            f"Connected to {selection.provider_name} with {selection.display_name}.",
-            "The test model reply used the expected JSON action format.",
-            tokens,
-            "ok",
-        )
+            AgentPrompt.parse(content)
+        except StepFormatProblem:
+            summary = "Connected, but the model did not answer in the form Windwake needs. Choose another model."
+            return ConnectionResult(False, summary, sanitized_excerpt(content.encode(), 160), tokens, "format")
+        summary = f"Connected to {selection.provider_name} with {selection.display_name}."
+        return ConnectionResult(True, summary, "", tokens, "ok")

@@ -2,38 +2,25 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
 
-from ..core.engine import AgentLoop, TaskSnapshot
-from ..core.intake import (
-    CommandIntake,
-    CommandLanguage,
-    InputDecision,
-    validate_answer,
-    validate_typed_request,
-)
-from ..core.local_commands import local_action, parse_percentage
-from ..core.policy import AgentPolicy, Approvals, apps_named, is_blocked, words
-from ..core.providers import (
-    LOCAL,
-    ProviderError,
-    ProviderManager,
-    PROVIDERS,
-    ConnectionResult,
-    provider as provider_descriptor,
-)
+from ..core.engine import AgentLoop, AgentTask, Known, TaskSnapshot, Way
+from ..core.intake import heard, validate_answer, validate_typed_request
+from ..core.local_commands import LocalCommand, local_command, parse_percentage
+from ..core.policy import Approvals, apps_named
+from ..core.providers import ConnectionResult, ProviderError, ProviderManager, provider as provider_descriptor
 from ..core.sites import SiteBook, read_history_files
 from ..core.speech import SpeechError, SpeechService
 from ..core.storage import CatalogCache, Preferences, PreferencesStore
-from ..core.types import InputBlocked, Problem, ScreenState
+from ..core.types import AgentStep, Cancel, InputBlocked, ScreenState
 from ..platform import create_adapter, create_secret_store
 from .hotkeys import HotkeyManager
 from .theme import theme
@@ -46,6 +33,11 @@ class Activity:
     timestamp: datetime
     outcome: str = "running"  # running | done | stopped
     result: str = ""
+    task_id: str = ""
+
+
+# "Summarise this page" is about the app in front, although it does not name it.
+_IN_FRONT = re.compile(r"\b(this|here|current|these)\b", re.IGNORECASE)
 
 
 class AppController(QObject):
@@ -58,11 +50,9 @@ class AppController(QObject):
     testChanged = Signal(str)
     tokensChanged = Signal()
     speechChanged = Signal()
-    speechPreview = Signal(str)
     speechNotice = Signal(str)
     speechTestFinished = Signal(str, str)
     speechTestTick = Signal()
-    observationStatusChanged = Signal(str)
     capabilitiesChanged = Signal()
     themeChanged = Signal()
     barToggleRequested = Signal()
@@ -72,10 +62,9 @@ class AppController(QObject):
 
     # Internal thread -> UI signals
     _taskUpdate = Signal(object)
-    _observationInternal = Signal(str)
     _catalogDone = Signal(str, str)
     _testDone = Signal(str, object)
-    _speechFinished = Signal(int, str, str)
+    _speechFinished = Signal(int, str, str)  # which recording, its text, what went wrong
     _speechTestDone = Signal(str, str)
     _capabilitiesReady = Signal(object)
     _historyLoaded = Signal(object)
@@ -103,7 +92,6 @@ class AppController(QObject):
         self.providers = ProviderManager(self.prefs.provider, secret_store=self.secret_store, cache=CatalogCache(), env=self._env)
         self.prefs.provider = self.providers.settings
         self.adapter = adapter if adapter is not None else create_adapter()
-        self.adapter.on_status = self._on_observation_status
         self.engine = AgentLoop(self.adapter, on_update=self._on_task_update, approvals_provider=self._approvals)
         self.speech = speech or SpeechService(
             engine_path=self.prefs.speech_engine,
@@ -112,7 +100,6 @@ class AppController(QObject):
             recorder_factory=recorder_factory,
             env=self._env,
         )
-        self.intake = CommandIntake()
         self.site_book = SiteBook()
         self._activity: list[Activity] = []
         self._installed_cache: Optional[list[str]] = None
@@ -122,9 +109,7 @@ class AppController(QObject):
 
         self.session_tokens = 0
         self._last_engine_tokens = 0
-        self._active_privacy_label = ""
         self._active_provider_id = ""
-        self._observation_status = ""
         self._last_snapshot: TaskSnapshot = TaskSnapshot()
         self._capabilities: list[Any] = []
         self._capabilities_loading = False
@@ -139,23 +124,15 @@ class AppController(QObject):
         self._test_recording = False
         self._test_transcribing = False
         self._speech_generation = 0
-        self._utterance_counter = 0
-        self._active_utterance = 0
-        self._speech_cancel = threading.Event()
-        self._pending_speech_text: Optional[str] = None
+        self._speech_cancel = Cancel()
+        self._test_cancel = Cancel()
         self._speech_timer = QTimer(self)
         self._speech_timer.setInterval(150)
         self._speech_timer.timeout.connect(self._speech_tick)
-        self._speech_auto_timer = QTimer(self)
-        self._speech_auto_timer.setSingleShot(True)
-        self._speech_auto_timer.setInterval(1200)
-        self._speech_auto_timer.timeout.connect(self._commit_speech_preview)
-
         # Theme from preferences before any widget is built.
         theme().set(self.prefs.appearance, self.prefs.reduce_motion)
 
         self._taskUpdate.connect(self._handle_task_update)
-        self._observationInternal.connect(self._handle_observation_status, Qt.ConnectionType.QueuedConnection)
         self._catalogDone.connect(self._handle_catalog_done, Qt.ConnectionType.QueuedConnection)
         self._testDone.connect(self._handle_test_done, Qt.ConnectionType.QueuedConnection)
         self._speechFinished.connect(self._handle_speech_finished, Qt.ConnectionType.QueuedConnection)
@@ -360,7 +337,10 @@ class AppController(QObject):
         return saved
 
     def remove_provider_key(self, provider_id: str) -> None:
-        self.providers.remove_saved_key(provider_id)
+        try:
+            self.providers.remove_saved_key(provider_id)
+        except ProviderError as exc:
+            self.notice.emit(exc.message)
         self._test_results.pop(provider_id, None)
         if self.engine.is_active and self._active_provider_id == provider_id:
             self.engine.stop("Account disconnected.")
@@ -410,7 +390,7 @@ class AppController(QObject):
             except ProviderError as exc:
                 error = exc.message
             except Exception as exc:
-                error = f"Could not refresh models: {exc}"
+                error = f"Could not refresh models ({type(exc).__name__})."
             self._catalogDone.emit(pid, error)
 
         threading.Thread(target=work, name="windwake-catalog", daemon=True).start()
@@ -433,7 +413,7 @@ class AppController(QObject):
             try:
                 result = self.providers.test_connection(pid)
             except Exception as exc:
-                result = ConnectionResult(False, f"Connection test failed: {exc}", "", 0, "error")
+                result = ConnectionResult(False, f"Connection test failed ({type(exc).__name__}).", "", 0, "error")
             self._testDone.emit(pid, result)
 
         threading.Thread(target=work, name="windwake-connection-test", daemon=True).start()
@@ -642,6 +622,11 @@ class AppController(QObject):
 
         threading.Thread(target=work, name="windwake-apps", daemon=True).start()
 
+    def known_apps(self) -> list[str]:
+        """The installed apps as far as they have been read already."""
+        with self._installed_lock:
+            return list(self._installed_cache or ())
+
     def installed_apps(self) -> list[str]:
         with self._installed_lock:
             if self._installed_cache is not None:
@@ -660,53 +645,40 @@ class AppController(QObject):
         self._taskUpdate.emit(snapshot)
 
     def _handle_task_update(self, snap: TaskSnapshot) -> None:
-        if snap.tokens != self._last_engine_tokens:
-            delta = snap.tokens - self._last_engine_tokens
-            if delta > 0:
-                self.session_tokens += delta
-                self.tokensChanged.emit()
-            self._last_engine_tokens = snap.tokens
         if snap.state in ("finished", "stopped"):
-            running = next((item for item in reversed(self._activity) if item.outcome == "running"), None)
+            running = next((item for item in self._activity if item.task_id == snap.active_task_id and item.outcome == "running"), None)
             if running is not None:
-                if snap.state == "finished":
-                    running.outcome = "done"
-                    running.result = snap.answer
-                else:
-                    running.outcome = "stopped"
-                    running.result = snap.reason
+                running.outcome = "done" if snap.state == "finished" else "stopped"
+                running.result = snap.answer if snap.state == "finished" else snap.reason
                 self.activityChanged.emit()
-        if snap.state == "idle":
-            self._active_provider_id = ""
-            self._active_privacy_label = ""
-            self._observation_status = ""
-            self.observationStatusChanged.emit("")
-        elif not snap.is_active:
+        if snap.serial < self._last_snapshot.serial:  # overtaken on its way from the task's thread
+            return
+        if snap.active_task_id != self._last_snapshot.active_task_id:
+            self._last_engine_tokens = 0
+        if snap.tokens > self._last_engine_tokens:
+            self.session_tokens += snap.tokens - self._last_engine_tokens
+            self._last_engine_tokens = snap.tokens
+            self.tokensChanged.emit()
+        if not snap.is_active:
             self._active_provider_id = ""
         self._last_snapshot = snap
         self.snapshotChanged.emit(snap)
-
-    def _on_observation_status(self, text: str) -> None:
-        self._observationInternal.emit(text or "")
-
-    def _handle_observation_status(self, text: str) -> None:
-        self._observation_status = text
-        self.observationStatusChanged.emit(text)
 
     def snapshot(self) -> TaskSnapshot:
         return self._last_snapshot
 
     def privacy_label(self) -> str:
-        return self._active_privacy_label
-
-    def observation_status(self) -> str:
-        return self._observation_status
+        """Who got to see something of this task."""
+        snap = self._last_snapshot
+        if snap.privacy or snap.state == "idle":
+            return snap.privacy
+        return "" if snap.is_active else "Local result · no AI provider contacted"
 
     def activity(self) -> list[Activity]:
         return list(self._activity)
 
     def _append_activity(self, request: str) -> Activity:
-        item = Activity(id=uuid.uuid4().hex, request=request, timestamp=datetime.now())
+        item = Activity(uuid.uuid4().hex, request, datetime.now(), task_id=self.engine.snapshot().active_task_id)
         self._activity.append(item)
         if len(self._activity) > 60:
             self._activity = self._activity[-60:]
@@ -719,109 +691,47 @@ class AppController(QObject):
 
     # --- Requests and task controls -----------------------------------------
     def submit_request(self, text: str) -> bool:
-        self.cancel_pending_speech()
         try:
-            raw = validate_typed_request(text)
+            goal = validate_typed_request(text)
         except InputBlocked as exc:
             self.notice.emit(str(exc))
             return False
         if self.engine.is_active:
             self.notice.emit("A task is running. Stop it first.")
             return False
-        goal = CommandLanguage.normalize(raw)
+        self.cancel_listening()
+        self.engine.begin(goal, lambda: self._way(goal))
         self._append_activity(goal)
+        return True
 
+    def _way(self, goal: str) -> Way:
+        """How a request is done, the cheapest way first. Runs on the task's thread: it may read files."""
         percentage = parse_percentage(goal)
         if percentage is not None:
-            answer = f"{percentage.expression} = {percentage.result}."
-            self._local_success(goal, f"Calculate {percentage.expression}", answer)
-            return True
-
-        installed = self.installed_apps()
+            return Known(f"Calculate {percentage.expression}", f"{percentage.expression} = {percentage.result}.")
+        # Keys and searches need no list of apps, so they never wait for one.
+        command = local_command(goal) or local_command(goal, self.installed_apps())
+        if command is not None:
+            return command
         match = self.site_book.match(goal)
-        opening = match.best
-        sites = [match.best] if match.best is not None else list(match.close)
-
-        # 1) A clear whole-request match in the user's own history opens locally.
         if match.best is not None and match.is_whole:
-            site = match.best
-            title = ScreenState.clean(site.title, 80) or site.address
-            try:
-                self.adapter.open_url(site.url)
-            except Exception as exc:
-                self._local_failure(goal, f"Open {title}", f"Could not open {site.address}: {exc}")
-                return True
-            self._local_success(goal, f"Open {title}", f"Opened {site.address} in your browser.")
-            return True
-
-        # 2) Local commands that need no model at all.
-        action = local_action(goal, installed)
-        if action is not None and action.kind == "open" and action.app:
-            try:
-                self.adapter.launch_app(action.app)
-            except Exception as exc:
-                self._local_failure(goal, f"Open {action.app}", str(exc))
-                return True
-            self._local_success(goal, f"Open {action.app}", f"Opened {action.app}.")
-            return True
-        if action is not None and action.kind == "search" and action.query and action.url:
-            try:
-                self.adapter.open_url(action.url)
-            except Exception as exc:
-                self._local_failure(goal, f"Search the web for “{action.query}”", f"Could not open the search: {exc}")
-                return True
-            self._local_success(
-                goal,
-                f"Search the web for “{action.query}”",
-                f"Opened search results for “{action.query}” in your browser. Your browser sends the query to Google.",
-            )
-            return True
-
-        # 3) Longer task: needs an explicitly selected local or cloud provider.
-        try:
-            brain = self.providers.brain_for_task()
-        except ProviderError as exc:
-            self._local_failure(goal, "Prepare the AI provider", str(exc))
-            return True
-        except Exception as exc:
-            self._local_failure(goal, "Prepare the AI provider", f"Could not prepare the AI provider: {exc}")
-            return True
-
-        granted = list(apps_named(goal, installed))
-        deictic = set(words(goal)) & {"this", "here", "current", "front", "active", "page", "window", "screen"}
-        if deictic:
-            try:
-                front = self.adapter.front_app_name()  # type: ignore[attr-defined]
-            except Exception:
-                front = None
-            if front and not is_blocked(front) and front not in granted:
-                granted.append(front)
+            title = ScreenState.clean(match.best.title, 80) or match.best.address
+            return LocalCommand(AgentStep.go_to(match.best.url), f"Open {title}", f"Opening {match.best.address} in your browser.")
+        brain = self.providers.brain_for_task()
         selection = brain.selection
         self._active_provider_id = selection.provider_id
         if selection.kind == "local":
-            self._active_privacy_label = f"Local model · {selection.model_id} · prompts stay on this computer"
+            privacy = f"Local model · {selection.model_id} · prompts stay on this computer"
         else:
-            self._active_privacy_label = (
-                f"Remote AI · {selection.provider_name} · only task text and allowed app controls are sent"
-            )
-        self._observation_status = ""
-        try:
-            self.engine.start(goal=goal, granted=granted, brain=brain, sites=sites, opening=opening)
-        except Exception as exc:
-            self._active_privacy_label = "No request sent"
-            self._local_failure(goal, "Start task", str(exc))
-            return True
-        return True
-
-    def _local_success(self, goal: str, label: str, answer: str) -> None:
-        self._active_provider_id = ""
-        self._active_privacy_label = "Local result · no AI provider contacted"
-        self.engine.show_local_result(goal, label, answer, ok=True)
-
-    def _local_failure(self, goal: str, label: str, message: str) -> None:
-        self._active_provider_id = ""
-        self._active_privacy_label = "No request sent"
-        self.engine.show_local_result(goal, label, message, ok=False, detail=message)
+            privacy = f"Remote AI · {selection.provider_name} · only task text and allowed app controls are sent"
+        return AgentTask(
+            brain=brain,
+            granted=list(apps_named(goal, self.installed_apps())),
+            sites=[match.best] if match.best is not None else list(match.close),
+            opening=match.best,
+            uses_front=_IN_FRONT.search(goal) is not None,
+            privacy=privacy,
+        )
 
     def run_again(self, request: str) -> None:
         if self.engine.is_active:
@@ -829,12 +739,8 @@ class AppController(QObject):
         self.submit_request(request)
 
     def clear_task(self) -> None:
-        self.cancel_pending_speech()
+        self.engine.stop()
         self.engine.clear()
-        self._active_provider_id = ""
-        self._active_privacy_label = ""
-        self._observation_status = ""
-        self.observationStatusChanged.emit("")
 
     def stop_task(self, reason: str = "Stopped.") -> None:
         self.engine.stop(reason)
@@ -867,7 +773,6 @@ class AppController(QObject):
                 "test_recording": self._test_recording,
                 "test_transcribing": self._test_transcribing,
                 "elapsed": self.speech.elapsed_seconds() if (self._listening or self._test_recording) else 0.0,
-                "last_error": self.speech.last_error or "",
             }
         )
         return status
@@ -888,15 +793,19 @@ class AppController(QObject):
         self.refresh_capabilities_async()
 
     def _speech_tick(self) -> None:
-        elapsed = self.speech.elapsed_seconds()
-        if elapsed >= self.speech.MAX_RECORDING_SECONDS:
-            if self._listening:
-                self.stop_listening()
-            elif self._test_recording:
-                self.stop_speech_test()
-            return
-        if self._test_recording:
+        """Runs only while the microphone is open."""
+        state = "problem" if self.speech.problem else self.speech.listen_on()
+        if self._test_recording and not state:
             self.speechTestTick.emit()
+        if not state:
+            return
+        if state == "over":
+            self.stop_listening() if self._listening else self.stop_speech_test()
+            return
+        said = self.speech.problem or "Nothing was heard, so the microphone is off again."
+        testing = self._test_recording
+        self.cancel_speech_test() if testing else self.cancel_listening()
+        self.speechTestFinished.emit("", said) if testing else self.speechNotice.emit(said)
 
     def start_listening(self) -> bool:
         if self._listening or self._transcribing:
@@ -904,19 +813,12 @@ class AppController(QObject):
         if self._test_recording or self._test_transcribing:
             self.notice.emit("Finish the microphone test in Settings first.")
             return False
-        self.cancel_pending_speech()
-        status = self.speech.status()
-        if not status["ready"]:
-            self.speechNotice.emit(status["detail"])
-            return False
         try:
             self.speech.start_recording()
         except SpeechError as exc:
             self.speechNotice.emit(str(exc))
             return False
         self._speech_generation += 1
-        self._utterance_counter += 1
-        self._active_utterance = self._utterance_counter
         self._listening = True
         self._speech_timer.start()
         self.speechChanged.emit()
@@ -928,22 +830,19 @@ class AppController(QObject):
         self._listening = False
         self._transcribing = True
         self._speech_timer.stop()
-        self._speech_cancel = threading.Event()
+        cancel = self._speech_cancel = Cancel()
         generation = self._speech_generation
-        utterance = self._active_utterance
-        cancel = self._speech_cancel
         self.speechChanged.emit()
 
         def work() -> None:
+            text = error = ""
             try:
-                text = self.speech.stop_recording_and_transcribe(cancel_event=cancel)
+                text = self.speech.stop_recording_and_transcribe(cancel)
             except SpeechError as exc:
-                self._speechFinished.emit(utterance, "", str(exc))
+                error = str(exc)
             except Exception as exc:
-                self._speechFinished.emit(utterance, "", f"Transcription failed: {exc}")
-            else:
-                if generation == self._speech_generation:
-                    self._speechFinished.emit(utterance, text, "")
+                error = f"Transcription failed ({type(exc).__name__})."
+            self._speechFinished.emit(generation, text, error)
 
         threading.Thread(target=work, name="windwake-speech", daemon=True).start()
 
@@ -965,51 +864,31 @@ class AppController(QObject):
                 pass
             self.speechChanged.emit()
         elif self._transcribing:
+            self._speech_generation += 1
+            self._transcribing = False
             self._speech_cancel.set()
+            self.speechChanged.emit()
 
-    def _handle_speech_finished(self, utterance: int, text: str, error: str) -> None:
+    def _handle_speech_finished(self, generation: int, text: str, error: str) -> None:
+        if generation != self._speech_generation:  # cancelled meanwhile
+            return
         self._transcribing = False
-        self._speech_timer.stop()
         self.speechChanged.emit()
-        if utterance != self._active_utterance:
-            return
         if error:
-            if "cancelled" not in error.lower():
-                self.speechNotice.emit(error)
+            self.speechNotice.emit(error)
             return
-        decision = self.intake.receive(text, f"utt-{utterance}", is_final=True, busy=self.engine.is_active)
-        if decision.kind == "ignore":
-            return
-        if decision.kind == "blocked":
-            self.speechNotice.emit(decision.reason or "That spoken request was blocked.")
-            return
-        if decision.kind == "stop":
-            if self.engine.is_active:
-                self.engine.stop("Stopped by voice.")
-            else:
-                self.cancel_pending_speech()
-                self.speechPreview.emit("")
-            return
-        if decision.kind == "preview" and decision.text:
-            self.cancel_pending_speech()
-            self._pending_speech_text = decision.text
-            self.speechPreview.emit(decision.text)
-            self._speech_auto_timer.start()
-
-    def _commit_speech_preview(self) -> None:
-        text = self._pending_speech_text
-        self._pending_speech_text = None
-        if not text:
-            return
-        self.speechPreview.emit("")
-        self.submit_request(text)
-
-    def cancel_pending_speech(self) -> None:
-        self._speech_auto_timer.stop()
-        self._pending_speech_text = None
-
-    def has_pending_speech_preview(self) -> bool:
-        return self._pending_speech_text is not None
+        said = heard(text)
+        task = self.engine.snapshot()
+        if said.kind == "stop":
+            self.engine.stop("Stopped by voice.")
+        elif task.question and said.kind != "nothing":
+            self.answer_question(text)
+        elif said.kind in ("consent", "blocked"):
+            self.speechNotice.emit(said.text)
+        elif said.kind == "request" and task.is_active:
+            self.speechNotice.emit("A task is running. Say “stop” first.")
+        elif said.kind == "request":
+            self.submit_request(said.text)
 
     def speech_elapsed(self) -> float:
         return self.speech.elapsed_seconds()
@@ -1019,10 +898,6 @@ class AppController(QObject):
             return False
         if self._listening or self._transcribing:
             self.notice.emit("Stop the main microphone first.")
-            return False
-        status = self.speech.status()
-        if not status["ready"]:
-            self.speechNotice.emit(status["detail"])
             return False
         try:
             self.speech.start_recording()
@@ -1040,16 +915,16 @@ class AppController(QObject):
         self._test_recording = False
         self._test_transcribing = True
         self._speech_timer.stop()
-        self._test_cancel = threading.Event()
+        cancel = self._test_cancel = Cancel()
         self.speechChanged.emit()
 
         def work() -> None:
             try:
-                text = self.speech.stop_recording_and_transcribe(cancel_event=self._test_cancel)
+                text = self.speech.stop_recording_and_transcribe(cancel)
             except SpeechError as exc:
                 self._speechTestDone.emit("", str(exc))
             except Exception as exc:
-                self._speechTestDone.emit("", f"Transcription failed: {exc}")
+                self._speechTestDone.emit("", f"Transcription failed ({type(exc).__name__}).")
             else:
                 self._speechTestDone.emit(text, "")
 
@@ -1065,7 +940,7 @@ class AppController(QObject):
                 pass
             self.speechChanged.emit()
         elif self._test_transcribing:
-            getattr(self, "_test_cancel", threading.Event()).set()
+            self._test_cancel.set()
 
     def _handle_speech_test_done(self, text: str, error: str) -> None:
         self._test_transcribing = False
@@ -1075,14 +950,13 @@ class AppController(QObject):
 
     # --- Lifecycle -----------------------------------------------------------
     def shutdown(self) -> None:
-        self.cancel_pending_speech()
         if self._listening or self._test_recording:
             try:
                 self.speech.cancel_recording()
             except Exception:
                 pass
-        elif self._transcribing or self._test_transcribing:
-            self._speech_cancel.set()
+        self._speech_cancel.set()
+        self._test_cancel.set()
         try:
             if self.hotkey is not None:
                 self.hotkey.stop()

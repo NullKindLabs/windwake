@@ -201,7 +201,7 @@ def test_atspi_perform_via_engine_loop(target):
     """End-to-end observe/decide/act with the real adapter and a scripted brain."""
     import threading
 
-    from windwake_desktop.core.engine import AgentLoop
+    from windwake_desktop.core.engine import AgentLoop, AgentTask
     from windwake_desktop.core.policy import Approvals
 
     adapter = _adapter_for(target)
@@ -211,7 +211,7 @@ def test_atspi_perform_via_engine_loop(target):
         def __init__(self):
             self.calls = 0
 
-        def reply(self, system, user, cancel_event=None):
+        def stream(self, system, user, cancel_event=None):
             self.calls += 1
             if self.calls == 1:
                 assert "Status: idle" in user
@@ -221,11 +221,12 @@ def test_atspi_perform_via_engine_loop(target):
 
                 match = re.search(r'\[(\d+)\] button "Press Me"', user)
                 assert match, user
-                return '{"do":"click","id":' + match.group(1) + '}', 10
-            return '{"do":"answer","text":"Pressed the button."}', 8
+                yield '{"do":"click","id":' + match.group(1) + '}'
+            else:
+                yield '{"do":"answer","text":"Pressed the button."}'
 
     try:
-        loop.start("press the button", granted=["gtk_target.py"], brain=Brain())
+        loop.begin("press the button", lambda: AgentTask(Brain(), granted=["gtk_target.py"]))
         deadline = time.monotonic() + 8
         while loop.snapshot().state not in ("finished", "stopped") and time.monotonic() < deadline:
             time.sleep(0.05)

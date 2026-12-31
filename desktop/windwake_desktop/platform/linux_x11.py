@@ -178,19 +178,34 @@ class X11Input:
         bytes_after = ctypes.c_ulong()
         prop = ctypes.c_void_p()
         status = x11.XGetWindowProperty(
-            display, window, atom, 0, 64, 0, 0, ctypes.byref(actual_type), ctypes.byref(actual_format),
+            display, window, atom, 0, 1024, 0, 0, ctypes.byref(actual_type), ctypes.byref(actual_format),
             ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
         )
         if status != 0 or not prop.value:
             return None
         try:
             if actual_format.value == 32:
-                count = min(nitems.value, 64)
+                count = min(nitems.value, 1024)
                 arr = ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))
                 return [int(arr[i]) for i in range(count)]
         finally:
             x11.XFree(prop)
         return None
+
+    def top_window_pid(self, own_pid: int) -> Optional[int]:
+        """The program whose window is highest, not counting our own."""
+        display = self._open()
+        if not display:
+            return None
+        try:
+            root = self._x11.XRootWindow(display, self._x11.XDefaultScreen(display))
+            for window in reversed(self._get_property_longs(display, root, "_NET_CLIENT_LIST_STACKING") or []):
+                pid = (self._get_property_longs(display, window, "_NET_WM_PID") or [0])[0]
+                if pid and pid != own_pid:
+                    return pid
+            return None
+        finally:
+            self._x11.XCloseDisplay(display)
 
     def _geometry_area(self, display, window: int) -> int:
         root = ctypes.c_ulong()

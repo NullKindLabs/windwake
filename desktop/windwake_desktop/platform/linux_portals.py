@@ -18,8 +18,8 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from ..core.types import Problem
-from .keys import EVDEV_CHORDS, EVDEV_PAGE_DOWN, EVDEV_PAGE_UP
+from ..core.types import AgentKey, Problem
+from .keys import EVDEV_CHORDS
 
 PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop"
@@ -407,7 +407,7 @@ class PortalClient:
         self.press_evdev_chord(EVDEV_CHORDS[key])
 
     def scroll_evdev(self, direction: str) -> None:
-        self.press_evdev_chord((EVDEV_PAGE_UP if direction == "up" else EVDEV_PAGE_DOWN,))
+        self.press_agent_key(AgentKey.PAGE_UP if direction == "up" else AgentKey.PAGE_DOWN)
 
     def close_remote_keyboard(self) -> None:
         with self._lock:

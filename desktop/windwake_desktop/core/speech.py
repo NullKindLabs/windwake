@@ -1,13 +1,15 @@
 """Local speech-to-text using an external whisper.cpp CLI.
 
 No audio leaves this computer. Microphone capture only runs while explicitly
-started, writes a private temporary WAV, and deletes it after transcription.
+started, ends by itself when the user stops talking, writes a private temporary
+WAV, and deletes it after transcription.
 No model weights are bundled or downloaded automatically.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -15,13 +17,13 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
+from array import array
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .privacy import redact, sanitized_excerpt
+from .privacy import sanitized_excerpt
 from .storage import app_data_dir
-from .types import Problem
+from .types import Cancel, Problem
 
 
 class SpeechError(Problem):
@@ -96,10 +98,50 @@ def find_model(configured: str = "", env: Optional[dict[str, str]] = None) -> Op
     return None
 
 
+# What whisper writes for a sound that is no speech: "[BLANK_AUDIO]", "(music)", "*sighs*".
+_NO_SPEECH = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]")
+
+
+class Quiet:
+    """Hears in the level of the sound when somebody has finished talking."""
+
+    PAUSE = 1.2  # seconds of silence after speech; shorter ones are for thinking
+    NOTHING = 10.0  # seconds without any speech
+
+    def __init__(self) -> None:
+        self._floor = 400.0  # how loud the room is; learned from its quietest moment
+        self._speech = 0.0
+        self._silence = 0.0
+
+    def hear(self, sound: bytes, rate: int = 16000) -> None:
+        """`sound` is what has been recorded since the last call: 16 bit, one channel."""
+        samples = array("h", sound[: len(sound) // 2 * 2])
+        if not samples:
+            return
+        some = samples[::8]
+        level = (sum(v * v for v in some) / len(some)) ** 0.5
+        seconds = len(samples) / rate
+        self._floor = min(self._floor, max(level, 40.0))
+        if level > max(250.0, self._floor * 3):
+            self._speech += seconds
+            self._silence = 0.0
+        else:
+            self._silence += seconds
+
+    @property
+    def is_over(self) -> bool:
+        return self._speech >= 0.25 and self._silence >= self.PAUSE
+
+    @property
+    def heard_nothing(self) -> bool:
+        return self._speech < 0.25 and self._silence >= self.NOTHING
+
+
 class SpeechService:
     """Finds local engine/model, records on demand, transcribes locally."""
 
     MAX_RECORDING_SECONDS = 30.0
+    TRANSCRIPTION_TIME = 120.0
 
     def __init__(
         self,
@@ -109,87 +151,47 @@ class SpeechService:
         recorder_factory: Optional[Callable[[], Any]] = None,
         env: Optional[dict[str, str]] = None,
     ) -> None:
-        self._configured_engine = engine_path
-        self._configured_model = model_path
-        self.language = (language or "auto").strip() or "auto"
         self._recorder_factory = recorder_factory
         self._env = env if env is not None else dict(os.environ)
         self._lock = threading.RLock()
-        self._active_recorder: Any = None
-        self._active_path: Optional[Path] = None
-        self._active_dir: Optional[Path] = None
-        self._started_at: Optional[float] = None
-        self._recording = False
-        self._transcribing = False
-        self._last_error: Optional[str] = None
+        self._recorder: Any = None
+        self._path: Optional[Path] = None
+        self._started_at = 0.0
+        self._quiet = Quiet()
+        self.configure(engine_path, model_path, language)
 
     # Configuration and capabilities ----------------------------------------
     def configure(self, engine_path: str = "", model_path: str = "", language: str = "auto") -> None:
-        with self._lock:
-            self._configured_engine = engine_path or ""
-            self._configured_model = model_path or ""
-            self.language = (language or "auto").strip() or "auto"
+        self._configured_engine = engine_path or ""
+        self._configured_model = model_path or ""
+        self.language = (language or "auto").strip() or "auto"
+        self.forget_status()
 
-    @property
-    def configured_engine(self) -> str:
-        return self._configured_engine
-
-    @property
-    def configured_model(self) -> str:
-        return self._configured_model
-
-    @property
-    def engine_path(self) -> Optional[str]:
-        return find_engine(self._configured_engine, self._env)
-
-    @property
-    def model_path(self) -> Optional[str]:
-        return find_model(self._configured_model, self._env)
-
-    @property
-    def engine_ready(self) -> bool:
-        return self.engine_path is not None
-
-    @property
-    def model_ready(self) -> bool:
-        return self.model_path is not None
-
-    @property
-    def is_ready(self) -> bool:
-        return self.engine_ready and self.model_ready
-
-    @property
-    def is_recording(self) -> bool:
-        with self._lock:
-            return self._recording
-
-    @property
-    def is_transcribing(self) -> bool:
-        with self._lock:
-            return self._transcribing
-
-    @property
-    def last_error(self) -> Optional[str]:
-        return self._last_error
-
-    @property
-    def model_name(self) -> str:
-        model = self.model_path
-        return Path(model).name if model else ""
+    def forget_status(self) -> None:
+        """The next `status` looks for the engine, the model and the microphone again."""
+        self._status: Optional[dict[str, Any]] = None
 
     def status(self) -> dict[str, Any]:
-        engine = self.engine_path
-        model = self.model_path
-        recorder = self._make_recorder_safe()
-        microphone = bool(recorder is not None and getattr(recorder, "available", False))
-        audio_description = getattr(recorder, "description", "") if recorder is not None else ""
+        """What is there. Looked up once: the windows ask for it all the time."""
+        status = self._status
+        if status is None:
+            status = self._status = self._look_up()
+        return dict(status)
+
+    def _look_up(self) -> dict[str, Any]:
+        engine = find_engine(self._configured_engine, self._env)
+        model = find_model(self._configured_model, self._env)
+        try:
+            recorder = self._make_recorder()
+            microphone, description = bool(recorder.available), str(recorder.description)
+        except Exception:
+            microphone, description = False, ""
         if engine and model:
-            state = "ready"
-            detail = "Local transcription is ready. Audio stays on this computer."
-        elif engine and not model:
+            state, detail = "ready", "Local transcription is ready. Audio stays on this computer."
+        elif engine:
             state = "needs_model"
             detail = "A whisper.cpp engine was found. Choose a ggml model file in Settings → Voice."
-        elif model and not engine:
+        elif model:
             state = "needs_engine"
             detail = "A model file was found. Install whisper.cpp or choose the whisper-cli executable."
         else:
@@ -204,16 +206,10 @@ class SpeechService:
             "model_found": bool(model),
             "ready": bool(engine and model),
             "microphone_available": microphone,
-            "microphone": audio_description,
+            "microphone": description,
             "language": self.language,
             "model_name": Path(model).name if model else "",
         }
-
-    def _make_recorder_safe(self) -> Any:
-        try:
-            return self._make_recorder()
-        except Exception:
-            return None
 
     def _make_recorder(self) -> Any:
         if self._recorder_factory is not None:
@@ -223,228 +219,125 @@ class SpeechService:
         return create_recorder()
 
     # Recording --------------------------------------------------------------
+    @property
+    def is_recording(self) -> bool:
+        return self._recorder is not None
+
     def start_recording(self) -> None:
-        if not self.is_ready:
-            raise SpeechError(self.status()["detail"])
+        """Returns at once. When the microphone turns out not to work, `problem` says so."""
+        if not self.status()["ready"]:
+            self.forget_status()
+            if not self.status()["ready"]:
+                raise SpeechError(self.status()["detail"])
         with self._lock:
-            if self._recording:
+            if self._recorder is not None:
                 return
-            self._last_error = None
             recorder = self._make_recorder()
-            if not getattr(recorder, "available", False):
+            if not recorder.available:
                 raise SpeechError("No microphone capture tool is available. Install PipeWire (pw-record) or ALSA (arecord).")
-            directory = Path(tempfile.mkdtemp(prefix="windwake-speech-"))
+            directory = Path(tempfile.mkdtemp(prefix="windwake-speech-"))  # readable by this user only
             try:
-                os.chmod(directory, 0o700)
-            except OSError:
-                pass
-            wav_path = directory / f"speech-{uuid.uuid4().hex}.wav"
-            try:
-                recorder.start(wav_path)
+                recorder.start(directory / "speech.wav")
             except Exception as exc:
-                self._cleanup_dir(directory)
+                shutil.rmtree(directory, ignore_errors=True)
                 raise SpeechError(f"Could not start the microphone: {exc}") from exc
-            self._active_recorder = recorder
-            self._active_path = wav_path
-            self._active_dir = directory
+            self._recorder, self._path = recorder, directory / "speech.wav"
             self._started_at = time.monotonic()
-            self._recording = True
+            self._quiet = Quiet()
 
     def elapsed_seconds(self) -> float:
+        return time.monotonic() - self._started_at if self._recorder is not None else 0.0
+
+    @property
+    def problem(self) -> str:
+        return getattr(self._recorder, "problem", None) or ""
+
+    def listen_on(self) -> str:
+        """Hears what has come in since the last call: "" to go on, "over" when the user has finished, or "nothing"."""
+        recorder = self._recorder
+        if recorder is None:
+            return ""
+        self._quiet.hear(recorder.new_sound())
+        if self._quiet.is_over or self.elapsed_seconds() >= self.MAX_RECORDING_SECONDS:
+            return "over"
+        return "nothing" if self._quiet.heard_nothing else ""
+
+    def _take_recorder(self) -> tuple[Any, Optional[Path]]:
         with self._lock:
-            if self._started_at is None:
-                return 0.0
-            return max(0.0, time.monotonic() - self._started_at)
+            recorder, path = self._recorder, self._path
+            self._recorder = self._path = None
+            return recorder, path
 
     def cancel_recording(self) -> None:
-        with self._lock:
-            recorder = self._active_recorder
-            directory = self._active_dir
-            self._active_recorder = None
-            self._active_path = None
-            self._active_dir = None
-            self._started_at = None
-            self._recording = False
-        if recorder is not None:
-            try:
-                recorder.abort()
-            except Exception:
-                pass
-        if directory is not None:
-            self._cleanup_dir(directory)
+        recorder, path = self._take_recorder()
+        if recorder is None or path is None:
+            return
+        try:
+            recorder.abort()
+        finally:
+            shutil.rmtree(path.parent, ignore_errors=True)
 
-    def stop_recording_and_transcribe(self, cancel_event: Any = None) -> str:
-        with self._lock:
-            if not self._recording or self._active_recorder is None:
-                raise SpeechError("The microphone is not recording.")
-            self._recording = False
-            recorder = self._active_recorder
-            wav_path = self._active_path
-            directory = self._active_dir
-            self._active_recorder = None
-            self._active_path = None
-            self._active_dir = None
-            self._started_at = None
-            self._transcribing = True
+    def stop_recording_and_transcribe(self, cancel: Optional[Cancel] = None) -> str:
+        recorder, path = self._take_recorder()
+        if recorder is None or path is None:
+            raise SpeechError("The microphone is not recording.")
         try:
             try:
-                recorded = recorder.stop()
+                recorder.stop()
             except Exception as exc:
-                self._last_error = str(exc)
                 raise SpeechError(f"Recording failed: {exc}") from exc
-            if recorded is not None:
-                wav_path = Path(recorded)
-            if wav_path is None or directory is None:
-                raise SpeechError("No audio was captured.")
-            return self._transcribe_in_directory(wav_path, directory, cancel_event)
+            return self.transcribe_file(path, cancel)
         finally:
-            with self._lock:
-                self._transcribing = False
-            if directory is not None:
-                self._cleanup_dir(directory)
-
-    @staticmethod
-    def _cleanup_dir(directory: Path) -> None:
-        try:
-            for child in directory.iterdir():
-                try:
-                    child.unlink()
-                except OSError:
-                    pass
-            directory.rmdir()
-        except OSError:
-            pass
-
-    def _transcribe_in_directory(self, wav_path: Path, directory: Path, cancel_event: Any = None) -> str:
-        try:
-            return self.transcribe_file(wav_path, cancel_event=cancel_event, cleanup_dir=directory)
-        except SpeechError as exc:
-            self._last_error = str(exc)
-            raise
-        finally:
-            # The temporary WAV never outlives the transcription call.
-            try:
-                wav_path.unlink()
-            except OSError:
-                pass
+            shutil.rmtree(path.parent, ignore_errors=True)  # the sound never outlives this call
 
     # Transcription ----------------------------------------------------------
-    def transcribe_file(self, wav_path: Path, cancel_event: Any = None, cleanup_dir: Optional[Path] = None) -> str:
-        engine = self.engine_path
-        model = self.model_path
-        if not engine:
-            raise SpeechError("A local whisper.cpp engine (whisper-cli) is not configured. Set it in Settings → Voice.")
-        if not model:
-            raise SpeechError("A local whisper model file is not configured. Set it in Settings → Voice.")
+    def transcribe_file(self, wav_path: Path, cancel: Optional[Cancel] = None) -> str:
+        cancel = cancel or Cancel()
+        status = self.status()
+        if not status["ready"]:
+            raise SpeechError(status["detail"])
+        if not wav_path.is_file() or wav_path.stat().st_size <= 44:
+            raise SpeechError("No audio was captured. Check the microphone and try again.")
+        threads = max(4, min(8, (os.cpu_count() or 4) // 2))
+        argv = [status["engine_path"], "-m", status["model_path"], "-f", str(wav_path), "-l", self.language, "-nt", "-t", str(threads)]
         try:
-            if not wav_path.is_file() or wav_path.stat().st_size <= 44:
-                raise SpeechError("No audio was captured. Check the microphone and try again.")
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=sanitized_subprocess_env(),
+                cwd=str(wav_path.parent),
+                start_new_session=sys.platform != "win32",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         except OSError as exc:
-            raise SpeechError("No audio was captured. Check the microphone and try again.") from exc
-        if cancel_event is not None and cancel_event.is_set():
-            raise SpeechError("Transcription cancelled.")
-
-        work_dir = Path(tempfile.mkdtemp(prefix="windwake-whisper-", dir=str(cleanup_dir) if cleanup_dir else None))
-        try:
-            os.chmod(work_dir, 0o700)
-        except OSError:
-            pass
-        prefix = work_dir / "transcript"
-        language = self.language or "auto"
-        argv = [
-            engine,
-            "-m",
-            model,
-            "-f",
-            str(wav_path),
-            "-otxt",
-            "-of",
-            str(prefix),
-            "-l",
-            language,
-            "-nt",
-        ]
-        env = sanitized_subprocess_env()
-        creationflags = 0
-        if sys.platform == "win32":
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        stdout_path = work_dir / "stdout.log"
-        stderr_path = work_dir / "stderr.log"
-        try:
-            stdout_f = open(stdout_path, "wb")
-            stderr_f = open(stderr_path, "wb")
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_f,
-                    stderr=stderr_f,
-                    env=env,
-                    cwd=str(work_dir),
-                    shell=False,
-                    start_new_session=(sys.platform != "win32"),
-                    creationflags=creationflags,
-                )
-            finally:
-                stdout_f.close()
-                stderr_f.close()
-        except OSError as exc:
-            self._cleanup_dir(work_dir)
             raise SpeechError(f"Could not run the local transcription engine: {exc}") from exc
-
-        started = time.monotonic()
-        timeout = 120.0
         try:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    self._terminate(proc)
-                    raise SpeechError("Transcription cancelled.")
-                code = proc.poll()
-                if code is not None:
-                    break
-                if time.monotonic() - started > timeout:
-                    self._terminate(proc)
-                    raise SpeechError("Local transcription took too long and was stopped.")
-                time.sleep(0.05)
+            with cancel.stopping(lambda: self._end(proc)):
+                said, errors = proc.communicate(timeout=self.TRANSCRIPTION_TIME)
+        except subprocess.TimeoutExpired:
+            raise SpeechError("Local transcription took too long and was stopped.") from None
         finally:
             if proc.poll() is None:
-                self._terminate(proc)
-
-        try:
-            stdout_b = stdout_path.read_bytes()[:65536] if stdout_path.is_file() else b""
-            stderr_b = stderr_path.read_bytes()[:65536] if stderr_path.is_file() else b""
-            if proc.returncode != 0:
-                excerpt = sanitized_excerpt(stderr_b or stdout_b or b"", 240)
-                raise SpeechError("Local transcription failed." + (f" {excerpt}" if excerpt else ""))
-            txt_path = prefix.with_suffix(".txt")
-            text = ""
-            if txt_path.is_file():
-                try:
-                    text = txt_path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    text = ""
-            if not text.strip() and stdout_b:
-                text = stdout_b.decode("utf-8", errors="replace")
-            cleaned = " ".join(text.split())
-            if len(cleaned) > 2000:
-                cleaned = cleaned[:2000]
-            if not cleaned:
-                raise SpeechError("The local transcription engine returned no text. Try speaking again.")
-            return cleaned
-        finally:
-            self._cleanup_dir(work_dir)
+                self._end(proc)
+                proc.communicate()
+        if cancel.is_set():
+            raise SpeechError("Transcription cancelled.")
+        if proc.returncode != 0:
+            excerpt = sanitized_excerpt(errors or said, 240)
+            raise SpeechError("Local transcription failed." + (f" {excerpt}" if excerpt else ""))
+        text = " ".join(_NO_SPEECH.sub(" ", said.decode("utf-8", errors="replace")).split())[:2000]
+        if not any(ch.isalnum() for ch in text):
+            raise SpeechError("No words were heard. Try speaking again.")
+        return text
 
     @staticmethod
-    def _terminate(proc: subprocess.Popen) -> None:
+    def _end(proc: "subprocess.Popen[bytes]") -> None:
         try:
             if sys.platform != "win32":
-                os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(proc.pid, signal.SIGKILL)  # it only reads one file, so there is nothing to tidy up
             else:
-                proc.terminate()
-            proc.wait(timeout=1.5)
-        except Exception:
-            try:
                 proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
+        except OSError:
+            pass

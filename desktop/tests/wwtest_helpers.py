@@ -3,7 +3,8 @@ import time
 from typing import Callable, Optional
 
 from windwake_desktop.core.engine import AgentLoop, TaskSnapshot
-from windwake_desktop.core.types import AgentStep, Problem, ScreenControl, ScreenState
+from windwake_desktop.core.intake import WebSearch
+from windwake_desktop.core.types import AgentStep, ScreenControl, ScreenState
 
 
 def wait_until(predicate: Callable[[], bool], timeout: float = 4.0, interval: float = 0.01) -> bool:
@@ -15,73 +16,80 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 4.0, interval: fl
     return predicate()
 
 
-class Collector:
-    def __init__(self) -> None:
-        self.snapshots: list[TaskSnapshot] = []
-        self._lock = threading.Lock()
-
-    def __call__(self, snapshot: TaskSnapshot) -> None:
-        with self._lock:
-            self.snapshots.append(snapshot)
-
-    @property
-    def latest(self) -> Optional[TaskSnapshot]:
-        with self._lock:
-            return self.snapshots[-1] if self.snapshots else None
-
-
 class ScriptedWorld:
+    """Shows one screen after another: the next one after each step. A list stands for a screen that is still
+    loading: every look sees the next of its pictures."""
+
     def __init__(self, screens=None, apps=None):
         self.screens = list(screens or [ScreenState(app="Calculator", window="Calculator", lines=(ScreenControl(1, "button", "1"),))])
         self.apps = list(apps or ["Calculator", "Notes", "TextEdit", "Firefox", "Files"])
         self.performed: list[tuple[AgentStep, ScreenState]] = []
+        self.quick_steps: list[AgentStep] = []
         self.perform_error: Optional[Exception] = None
         self.on_perform = None
         self.observe_count = 0
+        self.opens_after = 0  # how often an app is asked for before its window is there
+        self._frame = (0, 0)
+
+    @property
+    def steps(self):
+        return [step for step, _ in self.performed]
+
+    def begin(self, cancel):
+        self.cancel = cancel
 
     def resolve_app(self, name):
-        for app in self.apps:
-            if app.lower() == name.lower():
-                return app
-        return None
+        return next((app for app in self.apps if app.lower() == name.lower()), None)
+
+    def bring_to_front(self, name):
+        self.opens_after -= 1
+        return self.opens_after < 0
 
     def observe(self):
         self.observe_count += 1
-        index = min(self.observe_count - 1, len(self.screens) - 1)
-        return self.screens[index]
+        index = min(len(self.performed), len(self.screens) - 1)
+        screen = self.screens[index]
+        if isinstance(screen, list):
+            at = self._frame[1] if self._frame[0] == index else 0
+            self._frame = (index, at + 1)
+            return screen[min(at, len(screen) - 1)]
+        return screen
+
+    def quick(self, step):
+        self.quick_steps.append(step)
+        if self.perform_error:
+            raise self.perform_error
 
     def perform(self, step, screen):
         self.performed.append((step, screen))
         if self.on_perform:
             self.on_perform(step, screen, self)
         if self.perform_error:
-            raise self.perform_error
+            error, self.perform_error = self.perform_error, None
+            raise error
 
 
 class ScriptedBrain:
+    """Plays its replies in order. A list is a reply that comes in pieces."""
+
     def __init__(self, replies):
         self.replies = list(replies)
         self.prompts: list[tuple[str, str]] = []
-        self.calls = 0
-        self.on_reply = None
 
-    def reply(self, system, user, cancel_event=None):
+    @property
+    def calls(self):
+        return len(self.prompts)
+
+    def stream(self, system, user, cancel_event=None):
         self.prompts.append((system, user))
-        self.calls += 1
-        if self.on_reply:
-            result = self.on_reply(self.calls, cancel_event)
-            if result is not None:
-                return result
-        if not self.replies:
-            return '{"do":"answer","text":"done"}', 1
-        item = self.replies.pop(0)
+        item = self.replies.pop(0) if self.replies else '{"do":"answer","text":"done"}'
         if callable(item):
             item = item(cancel_event)
         if isinstance(item, Exception):
             raise item
-        if isinstance(item, str):
-            return item, 3
-        return item
+        for piece in item if isinstance(item, list) else [item]:
+            yield piece() if callable(piece) else piece
+        yield 3
 
 
 def wait_state(loop: AgentLoop, states, timeout: float = 4.0) -> TaskSnapshot:
@@ -101,7 +109,7 @@ class StubAdapter:
         self.launched: list[str] = []
         self.opened_urls: list[str] = []
         self.performed: list[AgentStep] = []
-        self.on_status = None
+        self.quick_steps: list[AgentStep] = []
         self.launch_error = None
         self.open_error = None
         self.caps = None
@@ -131,26 +139,32 @@ class StubAdapter:
         return ScreenState(app="Desktop", window="", lines=("(no app window is open for this task yet; open the app you need)",))
 
     def perform(self, step, screen):
+        if step.kind == "open":
+            if self.launch_error:
+                raise self.launch_error
+            self.launched.append(step.app)
+            return
+        if step.kind in ("url", "search"):
+            if self.open_error:
+                raise self.open_error
+            self.opened_urls.append(step.url or WebSearch.url_for(step.text))
         self.performed.append(step)
-        if self.on_status:
-            self.on_status("Reading the front window")
         if self.screens:
             # Advance to the next scripted screen after each action.
             self._screen_index = getattr(self, "_screen_index", 0) + 1
             self.observe_calls = min(self._screen_index, len(self.screens) - 1)
 
-    def launch_app(self, name):
-        if self.launch_error:
-            raise self.launch_error
-        self.launched.append(name)
+    def begin(self, cancel):
+        pass
 
-    def open_url(self, url):
-        if self.open_error:
-            raise self.open_error
-        self.opened_urls.append(url)
+    def note_front(self):
+        pass
 
-    def front_app_name(self):
-        return None
+    def bring_to_front(self, name):
+        return True
+
+    def quick(self, step):
+        self.quick_steps.append(step)
 
     def capabilities(self):
         from windwake_desktop.platform.base import Capability
@@ -187,7 +201,7 @@ class StubRecorder:
 
 
 class FakeSpeech:
-    """SpeechService-compatible stub that returns scripted transcripts (no audio/subprocess)."""
+    """SpeechService without sound: `heard` is what `listen_on` says next, `next_transcript` what was spoken."""
 
     MAX_RECORDING_SECONDS = 30.0
 
@@ -195,106 +209,60 @@ class FakeSpeech:
         self.ready = ready
         self.next_transcript = next_transcript
         self.next_error = None
-        self.engine_path = "/fake/whisper-cli" if ready else ""
-        self.model_path = "/fake/ggml.bin" if ready else ""
-        self.language = "en"
-        self.last_error = ""
-        self.configured = (self.engine_path, self.model_path, self.language)
+        self.heard = ""
+        self.problem = ""
+        self.configured = ("/fake/whisper-cli", "/fake/ggml.bin", "en") if ready else ("", "", "en")
         self.recording = False
-        self.transcribing = False
-        self.started_count = 0
         self.cancelled_count = 0
 
     def configure(self, engine_path="", model_path="", language="auto"):
         self.configured = (engine_path, model_path, language)
-        self.engine_path = engine_path
-        self.model_path = model_path
-        self.language = language
         self.ready = bool(engine_path.strip() and model_path.strip())
+
+    def forget_status(self):
+        pass
+
+    def status(self):
+        engine, model, language = self.configured
+        return {
+            "state": "ready" if self.ready else "needs_setup",
+            "detail": "Local transcription is ready." if self.ready else "Local speech is not set up; typing works without it.",
+            "engine_path": engine,
+            "engine_found": self.ready,
+            "model_path": model,
+            "model_found": self.ready,
+            "ready": self.ready,
+            "microphone_available": True,
+            "microphone": "Stub microphone",
+            "language": language,
+            "model_name": "ggml-fake.bin" if self.ready else "",
+        }
 
     @property
     def is_recording(self):
         return self.recording
 
-    @property
-    def is_transcribing(self):
-        return self.transcribing
-
-    @property
-    def configured_engine(self):
-        return self.engine_path
-
-    @property
-    def configured_model(self):
-        return self.model_path
-
-    @property
-    def is_ready(self):
-        return self.ready
-
-    @property
-    def engine_ready(self):
-        return bool(self.engine_path)
-
-    @property
-    def model_ready(self):
-        return bool(self.model_path)
-
-    def status(self):
-        if self.ready:
-            return {
-                "state": "ready",
-                "detail": "Local transcription is ready. Audio stays on this computer.",
-                "engine_path": self.engine_path,
-                "engine_found": True,
-                "model_path": self.model_path,
-                "model_found": True,
-                "ready": True,
-                "microphone_available": True,
-                "microphone": "Stub microphone",
-                "language": self.language,
-                "model_name": "ggml-fake.bin",
-            }
-        return {
-            "state": "needs_setup",
-            "detail": "Local speech is not set up. Install whisper.cpp and choose a model; typing works without it.",
-            "engine_path": self.engine_path,
-            "engine_found": False,
-            "model_path": self.model_path,
-            "model_found": False,
-            "ready": False,
-            "microphone_available": True,
-            "microphone": "Stub microphone",
-            "language": self.language,
-            "model_name": "",
-        }
-
     def start_recording(self):
-        if not self.ready:
-            from windwake_desktop.core.speech import SpeechError
+        from windwake_desktop.core.speech import SpeechError
 
+        if not self.ready:
             raise SpeechError(self.status()["detail"])
-        self.started_count += 1
         self.recording = True
+        self.heard = ""
+
+    def listen_on(self):
+        return self.heard
 
     def elapsed_seconds(self):
         return 0.4 if self.recording else 0.0
 
-    def stop_recording_and_transcribe(self, cancel_event=None):
+    def stop_recording_and_transcribe(self, cancel=None):
+        from windwake_desktop.core.speech import SpeechError
+
         self.recording = False
-        self.transcribing = True
-        try:
-            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
-                from windwake_desktop.core.speech import SpeechError
-
-                raise SpeechError("Transcription cancelled.")
-            if self.next_error:
-                from windwake_desktop.core.speech import SpeechError
-
-                raise SpeechError(self.next_error)
-            return self.next_transcript
-        finally:
-            self.transcribing = False
+        if self.next_error:
+            raise SpeechError(self.next_error)
+        return self.next_transcript
 
     def cancel_recording(self):
         self.recording = False

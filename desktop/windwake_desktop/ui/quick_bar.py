@@ -13,8 +13,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QSizePolicy,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -22,7 +20,7 @@ from PySide6.QtWidgets import (
 from ..core.task_phase import TaskPhase
 from .controller import AppController
 from .task_views import AgentCardView
-from .theme import qcolor, rgba, theme
+from .theme import rgba, theme
 from .widgets import (
     AirflowProgressLine,
     AirflowRibbon,
@@ -141,7 +139,6 @@ class QuickBarWindow(QWidget):
         self._notice_timer = QTimer(self)
         self._notice_timer.setSingleShot(True)
         self._notice_timer.timeout.connect(self._clear_notice)
-        self._observation = ""
         self._question_focused: Optional[str] = None
 
         self.setWindowTitle("Windwake")
@@ -227,14 +224,11 @@ class QuickBarWindow(QWidget):
 
         self.c.snapshotChanged.connect(self._on_snapshot)
         self.c.speechChanged.connect(self._on_speech_changed)
-        self.c.speechPreview.connect(self._on_speech_preview)
         self.c.providerChanged.connect(lambda _pid: self._refresh_footer())
         self.c.catalogChanged.connect(lambda _pid: self._refresh_footer())
         self.c.prefsChanged.connect(self._refresh_footer)
         self.c.notice.connect(self._on_notice)
         self.c.speechNotice.connect(self._on_notice)
-        self.c.observationStatusChanged.connect(self._on_observation_status)
-        self.c.historyChanged.connect(lambda: None)
         theme().changed.connect(self._on_theme_changed)
         self._refresh_footer()
         self._on_snapshot(self.c.snapshot())
@@ -300,7 +294,15 @@ class QuickBarWindow(QWidget):
         y = geo.y() + int(geo.height() * 0.16)
         self.move(x, y)
 
+    def show_beside(self) -> None:
+        """Shows that a task needs the user, and leaves the keyboard with the app they are in."""
+        self._position()
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.show()
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+
     def show_bar(self) -> None:
+        self.c.adapter.note_front()  # "undo" is meant for the app in front of which the bar opens
         self._position()
         self.show()
         self.raise_()
@@ -345,7 +347,6 @@ class QuickBarWindow(QWidget):
 
     # --- Prompt actions ------------------------------------------------------
     def _on_prompt_edited(self, _text: str) -> None:
-        self.c.cancel_pending_speech()
         self._clear_notice()
         self._refresh_prompt_state()
 
@@ -353,7 +354,6 @@ class QuickBarWindow(QWidget):
         text = self._prompt.text().strip()
         if not text or self.c.snapshot().is_active:
             return
-        self.c.cancel_pending_speech()
         if self.c.submit_request(text):
             self._prompt.clear()
         self._refresh_prompt_state()
@@ -386,7 +386,6 @@ class QuickBarWindow(QWidget):
         status = self.c.speech_status()
         listening = bool(status.get("listening"))
         transcribing = bool(status.get("transcribing"))
-        pending = self.c.has_pending_speech_preview()
         if snap.state != "idle":
             self._badge.hide()
             self._ribbon.set_live(False)
@@ -403,8 +402,8 @@ class QuickBarWindow(QWidget):
                 self._badge.set_state(TaskPhase.typing(), False)
             else:
                 self._badge.set_state(TaskPhase.idle(), False)
-            show_ribbon = listening and not transcribing and not pending
-            show_progress = transcribing or pending
+            show_ribbon = listening and not transcribing
+            show_progress = transcribing
             self._ribbon.setVisible(show_ribbon)
             self._ribbon.set_live(show_ribbon)
             self._progress.setVisible(show_progress)
@@ -425,13 +424,10 @@ class QuickBarWindow(QWidget):
             self._hint.setText(self._notice_text)
             set_tone(self._hint, "amber")
         elif listening:
-            self._hint.setText("Listening on this computer · click the microphone or press Esc to stop")
+            self._hint.setText("Listening on this computer · it starts when you stop talking · Esc cancels")
             set_tone(self._hint, "quiet")
         elif transcribing:
             self._hint.setText("Transcribing locally on this computer…")
-            set_tone(self._hint, "quiet")
-        elif self.c.has_pending_speech_preview():
-            self._hint.setText("Starting in a moment · type to edit, or press Esc to cancel")
             set_tone(self._hint, "quiet")
         elif has_draft:
             self._hint.setText("Press Return to run it · Esc clears the request")
@@ -458,7 +454,7 @@ class QuickBarWindow(QWidget):
             self._refresh_prompt_state()
         else:
             self._show_page(1)
-            self._card_view.set_snapshot(snap, self.c.privacy_label(), self._observation if snap.is_active else "")
+            self._card_view.set_snapshot(snap, self.c.privacy_label())
             if snap.question and self._question_focused != snap.question:
                 self._question_focused = snap.question
                 QTimer.singleShot(50, self._card_view.focus_answer)
@@ -466,30 +462,13 @@ class QuickBarWindow(QWidget):
                 self._question_focused = None
             # Bring the bar up when a task needs the user, even if it was hidden.
             if (snap.approval is not None or snap.question is not None) and not self.isVisible():
-                self.show_bar()
+                self.show_beside()
             self._refresh_header_chrome()
         self._refresh_size()
-
-    def _on_observation_status(self, text: str) -> None:
-        self._observation = text
-        snap = self.c.snapshot()
-        if self._page_index == 1 and snap.state != "idle":
-            self._card_view.set_snapshot(snap, self.c.privacy_label(), text if snap.is_active else "")
 
     def _on_speech_changed(self) -> None:
         if self._page_index == 0:
             self._refresh_prompt_state()
-
-    def _on_speech_preview(self, text: str) -> None:
-        if text:
-            if self._page_index != 0:
-                return
-            self._prompt.setText(text)
-            self._prompt.setFocus()
-        else:
-            if not self.c.has_pending_speech_preview() and self._page_index == 0:
-                self._prompt.clear()
-        self._refresh_prompt_state()
 
     def _on_notice(self, text: str) -> None:
         self._notice_text = text
@@ -527,7 +506,6 @@ class QuickBarWindow(QWidget):
             self._refresh_prompt_state()
             return
         if self._prompt.text().strip():
-            self.c.cancel_pending_speech()
             self._prompt.clear()
             self._clear_notice()
             self._refresh_prompt_state()

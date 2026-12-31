@@ -7,13 +7,10 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -24,9 +21,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..core.providers import (
     LOCAL,
-    OPENAI_COMPATIBLE,
     OPENCODE_CONSOLE,
     OPENCODE_GO,
     PROVIDERS,
@@ -35,7 +32,7 @@ from ..core.providers import (
 )
 from ..core.storage import app_data_dir
 from .controller import AppController
-from .theme import rgba, theme
+from .theme import theme
 from .widgets import AirflowBackdrop, AirflowComboBox, Card, Divider, PillButton, ToggleSwitch, make_label, set_tone
 
 
@@ -105,7 +102,7 @@ class SettingsDialog(QDialog):
             sidebar.addWidget(button)
             self._page_buttons[key] = button
         sidebar.addStretch(1)
-        about = make_label("Windwake desktop\n0.2.0", 11, 400, "quiet", wrap=True)
+        about = make_label(f"Windwake desktop\n{__version__}", 11, 400, "quiet", wrap=True)
         sidebar.addWidget(about)
         body.addLayout(sidebar)
 
@@ -317,11 +314,11 @@ class SettingsDialog(QDialog):
         layout.addWidget(card)
 
         card, card_layout = self._section_card("About")
-        card_layout.addWidget(make_label("Windwake desktop 0.2.0", 13, 500, "ink"))
+        card_layout.addWidget(make_label(f"Windwake desktop {__version__}", 13, 500, "ink"))
         card_layout.addWidget(
             make_label(
                 "Windows 11 and Linux desktop app: shared portable engine, native platform adapters and Airflow UI. "
-                "The existing macOS SwiftUI app is separate and unchanged. No telemetry or Windwake account.",
+                "No telemetry or Windwake account.",
                 12,
                 400,
                 "quiet",

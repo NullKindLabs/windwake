@@ -5,10 +5,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QKeySequence, QShortcut
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -22,9 +21,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.task_phase import PhaseKind, TaskPhase
+from ..core.task_phase import PhaseKind, TaskPhase, classify_stopped
 from .controller import Activity, AppController
-from .icons import glyph_icon, windwake_icon
+from .icons import windwake_icon
 from .task_views import AgentCardView, LogMark
 from .theme import qcolor, rgba, theme
 from .widgets import (
@@ -184,11 +183,7 @@ class HistoryRow(QFrame):
 
     @staticmethod
     def _looks_failed(reason: str) -> bool:
-        lower = reason.strip().lower()
-        if not lower:
-            return False
-        markers = ("stopped with esc", "stopped by voice", "stopped.", "stopped by user", "cancelled", "canceled", "replaced by a new task")
-        return not any(lower.startswith(marker) for marker in markers)
+        return classify_stopped(reason).kind == PhaseKind.FAILED
 
     def _result_text(self) -> str:
         result = self.item.result
@@ -219,7 +214,6 @@ class HomeWindow(QMainWindow):
         self._notice_timer = QTimer(self)
         self._notice_timer.setSingleShot(True)
         self._notice_timer.timeout.connect(self._clear_notice)
-        self._observation = ""
         self._question_focused_for: Optional[str] = None
         self._last_active = False
 
@@ -271,16 +265,15 @@ class HomeWindow(QMainWindow):
 
         # Controller wiring.
         self.c.snapshotChanged.connect(self._on_snapshot)
-        self.c.activityChanged.connect(self._rebuild_drawer)
+        self._drawer_due = False
+        self.c.activityChanged.connect(self._drawer_soon)
         self.c.prefsChanged.connect(self._on_prefs_changed)
         self.c.providerChanged.connect(self._on_provider_changed)
         self.c.catalogChanged.connect(self._on_provider_changed)
         self.c.capabilitiesChanged.connect(self._on_capabilities_changed)
         self.c.speechChanged.connect(self._on_speech_changed)
-        self.c.speechPreview.connect(self._on_speech_preview)
         self.c.speechNotice.connect(self._show_notice)
         self.c.notice.connect(self._show_notice)
-        self.c.observationStatusChanged.connect(self._on_observation_status)
         self.c.historyChanged.connect(self._on_capabilities_changed)
         self.c.themeChanged.connect(self._on_theme_changed)
         self.c.hotkeyStatusChanged.connect(self._refresh_footer)
@@ -435,6 +428,7 @@ class HomeWindow(QMainWindow):
         return row
 
     def _rebuild_drawer(self) -> None:
+        self._drawer_due = False
         self._clear_layout(self._drawer_layout)
         if not self.c.remote_notice_acknowledged():
             self._drawer_layout.addWidget(self._build_notice_banner())
@@ -511,7 +505,7 @@ class HomeWindow(QMainWindow):
         self.openSettingsRequested.emit(page)
 
     def _examples(self) -> list[tuple[str, str]]:
-        apps = self.c.installed_apps()
+        apps = self.c.known_apps()
         preferred = ["Firefox", "Google Chrome", "Files", "File Explorer", "Calculator", "Notepad", "TextEdit", "Visual Studio Code"]
         app = next((name for name in preferred if name in apps), apps[0] if apps else "Calculator")
         return [
@@ -635,13 +629,11 @@ class HomeWindow(QMainWindow):
             self._prompt.setFocus()
 
     def _fill_prompt(self, text: str) -> None:
-        self.c.cancel_pending_speech()
         self._prompt.setText(text)
         self._prompt.setFocus()
         self._refresh_idle_state()
 
     def _on_prompt_edited(self, _text: str) -> None:
-        self.c.cancel_pending_speech()
         self._clear_notice()
         self._refresh_idle_state()
 
@@ -649,7 +641,6 @@ class HomeWindow(QMainWindow):
         text = self._prompt.text().strip()
         if not text:
             return
-        self.c.cancel_pending_speech()
         if self._stack.currentIndex() != 0 and self.c.snapshot().is_active:
             return
         if self.c.submit_request(text):
@@ -659,7 +650,6 @@ class HomeWindow(QMainWindow):
     def _cancel_draft(self) -> None:
         if self.c._listening or self.c._transcribing:
             self.c.cancel_listening()
-        self.c.cancel_pending_speech()
         self._prompt.clear()
         self._clear_notice()
         self._refresh_idle_state()
@@ -681,7 +671,6 @@ class HomeWindow(QMainWindow):
             self._refresh_idle_state()
             return
         if self._prompt.text():
-            self.c.cancel_pending_speech()
             self._prompt.clear()
             self._clear_notice()
             self._refresh_idle_state()
@@ -692,7 +681,6 @@ class HomeWindow(QMainWindow):
         return
 
     def _run_again(self, request: str) -> None:
-        self.c.cancel_pending_speech()
         self.c.run_again(request)
 
     def _show_notice(self, text: str) -> None:
@@ -719,7 +707,7 @@ class HomeWindow(QMainWindow):
             self._stack.setCurrentIndex(1)
             self._stack.updateGeometry()
             self._update_active_margins()
-            self._card.set_snapshot(snap, self.c.privacy_label(), self._observation if snap.is_active else "")
+            self._card.set_snapshot(snap, self.c.privacy_label())
             if snap.question and self._question_focused_for != snap.question:
                 self._question_focused_for = snap.question
                 QTimer.singleShot(50, self._card.focus_answer)
@@ -727,28 +715,28 @@ class HomeWindow(QMainWindow):
                 self._question_focused_for = None
         if active != self._last_active:
             self._last_active = active
-            self._rebuild_drawer()
+            self._drawer_soon()
         self._refresh_footer()
         self._refresh_header_badge()
 
-    def _on_observation_status(self, text: str) -> None:
-        self._observation = text
-        snap = self.c.snapshot()
-        if self._stack.currentIndex() == 1 and snap.state != "idle":
-            self._card.set_snapshot(snap, self.c.privacy_label(), text if snap.is_active else "")
+    def _drawer_soon(self) -> None:
+        """Rebuilds the drawer once, after everything that is being told right now."""
+        if not self._drawer_due:
+            self._drawer_due = True
+            QTimer.singleShot(0, self._rebuild_drawer)
 
     def _on_provider_changed(self, _provider_id: str) -> None:
         self._refresh_footer()
-        self._rebuild_drawer()
+        self._drawer_soon()
 
     def _on_capabilities_changed(self) -> None:
-        self._rebuild_drawer()
+        self._drawer_soon()
         self._refresh_footer()
 
     def _on_prefs_changed(self) -> None:
         self._refresh_footer()
         self._update_appearance_button()
-        self._rebuild_drawer()
+        self._drawer_soon()
 
     def _on_theme_changed(self) -> None:
         self._apply_theme()
@@ -775,18 +763,7 @@ class HomeWindow(QMainWindow):
         self._refresh_idle_state()
         self._refresh_footer()
         self._refresh_header_badge()
-        self._rebuild_drawer()
-
-    def _on_speech_preview(self, text: str) -> None:
-        if text:
-            self._prompt.setText(text)
-            if self._stack.currentIndex() == 0:
-                self._prompt.setFocus()
-        else:
-            # Clear only when the prompt still holds the voice preview or was committed.
-            if not self.c.has_pending_speech_preview() and self._stack.currentIndex() == 0:
-                self._prompt.clear()
-        self._refresh_idle_state()
+        self._drawer_soon()
 
     def _refresh_footer(self) -> None:
         narrow = self.width() < 600
@@ -844,13 +821,13 @@ class HomeWindow(QMainWindow):
         listening = bool(busy_voice.get("listening"))
         transcribing = bool(busy_voice.get("transcribing"))
         has_draft = bool(text.strip())
-        show_progress = transcribing or self.c.has_pending_speech_preview()
+        show_progress = transcribing
         self._ribbon.setVisible(not show_progress)
         self._ribbon.set_live(listening and not show_progress)
         self._idle_progress_wrap.setVisible(show_progress)
         self._idle_progress.set_active(show_progress)
         self._mic_button.set_live(listening)
-        self._cancel_button.setVisible(listening or transcribing or has_draft or self.c.has_pending_speech_preview())
+        self._cancel_button.setVisible(listening or transcribing or has_draft)
         self._cancel_button.setText("Stop" if (listening or transcribing) else "Cancel")
         self._run_button.setVisible(has_draft and not transcribing)
         self._mic_button.setVisible(not has_draft)
@@ -862,11 +839,9 @@ class HomeWindow(QMainWindow):
         else:
             status = self.c.speech_status()
             if listening:
-                hint = "Listening on this computer · click the microphone or press Esc to stop"
+                hint = "Listening on this computer · it starts when you stop talking · Esc cancels"
             elif transcribing:
                 hint = "Transcribing locally on this computer…"
-            elif self.c.has_pending_speech_preview():
-                hint = "Starting in a moment · keep talking, type to edit, or press Esc to cancel"
             elif has_draft:
                 hint = "Press Return to run it. Local commands like “Open Notes” work without an AI provider."
             elif not status["ready"]:

@@ -14,14 +14,13 @@ from windwake_desktop.core.engine import TaskSnapshot
 from windwake_desktop.core.providers import LOCAL, OPENAI_COMPATIBLE, ProviderSettings
 from windwake_desktop.core.storage import MemorySecretStore, PreferencesStore
 from windwake_desktop.core.task_phase import ApprovalDetails, TaskPhase
-from windwake_desktop.core.types import ControlKind, ScreenControl, ScreenState
+from windwake_desktop.core.types import ControlKind, Problem, ScreenControl, ScreenState
 from windwake_desktop.ui.controller import AppController
 from windwake_desktop.ui.home_window import HomeWindow
 from windwake_desktop.ui.quick_bar import QuickBarWindow
 from windwake_desktop.ui.settings_dialog import SettingsDialog
 from windwake_desktop.ui.theme import theme
 from wwtest_helpers import (
-    Collector,
     FakeSpeech,
     ScriptedBrain,
     ScriptedWorld,
@@ -62,6 +61,10 @@ def find_button(root, text):
         if button.text().strip() == text:
             return button
     raise AssertionError(f"button {text!r} not found; have: {[b.text() for b in root.findChildren(QPushButton)]}")
+
+
+def wait_for_end(app, controller):
+    assert pump_until(app, lambda: controller.snapshot().state in ("finished", "stopped")), controller.snapshot()
 
 
 def test_home_renders_airflow_ui_and_theme_switching(qt_app, tmp_path, monkeypatch):
@@ -143,7 +146,7 @@ def test_local_commands_and_history_through_home(qt_app, tmp_path, monkeypatch):
         # Percentage is instant and local.
         QTest.keyClicks(home._prompt, "What is 15% of 8500?")
         QTest.keyClick(home._prompt, Qt.Key.Key_Return)
-        qt_app.processEvents()
+        wait_for_end(qt_app, controller)
         snap = controller.snapshot()
         assert snap.state == "finished"
         assert snap.answer == "15% of 8500 = 1275."
@@ -160,10 +163,10 @@ def test_local_commands_and_history_through_home(qt_app, tmp_path, monkeypatch):
         # Open app is local, no model needed.
         QTest.keyClicks(home._prompt, "Open Calculator")
         QTest.keyClick(home._prompt, Qt.Key.Key_Return)
-        qt_app.processEvents()
+        wait_for_end(qt_app, controller)
         assert adapter.launched == ["Calculator"]
         assert controller.snapshot().state == "finished"
-        assert "Opened Calculator" in controller.snapshot().answer
+        assert controller.snapshot().answer == "Calculator is open."
         # History shows both finished activities; run again launches a new activity.
         rows = [lbl.text() for lbl in home.findChildren(QLabel)]
         assert any("This session" in text for text in rows)
@@ -171,7 +174,7 @@ def test_local_commands_and_history_through_home(qt_app, tmp_path, monkeypatch):
         qt_app.processEvents()
         activity_before = len(controller.activity())
         home._run_again("Open Calculator")
-        qt_app.processEvents()
+        wait_for_end(qt_app, controller)
         assert len(controller.activity()) == activity_before + 1
         assert adapter.launched == ["Calculator", "Calculator"]
         find_button(home._card, "New request").click()
@@ -179,7 +182,7 @@ def test_local_commands_and_history_through_home(qt_app, tmp_path, monkeypatch):
         # Web search opens the fixed Google URL; nothing is sent by the app itself.
         QTest.keyClicks(home._prompt, "search for C++ & Swift")
         QTest.keyClick(home._prompt, Qt.Key.Key_Return)
-        qt_app.processEvents()
+        wait_for_end(qt_app, controller)
         assert adapter.opened_urls == ["https://www.google.com/search?q=C%2B%2B%20%26%20Swift"]
         assert controller.snapshot().state == "finished"
         # Clear history keeps the UI consistent.
@@ -204,7 +207,7 @@ def test_local_failures_and_blocked_apps_are_honest(qt_app, tmp_path, monkeypatc
         # Opening Terminal is never a local action and is blocked from the agent path too.
         QTest.keyClicks(home._prompt, "Open Terminal")
         QTest.keyClick(home._prompt, Qt.Key.Key_Return)
-        qt_app.processEvents()
+        wait_for_end(qt_app, controller)
         assert adapter.launched == []
         snap = controller.snapshot()
         assert snap.state == "stopped"
@@ -213,11 +216,11 @@ def test_local_failures_and_blocked_apps_are_honest(qt_app, tmp_path, monkeypatc
         find_button(home._card, "New request").click()
         qt_app.processEvents()
         # A launch error is reported, not swallowed.
-        adapter.launch_error = RuntimeError("launcher exploded")
+        adapter.launch_error = Problem("Calculator did not open.")
         QTest.keyClicks(home._prompt, "Open Calculator")
         QTest.keyClick(home._prompt, Qt.Key.Key_Return)
-        qt_app.processEvents()
-        assert "launcher exploded" in controller.snapshot().reason
+        wait_for_end(qt_app, controller)
+        assert controller.snapshot().reason == "Calculator did not open."
         assert controller.snapshot().phase.kind.value == "failed"
         # Empty or invalid input shows a notice in the hint and does not start anything.
         controller.submit_request("   ")
@@ -302,7 +305,7 @@ def test_agent_task_approval_question_pause_and_stop_ui(qt_app, tmp_path, monkey
         def slow_reply(cancel_event):
             started.set()
             gate.wait(3)
-            return '{"do":"click","id":2}', 5
+            return '{"do":"click","id":2}'
 
         brain2 = ScriptedBrain([slow_reply, '{"do":"answer","text":"Clicked one."}'])
         controller.providers.brain_for_task = lambda pid=None: V2Brain(brain2)
@@ -341,7 +344,7 @@ def test_agent_task_approval_question_pause_and_stop_ui(qt_app, tmp_path, monkey
 
                     raise Problem("Stopped.")
                 time.sleep(0.02)
-            return '{"do":"answer","text":"late"}', 1
+            return '{"do":"answer","text":"late"}'
 
         brain3 = ScriptedBrain([waiting_reply])
         controller.providers.brain_for_task = lambda pid=None: V2Brain(brain3)
@@ -375,8 +378,10 @@ class V2Brain:
     def __init__(self, inner):
         self.inner = inner
 
-    def reply(self, system, user, cancel_event=None):
-        return self.inner.reply(system, user, cancel_event)
+    is_remote = False
+
+    def stream(self, system, user, cancel=None):
+        return self.inner.stream(system, user, cancel)
 
 
 def test_quick_bar_prompt_and_auto_show_for_approval(qt_app, tmp_path, monkeypatch):
@@ -399,7 +404,7 @@ def test_quick_bar_prompt_and_auto_show_for_approval(qt_app, tmp_path, monkeypat
         # Local percentage works from the bar.
         QTest.keyClicks(bar._prompt, "What is 10% of 50?")
         QTest.keyClick(bar._prompt, Qt.Key.Key_Return)
-        qt_app.processEvents()
+        wait_for_end(qt_app, controller)
         snap = controller.snapshot()
         assert snap.state == "finished" and snap.answer == "10% of 50 = 5."
         assert bar._page_index == 1
@@ -431,78 +436,106 @@ def test_quick_bar_prompt_and_auto_show_for_approval(qt_app, tmp_path, monkeypat
         controller.shutdown()
 
 
-def test_voice_preview_auto_run_blocked_approval_and_stop(qt_app, tmp_path, monkeypatch):
-    speech = FakeSpeech(next_transcript="open Calculator")
+def speak(app, controller, speech, text):
+    """Says something and falls silent; nobody presses a button."""
+    speech.next_transcript = text
+    assert controller.start_listening()
+    speech.heard = "over"
+    assert pump_until(app, lambda: not controller.speech_status()["listening"] and not controller.speech_status()["transcribing"])
+
+
+def test_a_spoken_request_runs_as_soon_as_the_user_stops_talking(qt_app, tmp_path, monkeypatch):
+    speech = FakeSpeech()
     adapter = StubAdapter(apps=["Calculator", "Files"])
     controller = make_controller(tmp_path, monkeypatch, adapter=adapter, speech=speech)
     try:
-        controller.refresh_capabilities_sync()
         home = HomeWindow(controller)
-        home.resize(760, 840)
         home.show()
         qt_app.processEvents()
-        # Start listening from the UI; preview then auto-runs after the grace delay.
         home._mic_button.click()
-        qt_app.processEvents()
         assert controller.speech_status()["listening"] is True
         assert home._ribbon._live is True
         assert controller.start_listening() is False  # already listening
-        speech.next_transcript = "open Calculator"
-        home._mic_button.click()  # stop and transcribe
-        assert pump_until(qt_app, lambda: home._prompt.text() == "open Calculator", timeout=3.0)
-        # Typing cancels the pending voice preview instead of letting it run.
-        QTest.keyClicks(home._prompt, " please")
-        assert controller.has_pending_speech_preview() is False
-        time.sleep(1.35)
-        qt_app.processEvents()
-        assert adapter.launched == []
-        home._prompt.clear()
-        home._refresh_idle_state()
-        # Full voice preview auto-run.
-        speech.next_transcript = "open calculator"
-        controller.start_listening()
-        controller.stop_listening()
-        assert pump_until(qt_app, lambda: controller.has_pending_speech_preview(), timeout=3.0)
-        qt_app.processEvents()
-        assert home._prompt.text() == "open Calculator"
-        assert pump_until(qt_app, lambda: adapter.launched == ["Calculator"], timeout=3.0)
-        qt_app.processEvents()
-        assert controller.snapshot().state == "finished"
-        find_button(home._card, "New request").click()
-        qt_app.processEvents()
-        # A spoken "yes" is blocked, never treated as approval.
+        controller.cancel_listening()
+        assert speech.cancelled_count == 1 and not controller._speech_timer.isActive()
+
+        speak(qt_app, controller, speech, "Open calculator.")
+        wait_for_end(qt_app, controller)
+        assert adapter.launched == ["Calculator"]
+        assert not controller._speech_timer.isActive()  # nothing runs while the microphone is off
+
+        # "Yes" never allows anything, and silence turns the microphone off.
         notices = []
         controller.speechNotice.connect(notices.append)
-        speech.next_transcript = "yes"
-        controller.start_listening()
-        controller.stop_listening()
-        assert pump_until(qt_app, lambda: bool(notices), timeout=3.0)
-        assert any("voice approval" in note for note in notices)
-        assert controller.snapshot().state == "idle" or controller.snapshot().answer == "15% of 8500 = 1275."
-        # Spoken "stop" ends an active task.
-        import threading
+        speak(qt_app, controller, speech, "yes")
+        assert "does not allow" in notices[-1]
+        assert controller.start_listening()
+        speech.heard = "nothing"
+        assert pump_until(qt_app, lambda: len(notices) == 2)
+        assert not speech.recording and "Nothing was heard" in notices[-1]
+        home.close()
+    finally:
+        controller.shutdown()
 
-        def wait_for_cancel(cancel_event):
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                if cancel_event is not None and cancel_event.is_set():
-                    from windwake_desktop.core.types import Problem
 
-                    raise Problem("Stopped.")
-                time.sleep(0.02)
-            return '{"do":"answer","text":"late"}', 1
-
+def test_voice_stops_a_task_and_answers_its_question(qt_app, tmp_path, monkeypatch):
+    speech = FakeSpeech()
+    controller = make_controller(tmp_path, monkeypatch, speech=speech)
+    try:
         controller.providers.settings.models[LOCAL] = "local-test"
-        brain = ScriptedBrain([wait_for_cancel])
+        brain = ScriptedBrain(['{"do":"ask","text":"Which one?"}', '{"do":"ask","text":"And where?"}'])
         controller.providers.brain_for_task = lambda pid=None: V2Brain(brain)
         controller.submit_request("do something slow")
-        assert pump_until(qt_app, lambda: brain.calls == 1, timeout=3.0)
-        speech.next_transcript = "stop"
-        controller.start_listening()
-        controller.stop_listening()
-        assert pump_until(qt_app, lambda: controller.snapshot().state == "stopped", timeout=3.0)
+        assert pump_until(qt_app, lambda: controller.snapshot().question == "Which one?")
+        speak(qt_app, controller, speech, "The blue one.")
+        assert pump_until(qt_app, lambda: controller.snapshot().question == "And where?")
+        assert "The blue one." in brain.prompts[-1][1]
+        speak(qt_app, controller, speech, "stop")
+        assert controller.snapshot().state == "stopped"
         assert controller.snapshot().reason == "Stopped by voice."
+        assert controller.activity()[-1].outcome == "stopped"
+    finally:
+        controller.shutdown()
+
+
+def test_the_user_can_leave_a_question_to_the_agent(qt_app, tmp_path, monkeypatch):
+    controller = make_controller(tmp_path, monkeypatch)
+    try:
+        controller.providers.settings.models[LOCAL] = "local-test"
+        brain = ScriptedBrain(['{"do":"ask","text":"Which one?"}', '{"do":"answer","text":"Took the first."}'])
+        controller.providers.brain_for_task = lambda pid=None: V2Brain(brain)
+        home = HomeWindow(controller)
+        home.show()
+        controller.submit_request("pick a colour")
+        assert pump_until(qt_app, lambda: controller.snapshot().question is not None)
+        find_button(home._card, "You decide").click()
+        wait_for_end(qt_app, controller)
+        assert controller.snapshot().answer == "Took the first."
+        assert "Decide yourself" in brain.prompts[-1][1]
         home.close()
+    finally:
+        controller.shutdown()
+
+
+def test_an_old_picture_of_a_task_never_replaces_a_newer_one(qt_app, tmp_path, monkeypatch):
+    controller = make_controller(tmp_path, monkeypatch)
+    try:
+        controller._handle_task_update(TaskSnapshot(state="finished", answer="Done.", active_task_id="a", serial=9))
+        controller._handle_task_update(TaskSnapshot(state="acting", active_task_id="a", serial=8))
+        assert controller.snapshot().state == "finished"
+    finally:
+        controller.shutdown()
+
+
+def test_a_bar_that_needs_the_user_does_not_take_the_keyboard(qt_app, tmp_path, monkeypatch):
+    controller = make_controller(tmp_path, monkeypatch)
+    try:
+        bar = QuickBarWindow(controller)
+        taken = []
+        monkeypatch.setattr(bar, "activateWindow", lambda: taken.append(True))
+        controller._handle_task_update(TaskSnapshot(state="asking", question="Which one?", active_task_id="a", serial=9))
+        assert bar.isVisible() and taken == []
+        bar.close()
     finally:
         controller.shutdown()
 

@@ -90,7 +90,7 @@ def test_read_history_files_read_only(tmp_path):
     conn.close()
     before = db.read_bytes()
     found = read_history_files([(db, "chrome")])
-    assert [s.url for s in found] == ["https://ci.example.com/team/jobs", "https://docs.example.com/guide"]
+    assert [s.url for s in found] == ["https://ci.example.com/team/jobs"]  # the guide was seen only once
     assert found[0].browser == "chrome"
     # The file is opened read-only and is byte-for-byte unchanged (no WAL/copy).
     assert db.read_bytes() == before

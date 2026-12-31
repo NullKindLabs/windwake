@@ -204,11 +204,11 @@ class Theme(QObject):
         self._serif = pick(("Georgia", "Noto Serif", "DejaVu Serif", "Liberation Serif", "Times New Roman"), "serif")
         self._sans = pick(
             ("Inter", "Segoe UI Variable", "Segoe UI", "Ubuntu Sans", "Cantarell", "Noto Sans", "DejaVu Sans"),
-            "sans-serif",
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family(),
         )
         self._mono = pick(
             ("JetBrains Mono", "Cascadia Mono", "Consolas", "Ubuntu Mono", "DejaVu Sans Mono", "Noto Sans Mono"),
-            "monospace",
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family(),
         )
 
     def font(self, size: float, weight: int = 400, family: str = "sans") -> QFont:

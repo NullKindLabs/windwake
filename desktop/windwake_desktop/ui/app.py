@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QObject, QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon, QWidget
 
@@ -39,7 +39,6 @@ class _WindowLifecycle(QObject):
         self._home = home
         self._tray = tray
         self._shutting_down = False
-        self._tray_notice_shown = False
         home.installEventFilter(self)
 
     def shutdown(self) -> None:
@@ -62,12 +61,6 @@ class _WindowLifecycle(QObject):
             if self._tray is not None and self._tray.isVisible() and not self._shutting_down:
                 event.ignore()
                 self._home.hide()
-                if not self._tray_notice_shown:
-                    self._tray_notice_shown = True
-                    try:
-                        self._tray.showMessage("Windwake is still running", "Use the tray icon or Ctrl+Alt+Space to open the bar.", windwake_icon(), 3500)
-                    except Exception:
-                        pass
                 return True
             self.shutdown()
             return True
