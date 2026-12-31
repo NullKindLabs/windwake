@@ -94,6 +94,8 @@ open .build/Windwake.app
 scripts/check-readiness.sh               # privacy audit + OpenfallChecks + debug UI smoke checks
 scripts/check-layout.sh /abs/out/folder  # temporary harness rendering idle + Calculator preview at 500/800 pt
 scripts/build-dmg.sh                     # .build/Windwake-VERSION-arm64.dmg and SHA256SUMS.txt
+scripts/fetch-sparkle.sh                 # before build-app.sh: what installs updates (docs/updates.md)
+scripts/check-update.py                  # a whole update with a made-up app, server and keys (debug build)
 ```
 
 - `scripts/check-readiness.sh` runs `00-check-privacy`, `01-windwake-checks`, `02-build-windwake`, then `--check-intake`, `--sample-calculator --check-percentage`, `--check-sequence`, `--check-batch`, `--check-search`, `--check-search-plan`, `--check-workflows`, `--check-cancel`, `--check-agent-ui`, and `--check-bar`. It strips provider keys before running and stores logs under `.build/readiness/`. Note: UI checks launch/activate real Safari and Calculator in an isolated session; the wake-word fixture uses `"Hey Windwake"`, while legacy `"Hey Openfall"` phrasing remains covered by the unit and smoke tests.

@@ -143,6 +143,8 @@ Real macOS 26 screenshots of **Windwake** (Airflow dark UI and Highwind Ice icon
 4. Grant **Accessibility** access for tasks, and **Microphone** access only if you want voice.
 5. Configure your AI provider in Settings (see [Provider setup](#provider-setup)).
 
+From then on Windwake finds new versions by itself and installs one when you click *Update*. It asks GitHub a few times a day, which you can switch off in Settings. More in [docs/updates.md](docs/updates.md).
+
 To verify the download, place `SHA256SUMS.txt` next to the DMG and run:
 
 ```sh

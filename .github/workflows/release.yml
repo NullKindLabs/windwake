@@ -119,6 +119,9 @@ jobs:
       - name: Fetch the pinned llama.cpp runtime for the on-device model (no model weights)
         run: ./scripts/fetch-local-ai.sh .build/local-ai
 
+      - name: Fetch the pinned Sparkle, which installs updates
+        run: ./scripts/fetch-sparkle.sh .build/sparkle
+
       # Only this step reads the signing secrets. Pull-request CI has none.
       - name: Load the signing certificate
         env:
@@ -133,8 +136,15 @@ jobs:
           WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
           # Named, so that a build without it fails instead of only warning.
           WINDWAKE_LOCAL_AI_DIR: ${{ github.workspace }}/.build/local-ai
+          WINDWAKE_SPARKLE_DIR: ${{ github.workspace }}/.build/sparkle
+          # Not a secret. Without it the app sends people to the release page, as a manual build does.
+          WINDWAKE_UPDATE_PUBLIC_KEY: ${{ needs.meta.outputs.publish == 'true' && vars.WINDWAKE_UPDATE_PUBLIC_KEY || '' }}
         run: |
           set -euo pipefail
+          if [ -n "$WINDWAKE_UPDATE_PUBLIC_KEY" ] && [ -z "${WINDWAKE_SIGN_IDENTITY:-}" ]; then
+            echo "error: an update signed ad hoc would lose the permissions people gave Windwake; set the signing certificate or remove WINDWAKE_UPDATE_PUBLIC_KEY" >&2
+            exit 1
+          fi
           ./scripts/build-app.sh
           ./scripts/check-speech-bundle-smoke.sh --bundle .build/Windwake.app/Contents/Resources/speech --expected-arch arm64 --require-parakeet
           if [ -n "${WINDWAKE_SIGN_IDENTITY:-}" ]; then
@@ -170,6 +180,7 @@ jobs:
           name: windwake-macos
           path: |
             dist/Windwake-*-arm64.dmg
+            dist/Windwake-*-arm64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -183,6 +194,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
@@ -205,6 +221,21 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           ls -l
 
+      - name: Write what is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body > notes.md
+
+      # Only this step reads the update key. Half a pair, or two that do not match, stops the release.
+      - name: Sign the update and its list (appcast.xml)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          WINDWAKE_UPDATE_PUBLIC_KEY: ${{ vars.WINDWAKE_UPDATE_PUBLIC_KEY }}
+          WINDWAKE_UPDATE_PRIVATE_KEY: ${{ secrets.WINDWAKE_UPDATE_PRIVATE_KEY }}
+        run: node scripts/update-feed.mjs "$VERSION" dist notes.md
+
       - name: Create GitHub Release (never overwrite an existing release)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -222,10 +253,13 @@ jobs:
           if [ "$PRERELEASE" = "true" ]; then
             args+=(--prerelease)
           fi
-          gh release create "$TAG" \
-            "dist/Windwake-${VERSION}-arm64.dmg" \
-            dist/SHA256SUMS.txt \
+          assets=("dist/Windwake-${VERSION}-arm64.dmg" dist/SHA256SUMS.txt)
+          # What installed copies of Windwake update from. SHA256SUMS.txt stays about the DMG alone.
+          if [ -f dist/appcast.xml ]; then
+            assets+=("dist/Windwake-${VERSION}-arm64.zip" dist/appcast.xml)
+          fi
+          gh release create "$TAG" "${assets[@]}" \
             --title "Windwake $TAG" \
-            --generate-notes \
+            --notes-file notes.md \
             --verify-tag \
             "${args[@]}"

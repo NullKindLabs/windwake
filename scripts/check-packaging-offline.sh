@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Offline regression suite for Windwake packaging scripts (`build-app.sh` and `build-dmg.sh`).
-# Runs on Linux and macOS without Swift, Xcode, network access, or live signing certificates.
+# Offline regression suite for Windwake packaging scripts (`build-app.sh`, `build-dmg.sh` and `update-feed.mjs`).
+# Runs on Linux and macOS without Swift, Xcode, network access, or live signing certificates. Needs node.
 # Exercises the real script logic inside an isolated temp directory with stubbed macOS tools.
 set -euo pipefail
 
@@ -10,12 +10,14 @@ python3 - "$ROOT" <<'PY'
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(sys.argv[1])
@@ -219,7 +221,11 @@ plist_path = Path(sys.argv[-1])
 data = plistlib.loads(plist_path.read_bytes())
 m_set = re.match(r"Set :(\\S+) (.+)", cmd)
 m_print = re.match(r"Print :(\\S+)", cmd)
-if m_set:
+m_add = re.match(r"Add :(\\S+) string (.+)", cmd)
+if m_add and m_add.group(1) not in data:
+    data[m_add.group(1)] = m_add.group(2)
+    plist_path.write_bytes(plistlib.dumps(data))
+elif m_set:
     data[m_set.group(1)] = m_set.group(2)
     plist_path.write_bytes(plistlib.dumps(data))
 elif m_print:
@@ -234,9 +240,49 @@ else:
     )
     write_exec(stubs / "plutil", "#!/bin/sh\nexit 0\n")
     write_exec(stubs / "lsof", "#!/bin/sh\nexit 1\n")
-    write_exec(stubs / "lipo", "#!/bin/sh\necho arm64\n")
+    write_exec(
+        stubs / "lipo",
+        """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+if "-thin" in sys.argv:
+    data = Path(sys.argv[1]).read_bytes()
+    Path(sys.argv[-1]).write_bytes(data.replace(b"x86_64 arm64", sys.argv[sys.argv.index("-thin") + 1].encode()))
+else:
+    print("arm64")
+""",
+    )
+    write_exec(
+        stubs / "swiftc",
+        """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"library")
+""",
+    )
     write_exec(stubs / "ldd", "#!/bin/sh\necho 'not a dynamic executable'\n")
-    write_exec(stubs / "ditto", "#!/bin/sh\ncp -R \"$1\" \"$2\"\n")
+    write_exec(
+        stubs / "ditto",
+        """#!/usr/bin/env python3
+import os, stat, subprocess, sys, zipfile
+from pathlib import Path
+source, target = Path(sys.argv[-2]), Path(sys.argv[-1])
+if "-c" in sys.argv:
+    with zipfile.ZipFile(target, "w") as archive:
+        for path in [source, *sorted(source.rglob("*"))]:
+            name = path.relative_to(source.parent).as_posix()
+            if path.is_symlink():
+                link = zipfile.ZipInfo(name)
+                link.external_attr = (stat.S_IFLNK | 0o755) << 16
+                archive.writestr(link, os.readlink(path))
+            else:
+                archive.write(path, name)
+elif "-x" in sys.argv:
+    subprocess.run(["unzip", "-q", source, "-d", target], check=True)
+else:
+    subprocess.run(["cp", "-R", source, target], check=True)
+""",
+    )
     write_exec(stubs / "shasum", "#!/bin/sh\nshift; shift; exec sha256sum \"$@\"\n")
     write_exec(
         stubs / "stat",
@@ -293,7 +339,158 @@ def run_env(stubs: Path, state: Path, extra: dict) -> dict:
     env.update(extra)
     return env
 
+def make_sparkle(dest: Path) -> None:
+    """A folder as scripts/fetch-sparkle.sh leaves it, with made-up contents."""
+    script = (ROOT / "scripts/fetch-sparkle.sh").read_text(encoding="utf-8")
+    pins = [re.search(rf'^{name}="([^"]+)"$', script, re.M).group(1) for name in ("release", "checksum")]
+    framework = dest / "Sparkle.framework"
+    inside = framework / "Versions/B"
+    for code in ("Sparkle", "Autoupdate", "Updater.app/Contents/MacOS/Updater"):
+        (inside / code).parent.mkdir(parents=True, exist_ok=True)
+        write_exec(inside / code, f"x86_64 arm64 {code}\n# SIG:Sparkle\n")
+    for folder in ("Headers", "PrivateHeaders", "Modules", "XPCServices", "Resources"):
+        (inside / folder).mkdir()
+        (inside / folder / "file").write_text(folder, encoding="utf-8")
+    for folder in ("Resources", "Updater.app/Contents/Resources"):
+        for language in ("Base", "en", "de", "pt_BR"):
+            (inside / folder / f"{language}.lproj").mkdir(parents=True)
+    (framework / "Versions/Current").symlink_to("B")
+    for name in ("Sparkle", "Autoupdate", "Updater.app", "Headers", "PrivateHeaders", "Modules", "XPCServices", "Resources"):
+        (framework / name).symlink_to(f"Versions/Current/{name}")
+    (dest / "LICENSE").write_text("MIT", encoding="utf-8")
+    (dest / "RELEASE").write_text(" ".join(pins) + "\n", encoding="utf-8")
+
+def make_keys() -> tuple[str, str]:
+    """A made-up pair in the form the release uses: 32 bytes each, in base64."""
+    text = subprocess.run(["node", "-e", """
+const { publicKey, privateKey } = require("node:crypto").generateKeyPairSync("ed25519");
+const last = (key, type) => key.export({ format: "der", type }).subarray(-32).toString("base64");
+console.log(last(publicKey, "spki") + " " + last(privateKey, "pkcs8"));
+"""], capture_output=True, text=True, check=True).stdout.split()
+    return text[0], text[1]
+
+def check_updates(tmp: Path) -> None:
+    """What installed copies update from: Sparkle inside the app, the archive, and the signed list."""
+    repo, stubs, state = prepare_workspace(tmp)
+    shutil.copy2(ROOT / "scripts/fetch-sparkle.sh", repo / "scripts/fetch-sparkle.sh")
+    app, dist, cs_log = repo / ".build/Windwake.app", tmp / "dist", state / "codesign.log"
+    speech, sparkle = tmp / "speech", tmp / "sparkle"
+    make_speech_bundle(speech, sig=CERT_FP)
+    make_sparkle(sparkle)
+    public, private = make_keys()
+    version = "1.2.0-beta.1"
+
+    def build(**extra: str) -> subprocess.CompletedProcess:
+        cs_log.write_text("", encoding="utf-8")
+        env = {"WINDWAKE_SPEECH_DIR": str(speech), "MOCK_IDENTITY": CERT_FP, "VERSION": version, **extra}
+        return subprocess.run([str(repo / "scripts/build-app.sh")], env=run_env(stubs, state, env), capture_output=True, text=True)
+
+    def pack() -> subprocess.CompletedProcess:
+        env = {"MOCK_UNAME": "Darwin", "DIST_DIR": str(dist)}
+        return subprocess.run([str(repo / "scripts/build-dmg.sh")], env=run_env(stubs, state, env), capture_output=True, text=True)
+
+    # Without a key: as before, and nothing is offered.
+    r = build()
+    plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    check(r.returncode == 0 and "cannot install updates" in r.stderr, "build-app without Sparkle only warns", r.stderr)
+    check("SUPublicEDKey" not in plist and not (app / "Contents/Frameworks").exists(), "a build without a key looks for no updates")
+    dist.mkdir()
+    (dist / "Windwake-0.0.1-arm64.zip").write_bytes(b"old")
+    r = pack()
+    check(r.returncode == 0 and not list(dist.glob("*.zip")), "build-dmg makes no archive without a key, and leaves no old one", r.stderr)
+
+    check(build(WINDWAKE_UPDATE_PUBLIC_KEY=public).returncode != 0, "build-app rejects a key without Sparkle")
+    check(build(WINDWAKE_SPARKLE_DIR=str(tmp / "none")).returncode != 0, "build-app rejects a named Sparkle that is not there")
+    for wrong in (public[:-4], "not a key", public + "\n"):
+        r = build(WINDWAKE_SPARKLE_DIR=str(sparkle), WINDWAKE_UPDATE_PUBLIC_KEY=wrong)
+        check(r.returncode != 0 and "32 bytes" in r.stderr, "build-app rejects a broken public key", r.stderr)
+    other = tmp / "other-sparkle"
+    shutil.copytree(sparkle, other, symlinks=True)
+    (other / "RELEASE").write_text("1.0 0\n", encoding="utf-8")
+    check(build(WINDWAKE_SPARKLE_DIR=str(other)).returncode != 0, "build-app rejects another release of Sparkle")
+
+    # With everything.
+    r = build(WINDWAKE_SPARKLE_DIR=str(sparkle), WINDWAKE_UPDATE_PUBLIC_KEY=public)
+    check(r.returncode == 0, "build-app includes Sparkle", r.stderr)
+    signed = [line.split() for line in cs_log.read_text(encoding="utf-8").splitlines() if line.startswith("--force")]
+    order = [line[-1].split("/Contents/", 1)[1] if "/Contents/" in line[-1] else Path(line[-1]).name for line in signed]
+    inside = "Frameworks/Sparkle.framework"
+    check(order == [f"{inside}/Versions/B/Autoupdate", f"{inside}/Versions/B/Updater.app", inside,
+                    "Frameworks/libWindwakeInstaller.dylib", "Windwake.app"], "nested code is signed from the inside out", str(order))
+    check(all(line[line.index("--sign") + 1] == CERT_FP and "--options" not in line for line in signed),
+          "all of it by one identity, without the hardened runtime")
+    framework = app / "Contents" / inside
+    left = sorted(path.name for path in (framework / "Versions/B").iterdir())
+    check(left == ["Autoupdate", "Resources", "Sparkle", "Updater.app"] and all(path.exists() for path in framework.iterdir()),
+          "Sparkle has only what is needed, and no link to nowhere", str(left))
+    languages = {path.name for path in framework.rglob("*.lproj")}
+    check(languages == {"Base.lproj", "en.lproj"}, "and only the language of the app", str(languages))
+    check(b"x86_64" not in (framework / "Versions/B/Autoupdate").read_bytes(), "and only arm64")
+    check((framework / "Versions/B/Resources/LICENSE").is_file(), "its license comes with it")
+    plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    check(plist["SUPublicEDKey"] == public and plist["CFBundleShortVersionString"] == version, "the app has the public key")
+    check(plist["CFBundleVersion"] == "1.2.0beta.1", "the build number grows with the version", plist["CFBundleVersion"])
+    r = pack()
+    archive, sums = dist / f"Windwake-{version}-arm64.zip", (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")
+    check(r.returncode == 0 and archive.is_file(), "build-dmg makes the archive for the updater", r.stderr)
+    check(re.fullmatch(rf"[0-9a-f]{{64}}  Windwake-{re.escape(version)}-arm64\.dmg\n", sums) is not None,
+          "SHA256SUMS.txt stays about the DMG alone", sums)
+    with zipfile.ZipFile(archive) as opened:
+        link = opened.getinfo("Windwake.app/Contents/Frameworks/Sparkle.framework/Versions/Current")
+        check(stat.S_ISLNK(link.external_attr >> 16), "links in the archive stay links")
+    installer = app / "Contents/Frameworks/libWindwakeInstaller.dylib"
+    installer.rename(tmp / "installer")
+    check(pack().returncode != 0, "build-dmg rejects an app that could not install the next update")
+
+    # The signed list.
+    notes = tmp / "notes.md"
+    notes.write_text("## What's Changed\n* Faster <b> & `safer` by @one in https://github.com/a/b/pull/1\n"
+                     "* @two made their first contribution in https://github.com/a/b/pull/2\n\n**Full Changelog**: https://x\n", encoding="utf-8")
+    shutil.copy2(archive, tmp / "archive.zip")
+    feed = dist / "appcast.xml"
+
+    def sign(label: str, good: bool, public_key: str = "", private_key: str = "", named: str = version, there: bool = True) -> None:
+        feed.unlink(missing_ok=True)
+        archive.unlink(missing_ok=True)
+        if there:
+            shutil.copy2(tmp / "archive.zip", dist / f"Windwake-{named}-arm64.zip")
+        env = {"PATH": os.environ["PATH"], "WINDWAKE_UPDATE_PUBLIC_KEY": public_key, "WINDWAKE_UPDATE_PRIVATE_KEY": private_key}
+        r = subprocess.run(["node", str(ROOT / "scripts/update-feed.mjs"), named, str(dist), str(notes)], env=env, capture_output=True, text=True)
+        written = feed.exists() == (good and bool(public_key))
+        said = r.stdout + r.stderr
+        check((r.returncode == 0) == good and written and not (private_key and private_key in said), label, said)
+
+    other_public, other_private = make_keys()
+    sign("without keys the release has no list", True, there=False)
+    sign("an archive that nobody signs is not released", False)
+    sign("a public key alone stops the release", False, public, "")
+    sign("a private key alone stops the release", False, "", private)
+    sign("two keys that do not belong together stop the release", False, public, other_private)
+    sign("a broken private key stops the release", False, public, private[:-4])
+    sign("an app with another key inside stops the release", False, other_public, other_private)
+    sign("an app of another version stops the release", False, public, private, named="1.2.0")
+    sign("a missing archive stops the release", False, public, private, there=False)
+    sign("the list is signed", True, public, private)
+    text = feed.read_text(encoding="utf-8") if feed.exists() else ""
+    check("Faster &#60;b&#62; &#38; safer</description>" in text and "@" not in text, "it says what is new, and names nobody", text)
+    # Checked once more by other means: the raw key, and the file as it is.
+    r = subprocess.run(["node", "-e", """
+const { createPublicKey, verify } = require("node:crypto"), { readFileSync } = require("node:fs");
+const [key, feed, archive] = process.argv.slice(1);
+const x = Buffer.from(key, "base64").toString("base64url");
+const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x }, format: "jwk" });
+const text = readFileSync(feed, "latin1"), good = (data, mark) =>
+  verify(null, data, publicKey, Buffer.from(text.match(mark)[1], "base64"));
+const length = Number(text.match(/\\nlength: (\\d+)\\n/)[1]);
+const isGood = good(Buffer.from(text, "latin1").subarray(0, length), /\\nedSignature: (\\S+)\\n/)
+  && good(readFileSync(archive), /sparkle:edSignature="([^"]+)"/);
+process.exit(isGood ? 0 : 1);
+""", public, str(feed), str(archive)], capture_output=True, text=True)
+    check(r.returncode == 0, "both signatures hold for whoever has the public key", r.stderr)
+
 def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="windwake-updates-offline-") as td:
+        check_updates(Path(td))
     with tempfile.TemporaryDirectory(prefix="windwake-packaging-offline-") as td:
         tmp = Path(td)
         repo, stubs, state = prepare_workspace(tmp)
@@ -403,7 +600,6 @@ def main() -> None:
         check((dist / "SHA256SUMS.txt").is_file(), "build-dmg emits SHA256SUMS.txt")
         check('-volname Windwake ' in hd_log.read_text(encoding="utf-8"), "build-dmg uses Windwake volume name")
 
-        import plistlib
         plist_path = repo / ".build/Windwake.app/Contents/Info.plist"
         plist = plistlib.loads(plist_path.read_bytes())
         check(plist["CFBundleIdentifier"] == "app.openfall.desktop", "build-app preserves CFBundleIdentifier")

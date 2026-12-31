@@ -39,7 +39,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           set -euo pipefail
-          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh scripts/check-capture-offline.sh scripts/check-v005-ui.sh scripts/check-rooms.sh
+          bash -n scripts/build-app.sh scripts/build-dmg.sh scripts/check-privacy.sh scripts/check-readiness.sh scripts/check-layout.sh scripts/check-packaging-offline.sh scripts/check-capture-offline.sh scripts/check-v005-ui.sh scripts/check-rooms.sh scripts/fetch-sparkle.sh
           for script in scripts/build-speech-helper.sh scripts/verify-speech-bundle.sh scripts/check-speech-bundle-smoke.sh scripts/check-voice*.sh; do
             if [ -f "$script" ]; then
               bash -n "$script"
@@ -148,12 +148,16 @@ jobs:
       - name: Fetch the pinned llama.cpp runtime for the on-device model (no model weights)
         run: ./scripts/fetch-local-ai.sh .build/local-ai
 
+      - name: Fetch the pinned Sparkle, which installs updates
+        run: ./scripts/fetch-sparkle.sh .build/sparkle
+
       - name: Build release app, DMG and SHA256SUMS.txt (build only)
         env:
           DIST_DIR: ${{ github.workspace }}/dist
           WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
           # Named, so that a build without it fails instead of only warning.
           WINDWAKE_LOCAL_AI_DIR: ${{ github.workspace }}/.build/local-ai
+          WINDWAKE_SPARKLE_DIR: ${{ github.workspace }}/.build/sparkle
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"

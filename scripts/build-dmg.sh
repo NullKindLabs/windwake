@@ -77,6 +77,16 @@ if ! /usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$plist" 
 	exit 1
 fi
 
+# Only a build with the public key can be offered as an update, and only with what installs the next one.
+takes_updates=0
+if /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$plist" >/dev/null 2>&1; then
+	takes_updates=1
+	if [[ ! -f "$app/Contents/Frameworks/libWindwakeInstaller.dylib" ]]; then
+		echo "error: $app has an update key but no installer; run scripts/fetch-sparkle.sh and build it again" >&2
+		exit 1
+	fi
+fi
+
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
 if [[ -z "$version" || "$version" == */* || "$version" == *[!0-9A-Za-z.+~-]* ]]; then
 	echo "error: invalid CFBundleShortVersionString in $plist: '$version'" >&2
@@ -190,9 +200,21 @@ attached=0
 
 mv "$tmp_dmg" "$out"
 
+# The same app for the updater. Unpacked again it has to be as good as before.
+zip="$out_dir/Windwake-$version-arm64.zip"
+rm -f "$zip"
+if (( takes_updates )); then
+	ditto -c -k --sequesterRsrc --keepParent "$app" "$tmp_dir/app.zip"
+	mkdir "$tmp_dir/unzipped"
+	ditto -x -k "$tmp_dir/app.zip" "$tmp_dir/unzipped"
+	codesign --verify --deep --strict "$tmp_dir/unzipped/Windwake.app"
+	cmp "$exe" "$tmp_dir/unzipped/Windwake.app/Contents/MacOS/Openfall"
+	mv "$tmp_dir/app.zip" "$zip"
+fi
+
 shopt -s nullglob
-for old in "$out_dir"/Windwake-*.dmg; do
-	if [[ "$old" == "$out" ]]; then
+for old in "$out_dir"/Windwake-*.dmg "$out_dir"/Windwake-*.zip; do
+	if [[ "$old" == "$out" || "$old" == "$zip" ]]; then
 		continue
 	fi
 	rm -f "$old"
@@ -206,4 +228,7 @@ size="$(stat -f %z "$out")"
 (cd "$out_dir" && shasum -a 256 "${out##*/}" > SHA256SUMS.txt)
 (cd "$out_dir" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 printf 'created %s\nsize %s bytes\n' "$out" "$size"
+if (( takes_updates )); then
+	printf 'created %s\nsize %s bytes\n' "$zip" "$(stat -f %z "$zip")"
+fi
 cat "$sums"
