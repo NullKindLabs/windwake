@@ -2105,7 +2105,7 @@ public enum VisualUploadGate {
     case .none:
       return .failure(
         .consentRequired(
-          "Remote visual upload is off. Approve sending this frame in Windwake first."
+          "Sending pictures of the screen is switched off for this AI provider."
         ))
     case .once(
       let approvedFrameID,
@@ -2638,13 +2638,11 @@ extension VisualAgentBrain {
 }
 
 /// Outcome produced by a `VisualCaptureHook` before an agent model turn.
-/// Never blocks waiting for a consent sheet or question about pictures.
+/// It never asks anything: whether pictures may be sent is a switch in the settings.
 public enum VisualHookOutcome: Sendable {
   case none
   case attached(AuthorizedVisualFrame, note: String)
   case noteOnly(String)
-  /// Non-blocking observation note (for example, missing permission on an AX-empty window).
-  case askUser(String)
 }
 
 /// Connects `AgentLoop` to task-scoped screen capture without forcing pixel capture on AX-only tasks.
@@ -2674,9 +2672,6 @@ public enum VisualHookOutcome: Sendable {
     selection: ModelSelection,
     allowedApps: Set<String>
   ) -> (@Sendable () -> Bool)?
-
-  /// Called when the user declines remote visual consent for a task so previews/uploads stay off.
-  func visualConsentDeclined(taskID: UUID)
 
   func endTask(taskID: UUID, reason: String) async
 
@@ -2712,6 +2707,4 @@ extension VisualCaptureHook {
   ) -> (@Sendable () -> Bool)? {
     nil
   }
-
-  public func visualConsentDeclined(taskID: UUID) {}
 }

@@ -331,7 +331,6 @@ actor AgentTestGate {
   var outcomes: [VisualHookOutcome]
   private(set) var prepareCalls = 0
   private(set) var confirmCalls = 0
-  private(set) var declinedTaskIDs: [UUID] = []
   private(set) var endedTaskIDs: [UUID] = []
   private(set) var begunSessionIDs: [UUID] = []
   private(set) var endedSessionIDs: [UUID] = []
@@ -369,10 +368,6 @@ actor AgentTestGate {
   ) -> Bool {
     confirmCalls += 1
     return true
-  }
-
-  func visualConsentDeclined(taskID: UUID) {
-    declinedTaskIDs.append(taskID)
   }
 
   func endTask(taskID: UUID, reason: String) async {
@@ -1503,7 +1498,7 @@ struct AgentTests {
     }
     let askingSnapshot = questionLoop.sessionSnapshot
     expect(askingSnapshot.pendingQuestionID == questionID)
-    expect(askingSnapshot.phase == .asking(id: questionID, text: "Which account?", isVisualConsent: false))
+    expect(askingSnapshot.phase == .asking(id: questionID, text: "Which account?"))
     expect(askingSnapshot.queuedDirectiveCount == 1)
     expect(questionLoop.answer(id: questionID, text: "Work"))
     try await waitForState(questionLoop, "finished after question clause") {
@@ -1800,14 +1795,14 @@ struct AgentTests {
     expect(staleLoop.sessionSnapshot.discardedPlanCount == 0)
   }
 
-  func visualConsentSurvivesCorrectionPauseAndDecline() async throws {
-    // Picture permission questions never block AgentLoop; `.askUser` becomes a quiet note and continues.
+  func missingPictureNeverBlocksATask() async throws {
+    // A missing picture never blocks AgentLoop: it becomes a quiet note and the task goes on.
     let world = AgentTestWorld()
     let brain = AgentScriptedBrain(replies: [
       try json(["do": "answer", "text": "Continued without blocking."]),
     ])
     let hook = AgentFakeVisualHook([
-      .askUser("Allow sending this frame?"),
+      .noteOnly("No picture this time."),
     ])
     let loop = AgentLoop(world: world)
     loop.captureHook = hook
@@ -1818,7 +1813,7 @@ struct AgentTests {
     expect(hook.prepareCalls == 1)
     let prompts = await brain.prompts
     expect(prompts.count == 1)
-    expect(prompts[0].contains("Allow sending this frame?"))
+    expect(prompts[0].contains("No picture this time."))
   }
 
   func sessionLifecycleIsExplicitBoundedAndNeverAutoGrants() async throws {
@@ -2044,7 +2039,7 @@ struct AgentTests {
       switch emitted.phase {
       case .confirming(let id, _, _):
         expect(emitted.pendingConfirmationID == id)
-      case .asking(let id, _, _):
+      case .asking(let id, _):
         expect(emitted.pendingQuestionID == id)
       case .paused(let reason, let waiting):
         expect(emitted.isPaused && emitted.pausedReason == reason)
@@ -2633,7 +2628,7 @@ struct AgentTests {
       ],
       delay: .milliseconds(15))
     let hook = AgentFakeVisualHook([
-      .askUser("Allow Live frames?")
+      .noteOnly("No Live frame.")
     ])
     let loop = AgentLoop(world: world)
     loop.captureHook = hook
@@ -2647,7 +2642,7 @@ struct AgentTests {
     expect(world.performed == [.open("Calculator"), .open("Notes"), .open("Safari")])
     let prompts = await brain.prompts
     expect(prompts.count == 4)
-    expect(prompts.allSatisfy { !$0.contains("Allow Live frames?") })
+    expect(prompts.allSatisfy { !$0.contains("No Live frame.") })
 
     // Timings are finite monotonic durations with no goal, answer, or screen content.
     let firstAction = try require(loop.firstActionTime)
@@ -2692,7 +2687,6 @@ struct AgentTests {
       $0 == .finished("Saw the chart.")
     }
     expect(visualHook.prepareCalls == 1)
-    expect(visualHook.declinedTaskIDs.isEmpty)
     let visualPrompts = await visualBrain.prompts
     expect(visualPrompts.count == 1)
     expect(visualPrompts[0].contains("Approved chart frame attached."))
@@ -2746,7 +2740,6 @@ struct AgentTests {
       $0 == .finished("Visual after goal change.")
     }
     expect(changeHook.prepareCalls == 1)
-    expect(changeHook.declinedTaskIDs.isEmpty)
     expect(changeWorld.performed == [.open("Calculator")])
     expect(changeLoop.discardedPlanCount >= 1)
     let changePrompts = await changeBrain.prompts
@@ -2767,7 +2760,7 @@ struct AgentTests {
     try await snapshotAppliedDirectiveIDsAndProviderPhases()
     try await pauseResumeStopsAtSafeBoundariesAndPreservesPrompts()
     try await duplicateSideEffectsAndStaleActionResultsAreDiscarded()
-    try await visualConsentSurvivesCorrectionPauseAndDecline()
+    try await missingPictureNeverBlocksATask()
     try await sessionLifecycleIsExplicitBoundedAndNeverAutoGrants()
     try await boundedContextAndSessionSnapshots()
     try await pausedSteeringAndClearReset()

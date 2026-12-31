@@ -32,14 +32,9 @@ struct HomeWindow: View {
           .padding(.top, 12)
           .padding(.bottom, 10)
 
-        if model.capture.shouldShowSharingIndicator || model.capture.pendingVisualPermissionOffer != nil {
+        if model.capture.shouldShowSharingIndicator {
           HStack(spacing: 8) {
-            if model.capture.shouldShowSharingIndicator {
-              CaptureStatusPill(capture: model.capture)
-            }
-            if let offer = model.capture.pendingVisualPermissionOffer {
-              VisualPermissionOfferBar(capture: model.capture, offer: offer)
-            }
+            CaptureStatusPill(capture: model.capture)
             Spacer(minLength: 0)
           }
           .padding(.horizontal, isNarrow ? 14 : 22)

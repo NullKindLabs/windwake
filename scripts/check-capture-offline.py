@@ -114,7 +114,6 @@ def check_core_contracts() -> None:
         "case unsupportedMIMEType",
         "case staleOrExpiredFrame",
         "func confirmUploadStillAllowed(",
-        "func visualConsentDeclined(taskID: UUID)",
         "func endTask(taskID: UUID, reason: String) async",
         "ProviderClientIdentity.userAgent",
         '"image_url"',
@@ -246,9 +245,18 @@ def check_providers_and_loop_integration() -> None:
     for token in (
         "guard activeSessionID == id || consentMatchesSession else { return }",
         "func invalidateVisualConsentAfterProviderSelectionChange()",
+        # The switch is asked before a task's turn, for the locked send snapshot and before upload.
+        "guard seesScreen(selection?.provider), seesScreen(currentSelection()?.provider) else {",
+        "modelUsable && seesScreen(activeAccount?.provider)",
+        "seesScreen(selection.provider),",
     ):
         if token not in capture_controller:
             fail(f"ScreenCaptureController.swift missing session lifecycle guard: {token}")
+
+    # Whether pictures may be sent is a switch in the settings; no surface may ask it.
+    for path in sorted((ROOT / "Sources").rglob("*.swift")):
+        if re.search(r"PermissionOffer|see your screen\?", strip_comments(path.read_text(encoding="utf-8"))):
+            fail(f"{path.name} asks about pictures of the screen again")
 
     # Session starts must never auto-grant upload permission from app/core lifecycle layers.
     for label, code in (

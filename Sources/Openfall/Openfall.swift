@@ -11,6 +11,7 @@ import SwiftUI
       if ChainSmoke.isAsked { return ChainSmoke.run() }
       if SketchSmoke.isAsked { return SketchSmoke.run() }
       if WaitSmoke.isAsked { return WaitSmoke.run() }
+      if ScreenSwitchSmoke.isAsked { return ScreenSwitchSmoke.run() }
       if WindowSmoke.isAsked { return WindowSmoke.run() }
       if HomeSmoke.isUnseen { return HomeSmoke.runUnseen() }
       if UpdateSmoke.isAsked { return UpdateSmoke.run() }

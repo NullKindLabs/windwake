@@ -742,15 +742,11 @@ do {
   check(confirming.dismissHelp.contains("approval stays pending"), "dismiss leaves approval pending")
   check(confirming.shortcutHint.contains("Esc stops task") && confirming.shortcutHint.contains("dismisses"), "confirming shortcut hint distinguishes Esc vs dismiss")
 
-  let visual = InteractionPresentation.resolve(
-    InteractionInput(hasActiveTask: true, isAsking: true, isVisualConsent: true, isActivelyListening: true))
-  check(visual.mode == .asking(canSpeakAnswer: false, isVisualConsent: true), "visual consent cannot be answered by voice")
-  check(visual.primaryStatus.contains("explicit button"), "visual consent requires explicit button")
-  check(!visual.allowsTypedInput, "asking hides main typed input because card owns answer")
   let spokenAsk = InteractionPresentation.resolve(
     InteractionInput(hasActiveTask: true, isAsking: true, isActivelyListening: true))
-  check(spokenAsk.mode == .asking(canSpeakAnswer: true, isVisualConsent: false), "live mic allows spoken answer")
+  check(spokenAsk.mode == .asking(canSpeakAnswer: true), "live mic allows spoken answer")
   check(spokenAsk.primaryStatus.contains("spoken or typed"), "spoken ask status is contextual")
+  check(!spokenAsk.allowsTypedInput, "asking hides main typed input because card owns answer")
 
   let acting = InteractionPresentation.resolve(
     InteractionInput(hasActiveTask: true, canSteer: true, origin: .remoteProvider("ChatGPT"), detail: "Reading Mail controls"))
@@ -819,7 +815,7 @@ do {
   let idle = InteractionPresentation.resolve(InteractionInput())
   check(idle.mode == .idle && idle.allowsTypedInput, "idle mode keeps typed input")
   check(idle.stopLabel == nil && idle.dismissLabel == "Dismiss", "idle only offers dismiss")
-  for state in [confirming, visual, spokenAsk, acting, queued, redirecting, busyQueued, listening, transcribing, startingMic, fastCountdown, patientCountdown, drafting] {
+  for state in [confirming, spokenAsk, acting, queued, redirecting, busyQueued, listening, transcribing, startingMic, fastCountdown, patientCountdown, drafting] {
     if let stop = state.stopLabel {
       check(stop != state.dismissLabel, "stop and dismiss labels are distinct: \(state.mode)")
     }

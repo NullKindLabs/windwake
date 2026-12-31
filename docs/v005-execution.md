@@ -14,6 +14,8 @@ Owned files:
 
 Concurrent UI files (`QuickBar.swift`, `AppModel.swift`) were read for integration compatibility and were not edited here.
 
+> The visual consent question described below no longer exists. Pictures of the screen follow a switch in the settings; see [v005-consent.md](v005-consent.md).
+
 ## 1. Session Lifecycle Semantics
 
 `AgentLoop` remains the single source of truth. Existing `AgentLoop.State`, `start(goal:granted:brain:sites:opening:)`, `stop(_:)`, `clear()`, `respond(_:)`, `answer(_:)`, and `resolveVisualConsent(id:approved:)` callers keep working. New steering/pause APIs are additive.

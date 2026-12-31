@@ -543,7 +543,6 @@ struct ConversationRegressionTests {
       for host in [
         VoiceDirectiveHostState.confirming,
         VoiceDirectiveHostState.asking,
-        VoiceDirectiveHostState.visualConsent,
       ] {
         let decision = VoiceDirectiveIntent.resolve(
           phrase, id: UUID(), source: .voice,
@@ -622,8 +621,7 @@ struct ConversationRegressionTests {
       isTaskActive: true,
       isPaused: false,
       isConfirming: true,
-      isAsking: false,
-      isVisualConsentPending: false
+      isAsking: false
     )
     let spokenApproval = VoiceDirectiveIntent.resolve(
       "yes please", id: UUID(), source: .voice,

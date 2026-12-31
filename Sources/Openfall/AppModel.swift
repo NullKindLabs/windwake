@@ -225,12 +225,15 @@ enum KeyStore {
     }
     providers.onKeyChanged = { [weak self] _ in
       guard let self else { return }
-      capture.resetVisualPermissionForKeyChange()
+      // Grants belong to the old key. The switch belongs to the provider and stays.
+      for provider in Provider.allCases where provider.isOpenCode {
+        capture.revokeConsent(for: .openCodeDefault(provider: provider))
+      }
       // A running task still holds the old key.
       if agent.activeAccount?.provider.isOpenCode == true { agent.stop("The API key changed.") }
     }
     providers.start()
-    // The model on this Mac reads no pictures, so nobody is asked for them.
+    // The model on this Mac reads no pictures, so none are taken for it.
     capture.currentSelection = { [weak self] in
       guard let self, !isLocalOnly else { return nil }
       return providers.activeSelection
@@ -240,33 +243,6 @@ enum KeyStore {
       if agent.loop.state.isActive, !agent.loop.isForeign { agent.stop("Stopped: you changed who does the thinking.") }
       agent.handleProviderSelectionChange(to: isLocalOnly ? nil : providers.activeSelection)
       if !isLocalOnly { providers.refreshCatalog(force: false) }
-    }
-    capture.personKeyForAccount = { [weak self] account in
-      if account.provider == .chatGPT,
-        let profile = self?.providers.chatGPTProfiles.first(where: { $0.accountRef == account })
-      {
-        return VisualPersonIdentity.hash(
-          provider: .chatGPT,
-          accountID: account.accountID,
-          chatGPTAccountID: profile.chatGPTAccountID,
-          email: profile.email,
-          issuer: profile.issuer,
-          subject: profile.subject
-        )
-      }
-      return account.visualPersonHash()
-    }
-    capture.migrateLegacyAlwaysShareOnce(
-      activeAccount: providers.hasActiveCredential ? providers.activeAccount : nil
-    )
-    capture.onPermissionOfferChange = { [weak self] offer in
-      self?.bar.visualPermissionOfferText = offer.map { "Let \($0.providerName) see your screen?" }
-    }
-    bar.answerVisualPermission = { [weak self] approved in
-      _ = self?.capture.answerVisualPermissionOffer(approved)
-    }
-    bar.dismissVisualPermissionOffer = { [weak self] in
-      self?.capture.dismissVisualPermissionOffer()
     }
     Task {
       await speech.refresh()
@@ -329,7 +305,7 @@ enum KeyStore {
     }
     bar.safeClauseHandler = { [weak self] text, id in
       guard let self, self.bar.acceptsVoiceSafeClauses else { return false }
-      guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending else {
+      guard !self.bar.isConfirming, !self.bar.isAsking else {
         return false
       }
       let decision = VoiceDirectiveIntent.resolve(
@@ -384,7 +360,6 @@ enum KeyStore {
     bar.pendingConsentSummary = { [weak self] in
       guard let self else { return nil }
       let descriptor = self.capture.visualSharingDescriptor
-      if descriptor.isPendingReview { return "Approval needed" }
       if descriptor.isSharingEnabled || descriptor.isCapturing || descriptor.isRecordingLocalReplay {
         return descriptor.shortLabel
       }
@@ -741,21 +716,19 @@ enum KeyStore {
   }
 
   /// Snapshot of prompt/session state used to hold spoken directives that must not bypass a
-  /// pending approval, question, or visual-consent prompt.
+  /// pending approval or question.
   private var voiceDirectiveHostState: VoiceDirectiveHostState {
     let snapshot = agent.sessionSnapshot
-    let visual = bar.isVisualConsentPending
     return VoiceDirectiveHostState(
       isTaskActive: agent.loop.state.isActive || snapshot.phase.isActive,
       isPaused: agent.isPaused || snapshot.isPaused,
       isConfirming: bar.isConfirming || snapshot.pendingConfirmationID != nil,
-      isAsking: snapshot.pendingQuestionID != nil || (bar.isAsking && !visual),
-      isVisualConsentPending: visual
+      isAsking: snapshot.pendingQuestionID != nil || bar.isAsking
     )
   }
 
   /// Executes a local spoken control at most once per stable voice directive ID. Local controls
-  /// never approve actions, answer questions, or resolve visual consent.
+  /// never approve actions or answer questions.
   @discardableResult
   private func performVoiceLocalCommand(_ command: VoiceLocalCommand, id: UUID) -> Bool {
     guard claimVoiceLocalCommand(id) else { return true }

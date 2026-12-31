@@ -43,7 +43,7 @@ import SwiftUI
 }
 
 /// Drop-in settings section for observation modes, Screen Recording access, targets, exclusions,
-/// the single per-person screen-sharing choice, local-only preview, and optional local-only video replay.
+/// one screen-sharing switch per AI provider, local-only preview, and optional local-only video replay.
 struct CaptureSettingsSection: View {
   @Bindable var capture: ScreenCaptureController
   @Bindable var providers: ProviderController
@@ -61,7 +61,6 @@ struct CaptureSettingsSection: View {
       consent: consentObserver.record,
       status: capture.status,
       policy: capture.policy,
-      hasPendingPrompt: false,
       lastExpiration: consentObserver.lastExpiration
     )
   }
@@ -76,6 +75,8 @@ struct CaptureSettingsSection: View {
         Text("Observation mode")
         Text(capture.policy.mode.summary)
       }
+
+      sharingSwitch
 
       if capture.policy.mode == .live {
         Text(VisualPrivacyCopy.liveModeNoImplicitUploadNote)
@@ -98,29 +99,6 @@ struct CaptureSettingsSection: View {
         } label: {
           Text("Screen Recording")
           Text("Used only in Screenshot, Live, or Adaptive mode. Audio is never captured.")
-        }
-
-        Toggle(
-          isOn: Binding(
-            get: { capture.alwaysShares() }, set: { capture.setAlwaysShares($0) })
-        ) {
-          Text("Let \(providers.provider.shortName) see my screen")
-          Text("Every app and model of this account. Never password fields, password managers, terminals or what you exclude below.")
-        }
-        .disabled(providers.activeSelection == nil)
-        if providers.activeSelection != nil {
-          switch capture.visualPermission() {
-          case .undecided:
-            Text("Not decided yet — Windwake asks once without stopping your task.")
-              .font(Look.ours(11))
-              .foregroundStyle(.secondary)
-          case .no:
-            Text("Off — Windwake uses what apps say in words and will not ask again.")
-              .font(Look.ours(11))
-              .foregroundStyle(.secondary)
-          case .yes:
-            EmptyView()
-          }
         }
 
         targetControls
@@ -147,6 +125,24 @@ struct CaptureSettingsSection: View {
     }
     .onDisappear {
       consentObserver.unbind()
+    }
+  }
+
+  /// Next to the mode, because a mode with pictures needs it. The only place that decides.
+  @ViewBuilder private var sharingSwitch: some View {
+    let provider = providers.provider
+    let isOn = capture.seesScreen(provider)
+    Toggle(
+      isOn: Binding(
+        get: { capture.seesScreen(provider) }, set: { capture.setSeesScreen($0, for: provider) })
+    ) {
+      Text("Let \(provider.shortName) see my screen")
+      Text("Every account and model of \(provider.shortName). Never password fields, password managers, terminals or what you exclude below.")
+    }
+    if let hint = ScreenPictureSwitches.hint(isOn: isOn, mode: capture.policy.mode) {
+      Text(hint)
+        .font(Look.ours(11))
+        .foregroundStyle(.secondary)
     }
   }
 
@@ -260,31 +256,31 @@ struct CaptureSettingsSection: View {
 
   @ViewBuilder private var remoteConsentControls: some View {
     let descriptor = sharingDescriptor
-    LabeledContent {
-      HStack(spacing: 8) {
-        if descriptor.canStopCapture && descriptor.canRevokeImmediately {
-          Button("Stop & Revoke", role: .destructive) {
-            capture.instantRevokeAllSharing(reason: "Sharing stopped and revoked from Settings.")
-          }
-          .controlSize(.small)
-        } else {
-          if descriptor.canStopCapture {
+    // Only while something runs or may be sent. Otherwise the switch above says all there is.
+    if descriptor.canStopCapture || descriptor.canRevokeImmediately {
+      LabeledContent {
+        HStack(spacing: 8) {
+          if descriptor.canStopCapture && descriptor.canRevokeImmediately {
+            Button("Stop & Revoke", role: .destructive) {
+              capture.instantRevokeAllSharing(reason: "Sharing stopped and revoked from Settings.")
+            }
+            .controlSize(.small)
+          } else if descriptor.canStopCapture {
             Button("Stop", role: .destructive) { capture.emergencyStop() }
               .controlSize(.small)
-          }
-          if descriptor.canRevokeImmediately {
+          } else {
             Button("Revoke now", role: .destructive) { capture.revokeAllConsent() }
               .controlSize(.small)
           }
         }
+      } label: {
+        Label(descriptor.shortLabel, systemImage: descriptor.symbol)
+          .foregroundStyle(descriptor.isSharingEnabled ? Look.falls : Look.ink)
+        Text(remoteConsentDescription)
       }
-    } label: {
-      Label(descriptor.shortLabel, systemImage: descriptor.symbol)
-        .foregroundStyle(descriptor.isSharingEnabled ? Look.falls : Look.ink)
-      Text(remoteConsentDescription)
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(descriptor.accessibilityLabel)
     }
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(descriptor.accessibilityLabel)
 
     if selectedModelSupportsVision {
       HStack(spacing: 8) {
@@ -347,60 +343,8 @@ struct CaptureSettingsSection: View {
   }
 }
 
-/// Small non-blocking offer shown when the signed-in person has not decided screen sharing yet.
-struct VisualPermissionOfferBar: View {
-  @Bindable var capture: ScreenCaptureController
-  let offer: VisualPermissionOffer
-
-  var body: some View {
-    HStack(spacing: 8) {
-      Image(systemName: "viewfinder")
-        .font(Look.ours(11.5, .semibold))
-        .foregroundStyle(Look.falls)
-      Text("Let \(offer.providerName) see your screen?")
-        .font(Look.ours(11.5, .medium))
-        .foregroundStyle(Look.ink)
-        .lineLimit(1)
-      Button("No") {
-        _ = capture.answerVisualPermissionOffer(false)
-      }
-      .buttonStyle(.plain)
-      .font(Look.ours(11, .semibold))
-      .foregroundStyle(Look.quiet)
-      .padding(.horizontal, 8)
-      .padding(.vertical, 3)
-      .background(Look.fill, in: Capsule())
-      .accessibilityLabel("Do not let \(offer.providerName) see your screen")
-      Button("Yes") {
-        _ = capture.answerVisualPermissionOffer(true)
-      }
-      .buttonStyle(.plain)
-      .font(Look.ours(11, .semibold))
-      .foregroundStyle(Look.falls)
-      .padding(.horizontal, 8)
-      .padding(.vertical, 3)
-      .background(Look.falls.opacity(0.14), in: Capsule())
-      .accessibilityLabel("Let \(offer.providerName) see your screen")
-      Button {
-        capture.dismissVisualPermissionOffer()
-      } label: {
-        Image(systemName: "xmark")
-          .font(Look.ours(9.5, .semibold))
-          .foregroundStyle(Look.quiet)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Decide later")
-    }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 5)
-    .background(Look.surfaceStrong, in: Capsule())
-    .overlay { Capsule().strokeBorder(Look.falls.opacity(0.32), lineWidth: 0.9) }
-    .help("Never sends password fields, password managers, terminals, System Settings, or excluded apps. Change anytime in Settings → Screen.")
-  }
-}
-
 /// Visible capture and remote sharing indicator with instant Stop / Revoke actions.
-/// Shows whenever capture runs, upload consent is active, or a consent review is pending.
+/// Shows whenever capture runs or upload consent is active.
 /// Never relies on color alone; includes distinct symbols, text labels, and VoiceOver traits.
 struct CaptureStatusPill: View {
   @Bindable var capture: ScreenCaptureController
@@ -411,7 +355,6 @@ struct CaptureStatusPill: View {
       consent: consentObserver.record,
       status: capture.status,
       policy: capture.policy,
-      hasPendingPrompt: false,
       lastExpiration: consentObserver.lastExpiration
     )
   }
@@ -488,7 +431,6 @@ struct CaptureStatusPill: View {
     case .failed: return Look.danger
     default:
       if info.isSharingEnabled || info.isCapturing { return Look.falls }
-      if info.isPendingReview { return Look.amber }
       return Look.quiet
     }
   }

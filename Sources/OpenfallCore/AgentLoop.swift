@@ -794,7 +794,6 @@ public enum AgentRequestReason: Equatable, Sendable {
   case correction
   case moreWords
   case answerNeedsReading
-  case visualConsent
   case invalidReply
   /// Finding the jobs in one long request.
   case split
@@ -815,7 +814,6 @@ public enum AgentRequestReason: Equatable, Sendable {
     case .correction: "correction"
     case .moreWords: "more words"
     case .answerNeedsReading: "answer needs reading"
-    case .visualConsent: "visual consent"
     case .invalidReply: "invalid reply"
     }
   }
@@ -1379,7 +1377,7 @@ final class StreamArbiter: Sendable {
     case .confirming(let step, let reason):
       return .confirming(id: pendingConfirmationID ?? activeTaskID, step: step, reason: reason)
     case .asking(let text):
-      return .asking(id: pendingQuestionID ?? activeTaskID, text: text, isVisualConsent: false)
+      return .asking(id: pendingQuestionID ?? activeTaskID, text: text)
     case .finished(let answer):
       return .finished(answer)
     case .stopped(let reason):
@@ -1882,7 +1880,7 @@ final class StreamArbiter: Sendable {
   }
 
   /// Appends a complete follow-up clause to the active session.
-  /// Preserves pending action approvals, regular questions, and visual consent prompts.
+  /// Preserves pending action approvals and questions.
   @discardableResult
   public func appendClause(
     _ text: String,
@@ -1903,7 +1901,7 @@ final class StreamArbiter: Sendable {
 
   /// Applies a mid-task correction to the active session.
   /// Interrupts in-flight planning, drops stale queued steps, invalidates any stale unexecuted action
-  /// confirmation or regular question, and keeps visual consent prompts strictly preserved.
+  /// confirmation or question.
   @discardableResult
   public func correct(
     _ text: String,
@@ -1972,7 +1970,7 @@ final class StreamArbiter: Sendable {
         needsImmediateReplan = true
         correctionEpoch &+= 1
         endHearing()
-        // Discard a stale unexecuted action approval (never a visual consent prompt).
+        // Discard a stale unexecuted action approval.
         if let waiting = confirmation {
           confirmation = nil
           pendingConfirmationID = nil
@@ -2016,7 +2014,7 @@ final class StreamArbiter: Sendable {
   }
 
   /// Pauses the active session at the next safe boundary, interrupting any in-flight planning call.
-  /// Pending approvals, questions, and visual consent prompts are preserved until resolved or stopped.
+  /// Pending approvals and questions are preserved until resolved or stopped.
   @discardableResult
   public func pause(_ reason: String = "Paused by user.") -> Bool {
     guard state.isActive, !isPaused else { return false }
@@ -2967,7 +2965,6 @@ final class StreamArbiter: Sendable {
       }
     }
     var policyWords: String { activePolicyWords ?? context.policyUserWords }
-    var visualGuidancePrompted = false
     var failures = 0
     var isMissingAnswer = false
     var attempts: [String: Int] = [:]
@@ -4057,18 +4054,6 @@ final class StreamArbiter: Sendable {
                 continue
               }
               visualNote = note
-            case .askUser(let question):
-              if isStalePlanning(generation) {
-                thinkTime += seconds(since: began)
-                discardStalePlanning()
-                continue
-              }
-              if !visualGuidancePrompted {
-                visualGuidancePrompted = true
-                visualNote = question
-              } else {
-                visualNote = "Continuing with Accessibility only."
-              }
             }
           }
           _ = drainPendingDirectives(resetStepBudget: &stepsSinceDirective)

@@ -2,11 +2,7 @@ import Foundation
 import OpenfallCore
 
 /// Safe extension on `ScreenCaptureController` exposing session-consent inspection,
-/// instant revoke, and selection/policy expiration hooks without modifying
-/// `ScreenCaptureController.swift` (owned by Agent 3).
-///
-/// Full runtime wiring for `activeSessionID`, `VisualConsentPromptTracker`, and
-/// `grantForSession` lives in `docs/v005-consent.md`.
+/// instant revoke, and selection/policy expiration hooks. See `docs/v005-consent.md`.
 @MainActor extension ScreenCaptureController {
   /// Currently stored visual consent record (`.none` / `nil` when remote upload is off).
   var activeVisualConsent: VisualConsentRecord? {
@@ -19,18 +15,7 @@ import OpenfallCore
     activeVisualConsent != nil
   }
 
-  /// Active explicit persistent selected-app grant, or nil for other scope kinds.
-  var activePersistentVisualConsent: VisualConsentRecord? {
-    guard let record = activeVisualConsent, record.isPersistentScoped else { return nil }
-    return record
-  }
-
-  /// True only while an explicit persistent selected-app grant is active.
-  var hasActivePersistentVisualConsent: Bool {
-    activePersistentVisualConsent != nil
-  }
-
-  /// True when the visible sharing pill should be displayed (active capture, active consent, or pending prompt).
+  /// True when the visible sharing pill should be displayed (active capture or active consent).
   var shouldShowSharingIndicator: Bool {
     visualSharingDescriptor.showsIndicator
   }
@@ -43,7 +28,6 @@ import OpenfallCore
       consent: consentStore.current(),
       status: status,
       policy: policy,
-      hasPendingPrompt: false,
       lastExpiration: consentStore.lastExpirationReason()
     )
   }
@@ -130,9 +114,7 @@ import OpenfallCore
   }
 
   /// Permanently expires `.session` consent for `sessionID` (or any session when nil) with the
-  /// supplied reason. Agent 3 must also clear `activeSessionID`, bump `consentGeneration`,
-  /// invalidate any authorized-frame snapshot, dismiss pending preview, and reset the prompt
-  /// tracker in `VisualSessionConsent.swift`'s tracker; see `docs/v005-consent.md`.
+  /// supplied reason. `endVisualSession(id:)` also clears `activeSessionID` and the authorized frame.
   @discardableResult
   func expireVisualSession(
     _ sessionID: UUID? = nil,
@@ -143,191 +125,5 @@ import OpenfallCore
       dismissPendingPreview()
     }
     return expired
-  }
-
-  /// Explicitly grants an optional persistent selected-app grant scoped to the current
-  /// provider/account/model/observation mode/capture target. Only non-excluded checked apps
-  /// (or the explicitly approved display) are stored; never granted implicitly or by default.
-  @discardableResult
-  func grantPersistentVisualConsent(
-    selection: ModelSelection? = nil,
-    approvedApps: [VisualApprovedApp],
-    approveCurrentDisplay: Bool = false,
-    now: Date = Date()
-  ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? currentSelection() else {
-      return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
-    }
-    var displayScopes: Set<String> = []
-    if approveCurrentDisplay, case .display(let id, _, _, _) = policy.target {
-      displayScopes = ["display:\(id)"]
-    }
-    return consentStore.grantForPersistent(
-      selection: resolved,
-      policy: policy,
-      approvedApps: approvedApps,
-      approvedDisplayScopeKeys: displayScopes,
-      now: now
-    )
-  }
-
-  /// Explicitly adds user-approved, non-excluded apps to an active front-window persistent grant.
-  /// Never creates consent implicitly or widens account/provider/model/mode/target.
-  @discardableResult
-  func approveAppsForPersistentVisualSharing(
-    selection: ModelSelection? = nil,
-    additionalApps: [VisualApprovedApp],
-    now: Date = Date()
-  ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? currentSelection() else {
-      return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
-    }
-    return consentStore.approveAppsInPersistent(
-      selection: resolved,
-      policy: policy,
-      additionalApps: additionalApps,
-      now: now
-    )
-  }
-
-  /// Removes a single approved app from the active persistent selected-app grant.
-  @discardableResult
-  func revokeApprovedPersistentApp(appName: String, bundleID: String? = nil) -> Bool {
-    let removed = consentStore.revokeAppFromPersistent(appName: appName, bundleID: bundleID)
-    if removed && activeVisualConsent == nil {
-      dismissPendingPreview()
-    }
-    return removed
-  }
-
-  /// Explicitly grants scoped session image sharing for `approvedApps` (and/or the currently
-  /// selected display when `approveCurrentDisplay` is true) to the active session.
-  /// Never grants implicitly; excluded/invalid apps are rejected by the store.
-  /// The controller-level integration must also clear pending consent state, record the
-  /// prompt decision, update `consentSummary`, and bump consent generation (see docs).
-  @discardableResult
-  func grantSessionVisualConsent(
-    sessionID: UUID,
-    selection: ModelSelection? = nil,
-    approvedApps: [VisualApprovedApp],
-    approveCurrentDisplay: Bool = false,
-    now: Date = Date()
-  ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? currentSelection() else {
-      return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
-    }
-    var displayScopes: Set<String> = []
-    if approveCurrentDisplay, case .display(let id, _, _, _) = policy.target {
-      displayScopes = ["display:\(id)"]
-    }
-    return consentStore.grantForSession(
-      sessionID: sessionID,
-      selection: resolved,
-      policy: policy,
-      approvedApps: approvedApps,
-      approvedDisplayScopeKeys: displayScopes,
-      now: now
-    )
-  }
-
-  /// Explicitly expands an existing front-window `.session` grant with new user-approved,
-  /// non-excluded apps; never creates a session or widens selection/mode/target scope.
-  @discardableResult
-  func approveAppsForVisualSession(
-    sessionID: UUID,
-    selection: ModelSelection? = nil,
-    additionalApps: [VisualApprovedApp],
-    now: Date = Date()
-  ) -> VisualSessionGrantResult {
-    guard let resolved = selection ?? currentSelection() else {
-      return .rejected(.consentRequired("Select a verified vision-capable AI model first."))
-    }
-    return consentStore.approveAppsInSession(
-      sessionID: sessionID,
-      selection: resolved,
-      policy: policy,
-      additionalApps: additionalApps,
-      now: now
-    )
-  }
-
-  /// Removes a single approved app from the active `.session`; expires the whole session if
-  /// no approved apps (and no approved display scope) remain.
-  @discardableResult
-  func revokeApprovedSessionApp(
-    appName: String,
-    bundleID: String? = nil,
-    sessionID: UUID? = nil
-  ) -> Bool {
-    let removed = consentStore.revokeAppFromSession(
-      appName: appName,
-      bundleID: bundleID,
-      sessionID: sessionID
-    )
-    if removed && activeVisualConsent == nil {
-      dismissPendingPreview()
-    }
-    return removed
-  }
-
-  /// Builds a deduplicated, exclusion-filtered list of candidate apps for explicit session approval.
-  func candidateSessionApps(
-    fallbackAppName: String? = nil,
-    allowedApps: Set<String> = []
-  ) -> [VisualApprovedApp] {
-    var candidates: [VisualApprovedApp] = []
-    if let frame = pendingPreviewFrame, !frame.targetScopeKey.hasPrefix("display:") {
-      candidates.append(
-        VisualApprovedApp(appName: frame.targetAppName, bundleID: frame.targetBundleID)
-      )
-    }
-    if let fallbackAppName, !fallbackAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      let matchedBundle = availableApps.first {
-        $0.appName.caseInsensitiveCompare(fallbackAppName) == .orderedSame
-      }?.bundleID
-      candidates.append(VisualApprovedApp(appName: fallbackAppName, bundleID: matchedBundle))
-    }
-    let normalizedAllowed = Set(
-      allowedApps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-    )
-    if !normalizedAllowed.isEmpty {
-      for app in availableApps where normalizedAllowed.contains(app.appName.lowercased()) {
-        candidates.append(VisualApprovedApp(appName: app.appName, bundleID: app.bundleID))
-      }
-      for name in allowedApps.sorted() {
-        candidates.append(VisualApprovedApp(appName: name, bundleID: nil))
-      }
-    }
-    var result: [VisualApprovedApp] = []
-    var seenNames = Set<String>()
-    for entry in candidates {
-      guard !entry.normalizedAppName.isEmpty,
-        !entry.isExcluded(by: policy.exclusions),
-        seenNames.insert(entry.normalizedAppName).inserted
-      else { continue }
-      result.append(entry)
-    }
-    return result
-  }
-
-  /// Convenience gate wrapper forwarding `activeSessionID` for session-scoped upload authorization.
-  func authorizeVisualFrame(
-    frame: CapturedFrame,
-    selection: ModelSelection,
-    activeTaskID: UUID?,
-    activeSessionID: UUID?,
-    allowedTargetApps: Set<String>,
-    now: Date = Date()
-  ) -> Result<AuthorizedVisualFrame, VisualUploadDenial> {
-    VisualUploadGate.authorize(
-      frame: frame,
-      policy: policy,
-      selection: selection,
-      consentStore: consentStore,
-      activeTaskID: activeTaskID,
-      allowedTargetApps: allowedTargetApps,
-      activeSessionID: activeSessionID,
-      now: now
-    )
   }
 }

@@ -5,8 +5,8 @@ import Foundation
 //
 // 1. Final transcripts: in `QuickBar.heard(_:)` while a task is active, run the utterance through
 //    `VoiceDirectiveIntent.resolve(text, id: <stable utterance/pending ID>, source: .voice,
-//    pathway: .finalTranscript, host: <isTaskActive/isPaused/isConfirming/isAsking/
-//    isVisualConsentPending>)` before `BusyInstructionRouter` / `steerAgentWithSource`.
+//    pathway: .finalTranscript, host: <isTaskActive/isPaused/isConfirming/
+//    isAsking>)` before `BusyInstructionRouter` / `steerAgentWithSource`.
 //    - `.local(.stop/.pause/.resume/.dismiss)` must call the local control directly
 //      (`stopActiveTask`, `agent.pause`/`resume` via handler, `dismiss`) without creating a
 //      `PendingBusyInstruction`, `activeRedirect`, or `Redirecting…` notice.
@@ -23,8 +23,8 @@ import Foundation
 // 3. Final ID stability: reuse the originating stable clause ID (or a deduped utterance/pending ID)
 //    for duplicate final deliveries instead of minting a new UUID; AppModel preserves whatever ID
 //    it receives for `appendClause`, `correct`, and local-command dedup.
-// 4. Pending prompts: call the resolver with live confirmation/question/visual-consent state so
-//    `.hold(.confirmationPending/.questionPending/.visualConsentPending)` is surfaced without
+// 4. Pending prompts: call the resolver with live confirmation/question state so
+//    `.hold(.confirmationPending/.questionPending)` is surfaced without
 //    superseding or resolving the prompt. Stop/pause/resume/dismiss stay local host actions.
 // 5. Typed input remains untouched: keep routing typed busy input through the existing
 //    `correct`/`steerAgentWithSource` path rather than classifying it as voice.
@@ -48,10 +48,8 @@ public enum VoiceDirectiveHoldReason: Equatable, Sendable {
   case ambiguous
   /// A spoken instruction arrived while an action confirmation is waiting.
   case confirmationPending
-  /// A spoken instruction arrived while a non-visual question is waiting.
+  /// A spoken instruction arrived while a question is waiting.
   case questionPending
-  /// A spoken instruction arrived while a visual-consent prompt is waiting.
-  case visualConsentPending
 
   /// User-facing explanation shown when the instruction is held.
   public var message: String {
@@ -66,8 +64,6 @@ public enum VoiceDirectiveHoldReason: Equatable, Sendable {
       return "Use Allow once or Don’t allow above. Voice cannot replace a pending approval."
     case .questionPending:
       return "Answer the question above; voice will not replace a pending question."
-    case .visualConsentPending:
-      return "Visual sharing needs an explicit choice above. Voice cannot approve or bypass it."
     }
   }
 }
@@ -127,20 +123,17 @@ public struct VoiceDirectiveHostState: Equatable, Sendable {
   public var isPaused: Bool
   public var isConfirming: Bool
   public var isAsking: Bool
-  public var isVisualConsentPending: Bool
 
   public init(
     isTaskActive: Bool = true,
     isPaused: Bool = false,
     isConfirming: Bool = false,
-    isAsking: Bool = false,
-    isVisualConsentPending: Bool = false
+    isAsking: Bool = false
   ) {
     self.isTaskActive = isTaskActive
     self.isPaused = isPaused
     self.isConfirming = isConfirming
     self.isAsking = isAsking
-    self.isVisualConsentPending = isVisualConsentPending
   }
 
   /// A running, unpaused task with no pending prompts.
@@ -149,10 +142,8 @@ public struct VoiceDirectiveHostState: Equatable, Sendable {
   public static let idle = VoiceDirectiveHostState(isTaskActive: false)
   /// Waiting for an explicit action confirmation.
   public static let confirming = VoiceDirectiveHostState(isConfirming: true)
-  /// Waiting for an explicit non-visual question answer.
+  /// Waiting for an explicit question answer.
   public static let asking = VoiceDirectiveHostState(isAsking: true)
-  /// Waiting for an explicit visual-consent choice.
-  public static let visualConsent = VoiceDirectiveHostState(isVisualConsentPending: true)
 }
 
 /// A classified spoken directive with its preserved stable identifier and pathway.
@@ -285,7 +276,7 @@ extension VoiceDirectiveIntent {
   }
 
   /// Resolves a transcript into a host action while preserving typed behavior, stable IDs, local
-  /// controls, and pending approval/question/visual-consent safety.
+  /// controls, and pending approval/question safety.
   ///
   /// Typed directives keep the pre-existing correction behavior and are never reclassified.
   public static func resolve(
@@ -315,19 +306,17 @@ extension VoiceDirectiveIntent {
         id: id, text: trimmed, source: source, pathway: pathway, intent: intent)
     }
 
-    // Spoken approval is always refused, including during confirmations and visual consent.
+    // Spoken approval is always refused, including during confirmations.
     if case .blocked(.approval) = intent {
       return VoiceDirectiveDecision(
         id: id, text: trimmed, source: source, pathway: pathway, intent: intent)
     }
 
-    // Preserve pending prompts: never auto-supersede an approval, question, or visual consent.
-    if host.isConfirming || host.isVisualConsentPending || host.isAsking {
+    // Preserve pending prompts: never auto-supersede an approval or question.
+    if host.isConfirming || host.isAsking {
       let reason: VoiceDirectiveHoldReason
       if host.isConfirming {
         reason = .confirmationPending
-      } else if host.isVisualConsentPending {
-        reason = .visualConsentPending
       } else {
         reason = .questionPending
       }

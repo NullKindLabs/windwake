@@ -28,21 +28,13 @@ struct SideRailView: View {
 
   @ViewBuilder private var drawer: some View {
     let open = bar.drawer
-    let offer = open != .question ? bar.visualPermissionOfferText : nil
-    if open != .none || offer != nil {
-      VStack(alignment: bar.railPlace.edge == .left ? .leading : .trailing, spacing: 6) {
-        if open != .none {
-          RailDrawerView(bar: bar, open: open)
-            .transition(
-              isStill
-                ? .opacity
-                : .opacity.combined(with: .offset(x: bar.railPlace.edge == .left ? -10 : 10)))
-            .animation(isStill ? nil : .easeOut(duration: 0.16), value: open)
-        }
-        if let offer {
-          PermissionOfferLine(bar: bar, text: offer)
-        }
-      }
+    if open != .none {
+      RailDrawerView(bar: bar, open: open)
+        .transition(
+          isStill
+            ? .opacity
+            : .opacity.combined(with: .offset(x: bar.railPlace.edge == .left ? -10 : 10)))
+        .animation(isStill ? nil : .easeOut(duration: 0.16), value: open)
     }
   }
 }
@@ -144,48 +136,6 @@ private struct LongText: View {
     }
     .frame(height: min(max(height, 1), limit))
     .scrollBounceBehavior(.basedOnSize)
-  }
-}
-
-/// Small non-blocking screen-sharing offer in the side rail's own strip, below any words.
-/// Visible even during pure voice tasks with no drawer open; never takes keyboard focus or covers a question.
-private struct PermissionOfferLine: View {
-  let bar: QuickBar
-  let text: String
-
-  var body: some View {
-    HStack(spacing: 8) {
-      Image(systemName: "viewfinder")
-        .font(Look.ours(10.5, .semibold))
-        .foregroundStyle(Look.falls)
-      Text(text)
-        .font(Look.ours(11.5, .medium))
-        .foregroundStyle(Look.ink)
-        .lineLimit(1)
-        .truncationMode(.tail)
-      Spacer(minLength: 4)
-      Button("No") { bar.answerVisualPermission?(false) }
-        .buttonStyle(PlainWord())
-        .accessibilityLabel("Do not allow screen sharing")
-      Button("Yes") { bar.answerVisualPermission?(true) }
-        .buttonStyle(PlainWord(color: Look.falls))
-        .accessibilityLabel("Allow screen sharing")
-      Button {
-        bar.dismissVisualPermissionOffer?()
-      } label: {
-        Image(systemName: "xmark")
-          .font(Look.ours(9, .semibold))
-          .foregroundStyle(Look.quiet)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Decide later")
-    }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 7)
-    .frame(maxWidth: RailDrawerView.width, alignment: .leading)
-    .background(Look.ground.opacity(0.97), in: Capsule())
-    .overlay { Capsule().strokeBorder(Look.surfaceStroke, lineWidth: 0.75) }
-    .help("Never sends password fields, password managers, terminals, System Settings, or excluded apps.")
   }
 }
 

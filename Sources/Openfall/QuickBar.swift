@@ -88,14 +88,8 @@ import SwiftUI
   @ObservationIgnored var onSpeechLatency: ((_ milliseconds: Int) -> Void)?
   /// Receives measured lifecycle performance snapshots on completion/stop.
   @ObservationIgnored var onPerformance: ((PerformanceFeedback) -> Void)?
-  /// Integration hook (v0.0.5 consent): optional concise summary of pending visual/permission consent.
+  /// Integration hook (v0.0.5 consent): optional concise summary while pictures are shared or taken.
   @ObservationIgnored var pendingConsentSummary: () -> String? = { nil }
-  /// Non-blocking offer asking whether the active provider may receive sampled still frames.
-  var visualPermissionOfferText: String?
-  /// Answers the non-blocking screen-permission offer without stopping the running task.
-  @ObservationIgnored var answerVisualPermission: ((Bool) -> Void)?
-  /// Hides the non-blocking offer for this app run without changing `.undecided`.
-  @ObservationIgnored var dismissVisualPermissionOffer: (() -> Void)?
   /// The user's own sites, for requests such as "open my CI dashboard".
   @ObservationIgnored var sites: () -> SiteBook = { [empty = SiteBook()] in empty }
   /// A request that needed no task, and what came of it.
@@ -357,10 +351,10 @@ import SwiftUI
   }
 
   /// Verified safe clauses may route only to an intentional foreground request, never while a
-  /// countdown, confirmation, question, or visual-consent prompt owns the interaction.
+  /// countdown, confirmation or question owns the interaction.
   var acceptsVoiceSafeClauses: Bool {
     isIntentionalVoiceInput && !isStarting && !isConfirming && !isAsking
-      && !isVisualConsentPending && !hasQuestion
+      && !hasQuestion
   }
 
   /// A buffered final turn or pending spelled name must finish before stable clauses execute;
@@ -418,21 +412,17 @@ import SwiftUI
     return false
   }
 
-  var isVisualConsentPending: Bool { false }
-
   /// Live host/prompt state used to gate spoken directives on both stable and final paths.
   private var voiceDirectiveHostState: VoiceDirectiveHostState {
     let snapshot = agentSessionSnapshot?()
-    let visual = isVisualConsentPending
     let confirming = isConfirming || snapshot?.pendingConfirmationID != nil
     let asking =
-      snapshot?.pendingQuestionID != nil || (isAsking && !visual) || hasQuestion
+      snapshot?.pendingQuestionID != nil || isAsking || hasQuestion
     return VoiceDirectiveHostState(
       isTaskActive: isTaskActive || snapshot?.phase.isActive == true,
       isPaused: snapshot?.isPaused == true,
       isConfirming: confirming,
-      isAsking: asking,
-      isVisualConsentPending: visual
+      isAsking: asking
     )
   }
 
@@ -468,7 +458,6 @@ import SwiftUI
         hasActiveTask: isTaskActive,
         isConfirming: isConfirming,
         isAsking: isAsking,
-        isVisualConsent: isVisualConsentPending,
         isActivelyListening: isActivelyListening,
         isStartingMicrophone: isStartingMicrophone,
         micPermission: currentMicPermission,
@@ -926,7 +915,7 @@ import SwiftUI
   /// Pauses the running task. False when a prompt is open, because nothing runs then anyway.
   private func pauseForReview() -> Bool {
     let host = voiceDirectiveHostState
-    guard !host.isPaused, !host.isConfirming, !host.isAsking, !host.isVisualConsentPending else {
+    guard !host.isPaused, !host.isConfirming, !host.isAsking else {
       return false
     }
     let id = UUID()
@@ -1109,7 +1098,7 @@ import SwiftUI
   @ObservationIgnored private var forgetting: Task<Void, Never>?
 
   var railSignal: RailSignal {
-    if isConfirming || isAsking || isVisualConsentPending || isWatching || task?.isShowing == true { return .needsYou }
+    if isConfirming || isAsking || isWatching || task?.isShowing == true { return .needsYou }
     if isTaskActive {
       guard let task, task.isPaused else { return .working }
       return task.isUserInControl && !task.asksToGoOn ? .muted : .needsYou
@@ -1131,7 +1120,7 @@ import SwiftUI
   var drawer: RailDrawer {
     let isWorking = isTaskActive
     var facts = RailDrawer.Facts()
-    facts.asksUser = isConfirming || isAsking || isVisualConsentPending
+    facts.asksUser = isConfirming || isAsking
     facts.isPaused = isWorking && task?.isPaused == true
       && (task?.isUserInControl == false || task?.asksToGoOn == true)
     facts.hasKeyboard = isPanelKey
@@ -1926,7 +1915,6 @@ import SwiftUI
         isTaskActive: isTaskActive,
         hasPendingVoiceTurnOrSpelling: hasPendingVoiceTurnOrSpelling)
       && acceptsVoiceSafeClauses
-      && !isVisualConsentPending
       && !hasQuestion
       && Self.isCompleteExplicitlySafeClause(trimmed)
     partialTranscript = PartialTranscriptState(
@@ -2869,7 +2857,7 @@ import SwiftUI
         words: tail, note: "Review the remaining words before running.")
     } else if VoiceTail.isIndependent(tail) {
       pendingFinalTextDecision = .replace(tail)
-    } else if !isTaskActive, !isConfirming, !isAsking, !isVisualConsentPending,
+    } else if !isTaskActive, !isConfirming, !isAsking,
       handled.contains(where: { !$0.appendedToAgent }),
       voiceLocalActionPlan(for: tail, allowsBareContinuation: true) != nil
     {
@@ -2877,7 +2865,7 @@ import SwiftUI
       // clauses keeps the local pathway and executes the tail immediately without duplicating it.
       pendingFinalAllowsBareLocalContinuation = true
       pendingFinalTextDecision = .replace(tail)
-    } else if !isTaskActive, !isConfirming, !isAsking, !isVisualConsentPending {
+    } else if !isTaskActive, !isConfirming, !isAsking {
       // Harmless, complete, safe remaining work runs without stopping at a dead-end prompt.
       pendingFinalTextDecision = .replace(tail)
     } else {
@@ -3062,7 +3050,7 @@ import SwiftUI
     guard !waitsForFinalWords else { return false }
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard acceptsVoiceSafeClauses, !isTaskActive, !isConfirming, !isAsking,
-      !isVisualConsentPending, !hasQuestion
+      !hasQuestion
     else { return false }
     guard self.text.isEmpty || wasSpoken else { return false }
     guard claimEarlyDispatchedClause(id) else { return false }
@@ -3285,7 +3273,7 @@ import SwiftUI
       if let finalUtteranceID { closeUtterance(finalUtteranceID) }
       return
     }
-    if pendingReview != nil, !isConfirming, !isAsking, !isVisualConsentPending {
+    if pendingReview != nil, !isConfirming, !isAsking {
       if Self.isReviewConfirmation(checkText) {
         // Confirming a held request with "yes"/"do it" requires the known loudness of THIS utterance.
         if decideUtterance(checkText, utteranceID: finalUtteranceID, isKnownCommand: false, isApprovalPhrase: true) == .accept {
@@ -3596,7 +3584,6 @@ import SwiftUI
         )
         if case .hold(let reason) = promptDecision.intent,
           reason == .confirmationPending || reason == .questionPending
-            || reason == .visualConsentPending
         {
           pendingSpellingTurnText = nil
           pendingSpellingTurnID = nil
@@ -3660,7 +3647,6 @@ import SwiftUI
       case .hold(let reason):
         let promptPending =
           reason == .confirmationPending || reason == .questionPending
-          || reason == .visualConsentPending
         if promptPending {
           clearActiveVoiceTurn()
           setVoiceDraft(nameOutcome.text)
@@ -3694,7 +3680,6 @@ import SwiftUI
         )
         if case .hold(let reason) = promptDecision.intent,
           reason == .confirmationPending || reason == .questionPending
-            || reason == .visualConsentPending
         {
           pendingVoiceTurnID = nil
           pendingSpellingTurnID = nil
@@ -3746,7 +3731,6 @@ import SwiftUI
       case .hold(let reason):
         let promptPending =
           reason == .confirmationPending || reason == .questionPending
-          || reason == .visualConsentPending
         if reason == .empty {
           clearVoiceDraft()
           message = reason.message
