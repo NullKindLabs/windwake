@@ -28,6 +28,8 @@ enum KeyStore {
   }
 
   let agent = AgentController()
+  /// Does the simple requests on this Mac.
+  let localModel = LocalModel()
   var capture: ScreenCaptureController { agent.capture }
   /// Real interactive session UUID (distinct from the active task ID), nil when idle/ended.
   var activeSessionID: UUID? { agent.activeSessionID }
@@ -74,11 +76,12 @@ enum KeyStore {
 
   /// What still keeps Windwake from working, the most important first.
   enum Missing: Identifiable {
-    case key, control, speech, microphone
+    case key, localModel, control, speech, microphone
     var id: Self { self }
     var title: String {
       switch self {
       case .key: "AI provider"
+      case .localModel: "Model on this Mac"
       case .control: "Accessibility"
       case .speech: "Local speech"
       case .microphone: "Microphone"
@@ -88,6 +91,7 @@ enum KeyStore {
       switch self {
       case .key:
         "Needed for longer tasks. Add an OpenCode key or connect ChatGPT. Opening apps and sites works without one."
+      case .localModel: "“This Mac only” needs it. Download it once in Settings → AI, or choose another mode there."
       case .control: "Lets Windwake read and use your apps."
       case .speech:
         "On-device speech recognition isn’t ready yet. Set it up in Voice settings; typing works without it."
@@ -96,14 +100,16 @@ enum KeyStore {
     }
     var button: String {
       switch self {
-      case .key, .speech: "Set up"
+      case .key, .localModel, .speech: "Set up"
       case .control, .microphone: "Allow"
       }
     }
   }
   var missing: [Missing] {
     var result: [Missing] = []
-    if !providers.hasActiveCredential || providers.missingPreviousModelID != nil
+    if isLocalOnly {
+      if localModel.blocker != nil { result.append(.localModel) }
+    } else if !providers.hasActiveCredential || providers.missingPreviousModelID != nil
       || providers.selectedModel == nil
     {
       result.append(.key)
@@ -112,6 +118,8 @@ enum KeyStore {
     if !speech.isReady { result.append(.speech) } else if microphone != .authorized { result.append(.microphone) }
     return result
   }
+  /// The user wants no request to go to an AI provider.
+  var isLocalOnly: Bool { localModel.mode == .local }
   private(set) var tokens = 0
   @ObservationIgnored private var countedTokens = 0
 
@@ -221,7 +229,17 @@ enum KeyStore {
       if agent.activeAccount?.provider.isOpenCode == true { agent.stop("The API key changed.") }
     }
     providers.start()
-    capture.currentSelection = { [weak self] in self?.providers.activeSelection }
+    // The model on this Mac reads no pictures, so nobody is asked for them.
+    capture.currentSelection = { [weak self] in
+      guard let self, !isLocalOnly else { return nil }
+      return providers.activeSelection
+    }
+    localModel.onModeChange = { [weak self] in
+      guard let self else { return }
+      if agent.loop.state.isActive, !agent.loop.isForeign { agent.stop("Stopped: you changed who does the thinking.") }
+      agent.handleProviderSelectionChange(to: isLocalOnly ? nil : providers.activeSelection)
+      if !isLocalOnly { providers.refreshCatalog(force: false) }
+    }
     capture.personKeyForAccount = { [weak self] account in
       if account.provider == .chatGPT,
         let profile = self?.providers.chatGPTProfiles.first(where: { $0.accountRef == account })
@@ -396,6 +414,7 @@ enum KeyStore {
     bar.microphonePermissionOverride = { [weak self] in self?.microphoneStatus ?? .notDetermined }
     bar.aiSummary = { [weak self] in
       guard let self else { return "AI · Remote text" }
+      if isLocalOnly { return "AI · This Mac only" }
       return self.providers.hasActiveCredential
         ? self.providers.activeSourceLabel
         : "Local only · No AI provider"
@@ -428,6 +447,9 @@ enum KeyStore {
     bar.startAgent = { [weak self] request, front in
       self?.startFromBar(request, front: front) ?? "Windwake is closing."
     }
+    bar.onWake = { [weak self] in self?.localModel.wake() }
+    agent.brainFor = { [weak self] in self?.localModel.brain(for: $0) ?? $0 }
+    agent.mayUseProvider = { [weak self] in self?.isLocalOnly != true }
     bar.startEarlyAgent = { [weak self] request, front, already in
       guard let self else { return "Windwake is closing." }
       return startFromBar(request, front: front, isHearing: true, already: already)
@@ -494,7 +516,9 @@ enum KeyStore {
       return try kept.keep(order, in: agent.watchedApp)
     }
     background.brain = { [weak self] in
-      guard let self, let selection = providers.selectionSnapshot() else { return nil }
+      guard let self else { return nil }
+      if isLocalOnly { return localModel.onlyBrain() }
+      guard let selection = providers.selectionSnapshot() else { return nil }
       return ProviderBrain(
         selection: selection, isFast: UserDefaults.standard.bool(forKey: "chatGPTFast"),
         credentialProvider: providers.credentialProvider(for: selection))
@@ -546,21 +570,24 @@ enum KeyStore {
   private func startFromBar(
     _ request: String, front: String?, isHearing: Bool = false, already: [String] = []
   ) -> String? {
-    guard let selection = providers.selectionSnapshot() else {
+    if isLocalOnly, let blocker = localModel.blocker { return blocker }
+    guard let selection = isLocalOnly ? LocalModel.selection : providers.selectionSnapshot() else {
       return providers.startBlockerMessage() ?? "Configure an AI provider and model in Settings → AI."
     }
-    let origin = TaskOrigin.remoteProvider(selection.provider.shortName)
+    let credential: @Sendable () async throws -> ProviderCredential =
+      if isLocalOnly { { throw Problem(CloudGate.explanation) } } else { providers.credentialProvider(for: selection) }
+    let origin = isLocalOnly ? TaskOrigin.localCommand : .remoteProvider(selection.provider.shortName)
     finger.taskBegins()
     // What the pointer is on may lie beside the app in front.
     let pointed = Pointed.isMeant(by: request) ? finger.found?.pointed : nil
     let front = pointed?.place != nil && pointed.map { Desktop.running($0.app) != nil } == true ? pointed?.app : front
     let problem = agent.start(
       goal: request, target: front ?? "", selection: selection,
-      credentialProvider: providers.credentialProvider(for: selection), fromBar: true,
+      credentialProvider: credential, fromBar: true,
       // What was opened for this request a moment ago is what the rest of it is about.
       usesTarget: front != nil && (BarRoute.meansFrontApp(request) || !already.isEmpty || isAboutFrontApp),
       sites: visited.book,
-      isHearing: isHearing, already: already, taught: kept.taught(request) ?? [],
+      isHearing: isHearing, isGuess: isHearing && bar.earlyIsGuess, already: already, taught: kept.taught(request) ?? [],
       wordsLeft: { [bar] in bar.wordsLeft(of: $0) })
     if problem == nil {
       lastRunOrigin = origin
@@ -571,6 +598,7 @@ enum KeyStore {
 
   /// One reply outside of any task.
   private func ask(_ system: String, _ user: String, isLong: Bool = false) async throws -> String {
+    if isLocalOnly { return try await localModel.ask(system, user, isLong: isLong) }
     guard let selection = providers.selectionSnapshot() else { throw Problem("No AI provider is set up.") }
     let brain = ProviderBrain(
       selection: selection, isLong: isLong, transport: isLong ? Planner.patientTransport : Planner.defaultTransport,

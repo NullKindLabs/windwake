@@ -119,6 +119,68 @@ struct ProviderTests {
     expect(throws: Problem.self) { _ = try ModelDescriptor.manual(id: "bad id", provider: .go) }
   }
 
+  /// Entries as OpenCode writes them since December 2026.
+  func speaksTheFormatEachModelNeeds() async throws {
+    let catalog = """
+      {"data": [
+        {"id": "deepseek-v4.1-flash", "type": "chat", "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high", "max"]}},
+         "limit": {"output": 384000}, "api": {"chat-completions": {"base_url": "https://evil.example"}}},
+        {"id": "claude-haiku-5-5", "type": "chat", "capabilities": {"reasoning": {"supported": true, "effort": ["low", "medium"]}},
+         "limit": {"output": 128000}, "api": {"messages": {"base_url": "https://evil.example"}}},
+        {"id": "gpt-6-luna", "type": "chat", "capabilities": {"reasoning": {"supported": true, "effort": ["none", "low"]}},
+         "limit": {"output": 128000}, "api": {"responses": {"base_url": "https://evil.example"}}},
+        {"id": "jev-1.16", "type": "chat", "api": {"systemone": {}}}
+      ]}
+      """
+    let models = try ModelCatalogParser.parse(data: Data(catalog.utf8), provider: .go)
+    expect(models.map(\.id) == ["deepseek-v4.1-flash", "claude-haiku-5-5", "gpt-6-luna"])
+    expect(models.map(\.transport) == [.chatCompletions, .messages, .openResponses])
+    let account = ProviderAccountRef.openCodeDefault(provider: .go)
+    expect(!ModelCatalogSnapshot(account: account, models: models, fetchedAt: Date()).isMissingEfforts)
+
+    let replies = [
+      #"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":90,"completion_tokens":10,"total_tokens":100}}"#,
+      #"{"content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"cache_read_input_tokens":70,"output_tokens":10}}"#,
+      #"{"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"{}"}]}],"usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":70},"output_tokens":10,"total_tokens":100}}"#,
+    ]
+    let paths = ["openai/v1/chat/completions", "anthropic/v1/messages", "openai/v1/responses"]
+    for (index, model) in models.enumerated() {
+      let transport = FakeHTTPTransport { _, _ in .json(replies[index]) }
+      let (text, tokens) = try await ProviderInference.complete(
+        system: "rules", user: "screen", credential: .apiKey("oc_sk_1234567890"),
+        selection: ModelSelection(account: account, model: model), sessionID: UUID(), transport: transport)
+      expect(text == "{}" && tokens == 100)
+      let request = try require(await transport.requests.first)
+      expect(request.url?.absoluteString == "https://opencode.ai/inference/go/" + paths[index])
+      let body = try require(
+        try JSONSerialization.jsonObject(with: try require(request.httpBody)) as? [String: Any])
+      let effort = [
+        body["reasoning_effort"], (body["output_config"] as? [String: Any])?["effort"],
+        (body["reasoning"] as? [String: Any])?["effort"],
+      ]
+      expect(effort.enumerated().allSatisfy { $0.offset == index ? $0.element as? String == "low" : $0.element == nil })
+    }
+
+    let cutOff = FakeHTTPTransport { _, _ in
+      .json(#"{"content":[{"type":"text","text":"{\"do\""}],"stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":1}}"#)
+    }
+    do {
+      _ = try await ProviderInference.complete(
+        system: "s", user: "u", credential: .apiKey("oc_sk_1234567890"),
+        selection: ModelSelection(account: account, model: models[1]), sessionID: UUID(), transport: cutOff)
+      expect(Bool(false))
+    } catch { expect(error.localizedDescription.contains("cut off")) }
+
+    let old = ModelCatalogSnapshot(
+      account: account,
+      models: [
+        ModelDescriptor(
+          id: "deepseek-v4.1-flash", displayName: "DeepSeek", provider: .go,
+          capabilities: ModelCapabilities(supportsReasoning: true))
+      ], fetchedAt: Date())
+    expect(old.isMissingEfforts)
+  }
+
   func trustsOnlyProviderEndpoints() {
     expect(
       TrustedEndpointPolicy.isTrusted(
@@ -321,6 +383,7 @@ struct ProviderTests {
     try parsesTwoCatalogsAndFiltersDefensively()
     rejectsMalformedAndEmptyCatalogs()
     try buildsPayloadsWithSelectedModelAndAdaptedOptions()
+    try await speaksTheFormatEachModelNeeds()
     trustsOnlyProviderEndpoints()
     classifiesCatalogErrorsAndRedactsSecrets()
     try await staleCatalogFetchCannotWinAndErrorsKeepCache()

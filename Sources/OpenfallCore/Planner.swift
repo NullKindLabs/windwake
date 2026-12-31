@@ -278,6 +278,86 @@ public enum Planner {
     return try JSONSerialization.data(withJSONObject: payload)
   }
 
+  /// The body in the format the model speaks. Only a picture that the user allowed can be in it.
+  static func openCodeBody(
+    model: ModelDescriptor, instructions: String, user: String, picture: AuthorizedVisualFrame?,
+    preferredReasoning: String, maxTokens: Int, stream: Bool
+  ) throws -> Data {
+    let effort = model.capabilities.supportedReasoningEffort(preferred: preferredReasoning)
+    let limit = model.capabilities.clampedTokenLimit(maxTokens)
+    var payload: [String: Any] = ["model": model.id]
+    switch model.transport {
+    case .messages:
+      // The rules are the same for every step: marked, they are read once and then only looked up.
+      payload["system"] = [["type": "text", "text": instructions, "cache_control": ["type": "ephemeral"]]]
+      var content: [[String: Any]] = [["type": "text", "text": user]]
+      if let picture { content.append(picture.part(for: model.transport)) }
+      payload["messages"] = [["role": "user", "content": content]]
+      payload["max_tokens"] = limit
+      if let effort { payload["output_config"] = ["effort": effort] }
+    case .openResponses:
+      var content: [[String: Any]] = [["type": "input_text", "text": user]]
+      if let picture { content.append(picture.part(for: model.transport)) }
+      payload["instructions"] = instructions
+      payload["input"] = [["role": "user", "content": content]]
+      payload["max_output_tokens"] = limit
+      payload["store"] = false
+      if let effort { payload["reasoning"] = ["effort": effort] }
+    case .chatCompletions, .responses:
+      guard let picture else {
+        return try buildChatCompletionsBody(
+          model: model, instructions: instructions, user: user, preferredReasoning: preferredReasoning,
+          maxTokens: maxTokens, stream: stream)
+      }
+      payload["messages"] = [
+        ["role": "system", "content": instructions],
+        [
+          "role": "user",
+          "content": [
+            ["type": "text", "text": user],
+            picture.part(for: model.transport),
+          ],
+        ],
+      ]
+      if stream {
+        payload["stream"] = true
+        if StreamOptionsSupport.isUsable(for: model.id) { payload["stream_options"] = ["include_usage": true] }
+      }
+      if let effort { payload["reasoning_effort"] = effort }
+      payload[model.capabilities.tokenLimitParameter == .maxCompletionTokens ? "max_completion_tokens" : "max_tokens"] =
+        limit
+    }
+    return try JSONSerialization.data(withJSONObject: payload)
+  }
+
+  /// What came back, whichever format the model speaks.
+  static func reply(from data: Data, _ transport: ModelTransport) throws -> Reply {
+    struct Parts: Decodable {
+      struct Part: Decodable { let type: String; let text: String? }
+      struct Item: Decodable { let type: String?; let content: [Part]? }
+      struct Incomplete: Decodable { let reason: String? }
+      let content: [Part]?
+      let output: [Item]?
+      let stop_reason, status: String?
+      let incomplete_details: Incomplete?
+    }
+    guard transport == .messages || transport == .openResponses else {
+      return try JSONDecoder().decode(Reply.self, from: data)
+    }
+    let parts = try JSONDecoder().decode(Parts.self, from: data)
+    if parts.stop_reason == "max_tokens" || parts.incomplete_details?.reason == "max_output_tokens" {
+      throw Problem("Response was cut off (length limit).")
+    }
+    if let status = parts.status, status != "completed" { throw Problem("The model did not finish its reply.") }
+    let written = (parts.content ?? []) + (parts.output ?? []).flatMap { $0.content ?? [] }
+    if parts.stop_reason == "refusal" || written.contains(where: { $0.type == "refusal" }) {
+      throw Problem("The model refused this request. Nothing was executed.")
+    }
+    let text = written.filter { $0.type == "text" || $0.type == "output_text" }.compactMap(\.text).joined()
+    guard !text.isEmpty else { throw Problem("Empty response.") }
+    return Reply(choices: [.init(message: .init(content: text))], usage: usage(in: data))
+  }
+
   private static func buildChatCompletionsRequest(
     instructions: String,
     user: String,
@@ -288,10 +368,20 @@ public enum Planner {
     maxTokens: Int,
     stream: Bool = false
   ) throws -> URLRequest {
-    guard selection.provider.isOpenCode, selection.model.transport == .chatCompletions else {
+    try openCodeRequest(
+      instructions: instructions, user: user, picture: nil, credential: credential, selection: selection,
+      sessionID: sessionID, preferredReasoning: preferredReasoning, maxTokens: maxTokens, stream: stream)
+  }
+
+  static func openCodeRequest(
+    instructions: String, user: String, picture: AuthorizedVisualFrame?, credential: ProviderCredential,
+    selection: ModelSelection, sessionID: UUID, preferredReasoning: String, maxTokens: Int, stream: Bool
+  ) throws -> URLRequest {
+    let transport = selection.model.transport
+    guard selection.provider.isOpenCode, transport != .responses else {
       throw Problem("Chat Completions requests require an OpenCode model selection.")
     }
-    let url = selection.provider.inferenceURL
+    let url = selection.provider.inferenceURL(for: transport)
     guard TrustedEndpointPolicy.isTrusted(url: url, for: selection.provider) else {
       throw CatalogError.untrustedEndpoint("Inference endpoint is outside trusted OpenCode origin.")
     }
@@ -301,18 +391,12 @@ public enum Planner {
     req.setValue(ProviderClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
     req.setValue(sessionID.uuidString, forHTTPHeaderField: "x-opencode-session")
     req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+    if transport == .messages { req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version") }
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    if stream {
-      req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-    }
-    req.httpBody = try buildChatCompletionsBody(
-      model: selection.model,
-      instructions: instructions,
-      user: user,
-      preferredReasoning: preferredReasoning,
-      maxTokens: maxTokens,
-      stream: stream
-    )
+    if stream { req.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
+    req.httpBody = try openCodeBody(
+      model: selection.model, instructions: instructions, user: user, picture: picture,
+      preferredReasoning: preferredReasoning, maxTokens: maxTokens, stream: stream)
     return req
   }
 
@@ -695,8 +779,30 @@ public enum Planner {
   }
   /// Read by itself: an answer that turns out to be useless was paid for all the same.
   static func use(in data: Data) -> TokenUse? {
+    usage(in: data)?.use
+  }
+  private static func usage(in data: Data) -> Reply.Usage? {
     struct Only: Decodable { let usage: Reply.Usage? }
-    return (try? JSONDecoder().decode(Only.self, from: data))?.usage?.use
+    struct Parts: Decodable {
+      struct Usage: Decodable {
+        let input_tokens, output_tokens: Int
+        let cache_read_input_tokens, cache_creation_input_tokens: Int?
+        let input_tokens_details: Reply.Usage.Details?
+      }
+      let usage: Usage
+    }
+    if let usage = (try? JSONDecoder().decode(Only.self, from: data))?.usage, usage.prompt_tokens != nil {
+      return usage
+    }
+    // Messages counts what it looked up apart from what it read; Responses counts it in.
+    if let usage = (try? JSONDecoder().decode(Parts.self, from: data))?.usage {
+      let read = usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0)
+      return .init(
+        total_tokens: read + usage.output_tokens, prompt_tokens: read, completion_tokens: usage.output_tokens,
+        prompt_cache_hit_tokens: usage.cache_read_input_tokens ?? usage.input_tokens_details?.cached_tokens,
+        prompt_tokens_details: nil)
+    }
+    return (try? JSONDecoder().decode(Only.self, from: data))?.usage
   }
   static func rawPlan(
     _ context: Context,
@@ -711,7 +817,7 @@ public enum Planner {
     let data = try await fetch(
       req, selection, secrets: [token],
       transport: transport)
-    let reply = try JSONDecoder().decode(Reply.self, from: data)
+    let reply = try Self.reply(from: data, selection.model.transport)
     guard let content = reply.choices.first?.message.content else {
       throw Problem("Empty response.")
     }
@@ -741,7 +847,8 @@ public enum Planner {
     transport: any HTTPTransport = defaultTransport
   ) async throws -> (String, tokens: Int) {
     let token = try credential.bearerToken()
-    let useStream = ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil
+    let useStream = selection.model.transport == .chatCompletions
+      && (ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil)
     var req = try completionRequest(
       system: system,
       user: user,
@@ -778,7 +885,7 @@ public enum Planner {
     let data = try await fetch(
       req, selection, secrets: [token],
       transport: transport)
-    let reply = try JSONDecoder().decode(Reply.self, from: data)
+    let reply = try Self.reply(from: data, selection.model.transport)
     guard let content = reply.choices.first?.message.content else { throw Problem("Empty response.") }
     return (content, reply.usage?.total_tokens ?? 0)
   }

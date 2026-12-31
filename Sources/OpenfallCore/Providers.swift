@@ -64,6 +64,15 @@ public enum Provider: String, CaseIterable, Codable, Identifiable, Sendable {
 
   var url: URL { inferenceURL }
 
+  func inferenceURL(for transport: ModelTransport) -> URL {
+    let base = self == .go ? "https://opencode.ai/inference/go" : "https://opencode.ai/inference"
+    return switch transport {
+    case .messages where isOpenCode: URL(string: base + "/anthropic/v1/messages")!
+    case .openResponses where isOpenCode: URL(string: base + "/openai/v1/responses")!
+    default: inferenceURL
+    }
+  }
+
   /// Legacy v0.0.2 UserDefaults provider identifier mapping.
   public static func fromLegacyRawValue(_ raw: String?) -> Provider? {
     guard let raw else { return nil }
@@ -73,7 +82,20 @@ public enum Provider: String, CaseIterable, Codable, Identifiable, Sendable {
 
 public enum ModelTransport: String, Codable, CaseIterable, Sendable {
   case chatCompletions
+  /// ChatGPT's own streaming client.
   case responses
+  /// OpenCode models that only speak the Messages format, such as Claude Haiku.
+  case messages
+  /// OpenCode models that only speak the Responses format, such as GPT‑6 Luna.
+  case openResponses
+
+  /// What the OpenCode catalog says a model speaks; nil when Windwake speaks none of it.
+  static func openCode(_ api: [String: Any]) -> ModelTransport? {
+    if api["chat-completions"] != nil { return .chatCompletions }
+    if api["messages"] != nil { return .messages }
+    if api["responses"] != nil { return .openResponses }
+    return nil
+  }
 }
 
 public enum ModelTokenLimitParameter: String, Codable, Sendable {
@@ -639,6 +661,13 @@ public struct ModelCatalogSnapshot: Codable, Equatable, Sendable {
     self.isFromCache = isFromCache
   }
 
+  /// Saved by a version that could not read how long OpenCode's models may think, and so let each
+  /// think as long as it liked.
+  public var isMissingEfforts: Bool {
+    account.provider.isOpenCode && models.contains { $0.capabilities.supportsReasoning }
+      && !models.contains { !$0.capabilities.reasoningEfforts.isEmpty }
+  }
+
   public func asCached() -> ModelCatalogSnapshot {
     ModelCatalogSnapshot(
       account: account, models: models, fetchedAt: fetchedAt, isFromCache: true)
@@ -715,7 +744,9 @@ public enum ModelCatalogParser {
           displayName: displayName,
           provider: provider,
           ownedBy: (ownedBy?.isEmpty ?? true) ? nil : ownedBy,
-          transport: provider.transport,
+          transport: provider.isOpenCode
+            ? (obj["api"] as? [String: Any]).flatMap(ModelTransport.openCode) ?? provider.transport
+            : provider.transport,
           capabilities: capabilities,
           isCustom: false,
           sourceNote: "Catalog"
@@ -741,6 +772,12 @@ public enum ModelCatalogParser {
 
   private static func isCompatibleChatModel(id: String, object: [String: Any]) -> Bool {
     if let type = (object["type"] as? String)?.lowercased(), excludedTypes.contains(type) {
+      return false
+    }
+    // Models that only answer yes/no questions, or only speak a format Windwake does not.
+    if let api = object["api"] as? [String: Any], ModelTransport.openCode(api) == nil,
+      ["systemone", "embeddings", "generate-content", "interactions"].contains(where: { api[$0] != nil })
+    {
       return false
     }
     let loweredID = id.lowercased()
@@ -815,7 +852,8 @@ public enum ModelCatalogParser {
         } else {
           supportsReasoning = true
         }
-        if let efforts = reasoningObj["efforts"] as? [String] {
+        // Without these the model thinks as long as it likes, and every step takes longer.
+        if let efforts = (reasoningObj["effort"] ?? reasoningObj["efforts"]) as? [String] {
           reasoningEfforts = normalizedEfforts(efforts)
         } else if let variants = reasoningObj["variants"] as? [String: Any] {
           reasoningEfforts = normalizedEfforts(Array(variants.keys))
@@ -1213,7 +1251,7 @@ public enum ProviderInference {
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (String, tokens: Int) {
     switch selection.model.transport {
-    case .chatCompletions:
+    case .chatCompletions, .messages, .openResponses:
       return try await Planner.complete(
         system: system,
         user: user,
@@ -1248,7 +1286,7 @@ public enum ProviderInference {
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (Suggestion, Int?) {
     switch selection.model.transport {
-    case .chatCompletions:
+    case .chatCompletions, .messages, .openResponses:
       return try await Planner.suggest(
         context,
         credential: credential,
@@ -1277,7 +1315,7 @@ public enum ProviderInference {
     transport: any HTTPTransport = Planner.defaultTransport
   ) async throws -> (Action, Int?) {
     switch selection.model.transport {
-    case .chatCompletions:
+    case .chatCompletions, .messages, .openResponses:
       return try await Planner.plan(
         context,
         credential: credential,
@@ -1319,7 +1357,7 @@ public enum ProviderInference {
     let rawText: String
     let tokens: Int?
     switch selection.model.transport {
-    case .chatCompletions:
+    case .chatCompletions, .messages, .openResponses:
       let (content, total) = try await Planner.rawPlan(
         sample,
         credential: credential,

@@ -11,14 +11,14 @@
     static let isAsked = CommandLine.arguments.contains {
       $0 == "--home-pictures" || $0 == "--early-speech" || $0 == "--hear-wav"
         || $0 == "--pointer-picture" || $0 == "--marks-picture" || $0 == "--web-check"
-        || $0 == "--door-check" || $0 == "--voice-order-check"
+        || $0 == "--door-check" || $0 == "--voice-order-check" || $0 == "--predictive-check" || $0 == "--local-model-check"
     }
 
     /// Checks that need no window run without one, and without the menu bar icon: whoever uses this Mac
     /// meanwhile must not take a check for the app.
     static let isUnseen = CommandLine.arguments.contains {
       $0 == "--early-speech" || $0 == "--hear-wav" || $0 == "--door-check"
-        || $0 == "--voice-order-check"
+        || $0 == "--voice-order-check" || $0 == "--predictive-check" || $0 == "--local-model-check"
     }
 
     static func runUnseen() {
@@ -26,8 +26,10 @@
       app.setActivationPolicy(.prohibited)
       Task { @MainActor in
         await EarlySmoke.runIfAsked()
+        await LocalModel.checkIfAsked()
         await DoorSmoke.runIfAsked()
         await VoiceOrderSmoke.runIfAsked()
+        await PredictiveSmoke.runIfAsked()
         await LiveSmoke.runIfAsked()
         exit(1)
       }
@@ -80,6 +82,13 @@
         }
         model.door.isOpen = false
         UserDefaults.standard.removeObject(forKey: AgentWay.settingKey)
+        for mode in [AIMode.local, .cloud] {
+          let own = model.localModel.mode
+          model.localModel.mode = mode
+          model.settingsPage = .ai
+          await draw(SettingsView(model: model), SettingsView.size, folder, "settings-mode-\(mode.rawValue)-\(name)")
+          model.localModel.mode = own
+        }
         await drawTask(folder, name)
       }
       // Assert icon template properties and semantic mappings.

@@ -31,8 +31,24 @@
         room = samples(ofRoom: spec)
       }
 
-      let speech = LocalSpeechService.shared
+      let suite = "Windwake.VoiceReplay." + UUID().uuidString
+      let defaults = UserDefaults(suiteName: suite)!
+      let speech = LocalSpeechService(userDefaults: defaults)
       await speech.refresh()
+      if options.contains("--parakeet") {
+        guard let model = speech.compatibleInstalledModels.first(where: {
+          $0.engine == .parakeet && $0.runtimeName == SpeechRuntimeKind.parakeetGGML.binaryName
+        }) ?? speech.compatibleInstalledModels.first(where: { $0.engine == .parakeet }),
+          speech.selectModel(model.id)
+        else {
+          print("No installed Parakeet model", speech.installedModels.map { $0.displayName })
+          exit(3)
+        }
+      }
+      if let code = options.first(where: { $0.hasPrefix("--tiny=") })?.dropFirst(7) {
+        guard speech.tinyPacks.contains(where: { $0.languages.contains(String(code)) }) else { exit(3) }
+        speech.tinyLanguage = String(code)
+      }
       guard speech.isReady else {
         print("SKIPPED: speech not ready (\(speech.readiness.statusLabel))")
         exit(3)
@@ -43,11 +59,13 @@
       for path in options where !path.hasPrefix("--") {
         await hear(
           URL(filePath: path),
+          speech: speech, predictive: options.contains("--predictive"),
           isWhisperOnly: usesWhisperOnly,
           tailSeconds: max(2.0, tailSeconds),
           maxWaitSeconds: max(4.0, maxWaitSeconds)
         )
       }
+      defaults.removePersistentDomain(forName: suite)
       exit(0)
     }
 
@@ -70,7 +88,8 @@
         let header = wavHeader(dataBytes: pcm.count, sampleRate: sampleRate, channels: 1, bitsPerSample: 16)
         try (header + pcm).write(to: wav)
         let t0 = ContinuousClock.now
-        _ = try await speech.transcribe(wav, timeout: .seconds(30))
+        do { _ = try await speech.transcribe(wav, timeout: .seconds(30)) }
+        catch SpeechError.noSpeech { /* The calibration tone contains no speech. */ }
         let elapsedMs = (ContinuousClock.now - t0) / .milliseconds(1)
         return max(0, Int(elapsedMs.rounded()))
       } catch {
@@ -240,7 +259,7 @@
 
     private static func hear(
       _ file: URL,
-      isWhisperOnly: Bool,
+      speech: LocalSpeechService, predictive: Bool, isWhisperOnly: Bool,
       tailSeconds: Double,
       maxWaitSeconds: Double
     ) async {
@@ -262,7 +281,8 @@
         print(marks.trimmingCharacters(in: .newlines))
       }
 
-      let bar = QuickBar(isCheck: true)
+      let bar = QuickBar(isCheck: true, speech: speech)
+      bar.localPredictionEnabled = predictive
       bar.mic.live.isOn = !isWhisperOnly
       var start = ContinuousClock.now
       func elapsed() -> Double {
@@ -412,6 +432,12 @@
           openUtterances.insert(live.utteranceID)
         }
         follow?(live)
+      }
+
+      let ahead = bar.mic.onEarlyText
+      bar.mic.onEarlyText = { id, text in
+        print(formatTime(elapsed()), "PAUSE", text)
+        ahead?(id, text)
       }
 
       let final = bar.mic.onFinalOutcome
@@ -586,6 +612,9 @@
         "file": file.lastPathComponent,
         "room": roomName,
         "lastWord": round3(lastWord),
+        "earlyStarts": bar.mic.earlyFinalStartsForCheck,
+        "earlyDrops": bar.mic.earlyFinalsDroppedForCheck,
+        "predictive": predictive,
         "fileLength": round3(fileLength),
         "phraseEnds": phraseEnds,
         "finalText": finalText,

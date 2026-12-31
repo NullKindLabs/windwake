@@ -53,7 +53,9 @@ Windwake opens your apps and sites, reads window controls through macOS Accessib
 - **⌥Space** opens a thin strip at the edge of the screen, over any app and in full-screen Spaces. Its line moves with your voice, shows the work, and a small drawer opens only when there is something to read or decide. Drag it to where it suits you
 - “Undo”, “copy”, “new tab”, “scroll down”, “volume up”, “play” and the like happen **at once**, without a model
 - Simple local commands (apps, known sites, web searches) work **without cloud setup**
-- They run **while you are still talking**: “open Brave and then go to Wikipedia and then search for cricket”
+- **Voice → Prepare commands locally** is on by default. Windwake matches apps and sites on your Mac as you speak, and can launch a single clearly named app during a pause. Searches and provider requests wait for the completed transcript. If you tend to pause before corrections, turn on **Wait longer before starting**. Stop still works immediately.
+- Turning the setting off restores early execution. This can open sites or send unfinished requests and screen context to your provider. Use **Wait longer before starting** for longer pauses.
+- **Settings → AI** decides who does the thinking: **This Mac only** (a small model on your Mac does everything and nothing is sent to an AI provider), **Adaptive** (simple requests on your Mac, harder ones with your provider; the default) or **Cloud only**. The local model is Gemma 4 E2B, a 2.8 GB download that you start yourself. It needs 16 GB of memory and uses about 3 GB while in use. Alone it handles short tasks; long or tricky ones may fail
 - A second pointer shows where Windwake clicks and types (Settings → General)
 - Tasks run with visible status, approvals, and **Stop**; the model plans several steps ahead, so there is less waiting between them
 - Touch the mouse or keyboard and the task waits; it goes on by itself when you are done
@@ -156,14 +158,16 @@ shasum -a 256 -c SHA256SUMS.txt
 - Model catalogs are fetched dynamically from OpenCode (`go/v1/models`, `v1/models`) and OpenAI (`/v1/models`) with search, caching, stale indicators, typed errors, and manual exact-ID entry. Keep the AI reasoning model choice separate from local speech transcription.
 - Missing provider credentials do **not** disable typing or local commands (`open Calculator`, known sites, web searches).
 
-## Local speech (Afterquill + Parakeet GGUF)
+## Local speech (Afterquill, Parakeet and TinyASR)
 
 - Windwake replaces Hex with a pinned, **transcription-only Afterquill + Parakeet** package bundled by default at `Contents/Resources/speech/` (`hewn`, `whisper-cli`, `hewn-whisper-helper`, `parakeet-cli`, `LICENSES.txt`, `manifest.json`). No `llama-completion`, no `parakeet-server`, and no model weights are bundled in the app.
 - **Whisper (default):** powered by pinned `whisper.cpp` `v1.9.6` + `hewn`. Speech models are downloaded or imported only on your explicit action. Curated options: **Whisper Small (q5_1, multilingual)** default (~190 MB download) and **Whisper Large v3 (q5_0, multilingual)** (~1.08 GB download).
+- **English on Apple silicon:** choose Afterquill’s Parakeet TDT GGML model under Voice. The bundled helper keeps the model warm between requests. Windwake can reuse the model from Afterquill’s cache.
+- **Single-language dictation:** the Voice language picker lists installed Afterquill TinyASR packs verified against the pinned catalog. This overrides your selected model while the pack is available. Keep a working base model selected. Silero runs inside TinyASR during transcription. Windwake still uses its own pause detector to decide when the command ends. Use Whisper for mixed-language requests.
 - **Parakeet GGUF (bundled by default):** powered by pinned `mudler/parakeet.cpp` `v0.6.1` (`5c9b0fb`, MIT) built from source with pinned `ggml` (`e705c5f`, MIT) and embedded Metal shaders on Apple silicon. Supports user-supplied **Parakeet GGUF (`.gguf`)** models (e.g. `mudler/parakeet-cpp-gguf` TDT v2/v3, CTC, RNN-T, EOU; model weights keep their upstream licenses such as CC-BY-4.0 or NVIDIA Open Model License). No Parakeet weights are bundled or auto-downloaded.
 - **Parakeet limitations:** Parakeet **ONNX** (`sherpa-onnx-offline`) and Parakeet **CoreML** (`.mlmodelc`, `parakeet-coreml-cli`) are detected and validated in Settings, but their runtimes are **not** bundled by default in v0.0.4 (those formats still report `Runtime missing` unless optionally staged at build time). In addition, `parakeet-cli --json` v0.6.1 does not forward `--lang` or emit a detected language field, so `auto` transcripts carry a review-first uncertainty notice.
 - Hex-specific Whisper/Parakeet preferences are migrated cleanly with a notice (`usesParakeet` removed; never silently substitutes Parakeet). Typing works without any speech model installed.
-- Upstream note: Afterquill's `Cargo.toml` and `THIRD_PARTY_NOTICES.md` declare MIT licensing, though no standalone root `LICENSE` file is currently present in `NullKindLabs/afterquill` at pinned commit `239b15e`.
+- Upstream note: Afterquill's `Cargo.toml` and `THIRD_PARTY_NOTICES.md` declare MIT licensing, though no standalone root `LICENSE` file is currently present in `NullKindLabs/afterquill` at pinned commit `caecd0c`.
 
 ## Permissions
 
@@ -257,7 +261,7 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development checks, privacy a
 - Live capture is task-scoped and bounded (local change detection and frame sampling; no audio). Optional local MP4 replay recording is capped by duration/storage and never uploaded.
 - Builds are not notarized.
 - Speech helper (`scripts/build-speech-helper.sh`) requires Apple silicon build prerequisites (`cmake >= 3.20`, `git`, Rust/cargo, Xcode CLT) and upstream root `LICENSE` follow-up in `NullKindLabs/afterquill`.
-- Default Parakeet support covers **GGUF (`.gguf`)** via pinned `parakeet-cli` (`mudler/parakeet.cpp` `v0.6.1`); Parakeet ONNX (`sherpa-onnx-offline`) and CoreML (`.mlmodelc`, `parakeet-coreml-cli`) are detected but not bundled by default. `parakeet-cli --json` v0.6.1 omits language detection and does not accept `--lang` in JSON file mode, so `auto` transcripts ask for review before running.
+- Parakeet support includes Afterquill GGML and **GGUF (`.gguf`)** via pinned `parakeet-cli` (`mudler/parakeet.cpp` `v0.6.1`); Parakeet ONNX (`sherpa-onnx-offline`) and CoreML (`.mlmodelc`, `parakeet-coreml-cli`) are detected but not bundled by default. `parakeet-cli --json` v0.6.1 omits language detection and does not accept `--lang` in JSON file mode, so `auto` transcripts ask for review before running.
 - Repository is [`NullKindLabs/windwake`](https://github.com/NullKindLabs/windwake); internal Swift module/bundle identifiers remain preserved for upgrade compatibility.
 
 ## License

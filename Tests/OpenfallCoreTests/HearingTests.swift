@@ -259,7 +259,7 @@ private actor HearingBrain: AgentBrain {
     func delay(_ text: String, patient: Bool = false) -> Duration {
       EarlyRequest.delay(of: .agent, for: text, isPatient: patient)
     }
-    expect(delay("find the chat with Sam") == .milliseconds(300))
+    expect(delay("find the chat with Sam") == .zero)
     expect(delay("delete this email") == .milliseconds(650))
     expect(delay("find the chat with Sam", patient: true) == .milliseconds(1300))
     expect(EarlyRequest.delay(of: .open("Notes"), for: "Open Notes", isPatient: false) == .zero)

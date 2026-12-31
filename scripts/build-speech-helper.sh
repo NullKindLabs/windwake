@@ -23,9 +23,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 
 # Pinned upstream sources and verified SHA-256 tarball checksums.
 readonly AFTERQUILL_REPO="NullKindLabs/afterquill"
-readonly AFTERQUILL_TAG="v0.1.0-alpha.7"
-readonly AFTERQUILL_COMMIT="239b15ed9c092bc8967129fcafaa9145851d11b5"
-readonly AFTERQUILL_TAR_SHA="24ea61d9fd631f47a38a9f1539e63140926df66173e375fc3c706eab1411c803"
+readonly AFTERQUILL_TAG="caecd0c"
+readonly AFTERQUILL_COMMIT="caecd0c0096e11fca14aae3a68acd76f7a995cb5"
+readonly AFTERQUILL_TAR_SHA="6dd9eb155dd9cd1b2e3d833e48e1be528072e1ca6f87123c49b6029fb9ab3c54"
 
 readonly WHISPER_REPO="ggml-org/whisper.cpp"
 readonly WHISPER_TAG="v1.9.6"
@@ -179,7 +179,6 @@ cp -R "$SRC/afterquill/scripts/worker-helper" "$SRC/whisper/examples/hewn-whispe
 # The helper makes a fresh decoding state for every request. Loading the model "with params" makes one
 # more that nothing uses: about 360 MB for Whisper Large v3 and 80 MB for Small.
 HELPER_CPP="$SRC/whisper/examples/hewn-whisper-helper/hewn-whisper-helper.cpp"
-perl -pi -e 's/\bwhisper_init_from_file_with_params\(/whisper_init_from_file_with_params_no_state(/' "$HELPER_CPP"
 if [[ "$(grep -c "whisper_init_from_file_with_params_no_state(" "$HELPER_CPP")" != 1 ]] ||
   ! grep -q "whisper_init_state(ctx)" "$HELPER_CPP"; then
   echo "error: hewn-whisper-helper changed; check how it creates its decoding state" >&2
@@ -187,8 +186,8 @@ if [[ "$(grep -c "whisper_init_from_file_with_params_no_state(" "$HELPER_CPP")" 
 fi
 # Lets the helper map a prepared copy of the weights instead of holding them in memory of its own. The
 # file is taken from the verified archive each time, so the patch is never applied twice.
-# The second patch saves encoding the first window twice when the language is not given.
-WHISPER_PATCHES=("$ROOT/scripts/patches/whisper-map-weights.patch" "$ROOT/scripts/patches/whisper-encode-once.patch")
+# Afterquill now supplies its own single-encode patch in CMake.
+WHISPER_PATCHES=("$ROOT/scripts/patches/whisper-map-weights.patch")
 if [[ ! -f "$SRC/whisper.tar.gz" ]]; then
   echo "error: the whisper.cpp archive is gone; remove $SRC and build again" >&2
   exit 1
@@ -223,7 +222,9 @@ if [[ "$PLATFORM" == "macos" ]]; then
     echo "error: macOS Windwake builds require Apple silicon (arm64), got '$ARCH'" >&2
     exit 1
   fi
+  MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN" bash "$SRC/afterquill/scripts/worker-helper/tinyasr/build.sh" "$BUILD_ROOT/tinyasr"
   cmake_args+=(
+    -DTINYASR_DIR="$BUILD_ROOT/tinyasr"
     -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN"
     -DGGML_METAL=ON
     -DGGML_METAL_EMBED_LIBRARY=ON
@@ -360,6 +361,10 @@ fi
 {
   echo "Windwake bundled local speech runtime (transcription-only; no llama.cpp, no model weights)."
   echo
+  if [[ "$PLATFORM" == "macos" ]]; then
+    echo "TinyASR (Apache-2.0), https://github.com/dkaraush/tinyasr"
+    cat "$BUILD_ROOT/tinyasr/LICENSE"
+  fi
   echo "1. Afterquill CLI (hewn) — $AFTERQUILL_TAG ($AFTERQUILL_COMMIT)"
   echo "   Source: https://github.com/$AFTERQUILL_REPO/tree/$AFTERQUILL_COMMIT"
   echo "   Tarball SHA-256: $AFTERQUILL_TAR_SHA"
@@ -370,7 +375,7 @@ fi
   echo "   Tarball SHA-256: $WHISPER_TAR_SHA"
   echo "   License: MIT (reproduced below)"
   echo "   Changed for Windwake: scripts/patches/whisper-map-weights.patch (weights can be mapped from a file)"
-  echo "   and scripts/patches/whisper-encode-once.patch (the first window is encoded once when the language is detected)"
+  echo "   and Afterquill reuse-detected-encoding.cmake (the first window is encoded once when the language is detected)"
   echo
   echo "3. parakeet.cpp (parakeet-cli, GGUF Parakeet runtime) — $PARAKEET_TAG ($PARAKEET_COMMIT)"
   echo "   Source: https://github.com/$PARAKEET_REPO/tree/$PARAKEET_COMMIT"

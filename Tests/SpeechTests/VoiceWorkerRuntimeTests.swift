@@ -261,6 +261,9 @@ struct VoiceWorkerRuntimeTests {
     await testServicePartialCoalescingAndFinalPriority()
     await testLegacyParakeetGGMLRejected()
     await testRefreshMigratesStaleSelection()
+    await testParakeetGGMLUsesWarmHelper()
+    await testParakeetGGMLLeavesOtherLanguagesToWhisper()
+    testCatalogParakeetKeepsItsEngine()
 
     if failures > 0 {
       print("\(failures) voice worker runtime check(s) failed")
@@ -1086,19 +1089,63 @@ struct VoiceWorkerRuntimeTests {
   }
 
   static func testRefreshMigratesStaleSelection() async {
-    guard let fixture = try? makeFixture(helperScript: nil) else {
+    guard let fixture = try? makeFixture(helperScript: normalHelperScript) else {
       check(false, "migration fixture created")
       return
     }
     defer { cleanup(fixture) }
-    let parakeetURL = fixture.cacheDir.appendingPathComponent("parakeet-tdt-0.6b-v3-q8_0.bin")
+    let parakeetURL = fixture.cacheDir.appendingPathComponent("ggml-parakeet-tdt-0.6b-v3-q8_0.bin")
     try? makeParakeetTDTGGMLBin().write(to: parakeetURL)
     let legacyID = SpeechSelectionMigration.legacyWhisperModelID(for: parakeetURL)
     let suite = "windwake.worker.migration.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set(legacyID, forKey: SpeechPreferencesMigration.selectedModelKey)
-    let service = LocalSpeechService(
+    let service = makeCacheService(
+      fixture: fixture, pool: SpeechWarmWorkerPool(idleTimeout: nil), defaults: defaults)
+    await service.refresh()
+    let model = service.selectedModel
+    check(
+      model?.id.hasPrefix("local-parakeet-ggml-") == true && model?.engine == .parakeet && service.isReady,
+      "refresh moves a stale Whisper selection to the Parakeet ggml model", "\(service.readiness)")
+    check(
+      defaults.string(forKey: SpeechPreferencesMigration.selectedModelKey) == model?.id,
+      "migrated selection is stored")
+    check(
+      model?.displayName.hasPrefix("Parakeet") == true, "Parakeet ggml file isn’t named Whisper",
+      model?.displayName ?? "none")
+    await service.releaseWarmWorkers()
+  }
+
+  /// Logs each request and, like the real helper, answers a Parakeet model's words only in English
+  /// and without a detected language.
+  static let parakeetHelperScript = #"""
+    #!/bin/sh
+    log=__LOG__
+    printf 'spawn %s\n' "$$" >> "$log"
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$line" in
+        *'"type":"load"'*)
+          printf 'load %s\n' "$line" >> "$log"
+          printf '{"type":"ready","id":%s,"ok":true,"modelLoadMs":17}\n' "$id"
+          ;;
+        *'"type":"transcribe"'*'"language":"en"'* | *'"language":"en"'*'"type":"transcribe"'*)
+          printf 'transcribe %s\n' "$line" >> "$log"
+          printf '{"type":"result","id":%s,"ok":true,"text":" Open Calculator.","detectedLanguage":null,"timings":{"inferenceMs":9}}\n' "$id"
+          ;;
+        *)
+          printf 'refused %s\n' "$line" >> "$log"
+          printf '{"type":"error","id":%s,"ok":false,"code":"english_only","message":"this speech model only transcribes English"}\n' "$id"
+          ;;
+      esac
+    done
+    """#
+
+  static func makeCacheService(
+    fixture: Fixture, pool: SpeechWarmWorkerPool, defaults: UserDefaults
+  ) -> LocalSpeechService {
+    LocalSpeechService(
       runtimePaths: fixture.runtimePaths,
       dataDirectory: fixture.dataDir,
       userDefaults: defaults,
@@ -1109,30 +1156,155 @@ struct VoiceWorkerRuntimeTests {
           url: fixture.cacheDir, origin: .knownCache(label: "Fixture"), folderAuthorizationID: nil)
       ],
       minDiscoveredModelBytes: 1_024,
-      warmWorkerPool: SpeechWarmWorkerPool(idleTimeout: nil),
+      warmWorkerPool: pool,
       workerMetrics: SpeechWorkerMetrics()
     )
+  }
+
+  /// Afterquill keeps a model in a file named after its digest and describes it in a record.
+  static func storeParakeetBlob(in fixture: Fixture) throws -> URL {
+    let data = makeParakeetTDTGGMLBin()
+    let digest = SpeechSHA256.hashData(data)
+    let blobs = fixture.cacheDir.appendingPathComponent("blobs/sha256", isDirectory: true)
+    let installed = fixture.cacheDir.appendingPathComponent("installed", isDirectory: true)
+    for folder in [blobs, installed] {
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let blob = blobs.appendingPathComponent(digest)
+    try data.write(to: blob)
+    try Data(
+      """
+      {"id":"parakeet-tdt-0.6b-v3-q8_0","kind":"speech","runtime":"parakeet",
+       "displayName":"Parakeet TDT 0.6B v3 (English, q8_0)",
+       "files":[{"blobSha256":"\(digest)","sizeBytes":\(data.count)}]}
+      """.utf8
+    ).write(to: installed.appendingPathComponent("parakeet-tdt-0.6b-v3-q8_0.json"))
+    return blob
+  }
+
+  static func testParakeetGGMLUsesWarmHelper() async {
+    guard let fixture = try? makeFixture(helperScript: parakeetHelperScript),
+      let blob = try? storeParakeetBlob(in: fixture)
+    else {
+      check(false, "Parakeet ggml fixture created")
+      return
+    }
+    defer { cleanup(fixture) }
+    let pool = SpeechWarmWorkerPool(idleTimeout: nil)
+    let suite = "windwake.worker.parakeet.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let service = makeCacheService(fixture: fixture, pool: pool, defaults: defaults)
     await service.refresh()
-    check(service.selectedModelID == nil, "refresh clears stale legacy Parakeet ggml selection")
+    let model = service.selectedModel
     check(
-      defaults.string(forKey: SpeechPreferencesMigration.selectedModelKey) == nil,
-      "stale selection is removed from defaults"
-    )
-    let warning = service.discoveryWarnings.joined(separator: " ").lowercased()
-    let unsupportedReason = service.unsupportedModels.first {
-      SpeechModelFormatValidator.canonicalPath($0.url) == SpeechModelFormatValidator.canonicalPath(parakeetURL)
-    }?.reason.lowercased() ?? ""
+      model?.engine == .parakeet && model?.runtimeName == "hewn-whisper-helper"
+        && model?.languages == ["en"]
+        && model?.localPath == SpeechModelFormatValidator.canonicalPath(blob),
+      "Parakeet ggml digest blob is found and ready", "\(service.readiness)")
     check(
-      warning.contains("stale speech model selection")
-        && (unsupportedReason.contains("gguf") || warning.contains("gguf")),
-      "migration warns why stale Parakeet ggml was cleared",
-      "warning=\(warning) unsupported=\(unsupportedReason)"
-    )
+      service.runtimeCapabilities.parakeetGGMLAvailable, "warm helper is the Parakeet ggml runtime")
+
+    service.prewarm()
+    let isLoaded = await waitUntil(4) { countLines(fixture.helperLog, prefix: "load ") == 1 }
+    check(isLoaded, "prewarming loads the Parakeet ggml model", readLog(fixture.helperLog))
+    do {
+      let partial = try await service.transcribePartial(fixture.wavURL)
+      let final = try await service.transcribe(fixture.wavURL)
+      check(
+        partial.text == "Open Calculator." && final.text == "Open Calculator."
+          && final.modelID == model?.id && !final.isUncertain && final.workerElapsedMs == 9,
+        "partial and final words come from the Parakeet ggml model", "\(final)")
+    } catch {
+      check(false, "partial and final words come from the Parakeet ggml model", "\(error)")
+    }
+    let log = readLog(fixture.helperLog)
     check(
-      unsupportedReason.contains("whisper") && unsupportedReason.contains("gguf"),
-      "unsupported legacy Parakeet ggml explains how to select a compatible model",
-      unsupportedReason
-    )
-    await service.releaseWarmWorkers()
+      countLines(fixture.helperLog, prefix: "spawn ") == 1
+        && countLines(fixture.helperLog, prefix: "load ") == 1
+        && countLines(fixture.helperLog, prefix: "transcribe ") == 2
+        && countLines(fixture.helperLog, prefix: "refused ") == 0,
+      "prewarm, partial and final share one loaded helper and ask for English", log)
+    check(
+      !FileManager.default.fileExists(atPath: fixture.cliLog.path),
+      "whisper-cli never gets a Parakeet ggml model")
+    let metrics = service.workerMetricsSnapshot
+    check(
+      metrics.parakeetModelLoads == 1 && metrics.whisperModelLoads == 0
+        && metrics.engineRequestsParakeet == 2 && metrics.warmWorkerLatencySamples == 2,
+      "warm Parakeet work is counted as Parakeet", "\(metrics)")
+    let verified = await service.verifyModel(model?.id ?? "")
+    check(verified != nil, "Parakeet ggml model verifies", service.lastError ?? "")
+
+    service.setLanguage("hi")
+    do {
+      _ = try await service.transcribe(fixture.wavURL)
+      check(false, "another language isn’t written as wrong English")
+    } catch SpeechError.runtimeUnavailable(let detail) {
+      check(detail.contains("only English"), "another language isn’t written as wrong English", detail)
+    } catch {
+      check(false, "another language isn’t written as wrong English", "\(error)")
+    }
+    await pool.shutdown()
+  }
+
+  static func testParakeetGGMLLeavesOtherLanguagesToWhisper() async {
+    guard let fixture = try? makeFixture(helperScript: nil), (try? storeParakeetBlob(in: fixture)) != nil
+    else {
+      check(false, "Parakeet and Whisper fixture created")
+      return
+    }
+    defer { cleanup(fixture) }
+    try? writeExecutable(
+      normalHelperScript.replacingOccurrences(
+        of: "__LOG__", with: shellQuote(fixture.helperLog.path(percentEncoded: false))),
+      to: fixture.speechDir.appendingPathComponent("hewn-whisper-helper"))
+    try? makeWhisperGGMLBin().write(to: fixture.cacheDir.appendingPathComponent("ggml-tiny.bin"))
+    let paths = SpeechRuntimePaths.resolve(in: fixture.speechDir)
+    let both = Fixture(
+      root: fixture.root, speechDir: fixture.speechDir, dataDir: fixture.dataDir,
+      cacheDir: fixture.cacheDir, modelURL: fixture.modelURL, wavURL: fixture.wavURL,
+      helperLog: fixture.helperLog, cliLog: fixture.cliLog, runtimePaths: paths)
+    let pool = SpeechWarmWorkerPool(idleTimeout: nil)
+    let suite = "windwake.worker.both.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let service = makeCacheService(fixture: both, pool: pool, defaults: defaults)
+    await service.refresh()
+    check(
+      service.selectedModel?.engine == .whisper,
+      "an English-only model isn’t chosen over Whisper unasked", service.selectedModelID ?? "none")
+    let parakeet = service.compatibleInstalledModels.first { $0.engine == .parakeet }
+    check(service.selectModel(parakeet?.id ?? ""), "Parakeet ggml model can be chosen")
+    service.setLanguage("hi")
+    let transcript = try? await service.transcribe(fixture.wavURL)
+    check(
+      transcript?.fallbackFromModelID == parakeet?.id && transcript?.requestedLanguage == "hi",
+      "Whisper takes over a language that Parakeet can’t write", "\(String(describing: transcript))")
+    await pool.shutdown()
+  }
+
+  static func testCatalogParakeetKeepsItsEngine() {
+    let json = """
+      {"dataRoot":"/tmp","installed":[
+        {"id":"parakeet-tdt-0.6b-v3-q8_0","kind":"speech","runtime":"parakeet","source":"curated","files":[]},
+        {"id":"tinyasr-ar","kind":"speech","runtime":"tinyasr","source":"curated","files":[]}],
+       "catalog":{"models":[
+        {"id":"parakeet-tdt-0.6b-v3-q8_0","kind":"speech","runtime":"parakeet","languages":["en"],"files":[]},
+        {"id":"whisper-small-q5_1","kind":"speech","runtime":"whisper-cli","files":[]}]}}
+      """
+    let list = try? AfterquillModelManager.parseModelsList(stdout: Data(json.utf8))
+    let parakeet = list?.installedModels.first { $0.id == "parakeet-tdt-0.6b-v3-q8_0" }
+    check(
+      parakeet?.engine == .parakeet && parakeet?.isCompatible == true
+        && parakeet?.runtimeName == "hewn-whisper-helper"
+        && list?.catalogModels.first { $0.id == parakeet?.id }?.engine == .parakeet,
+      "catalog Parakeet runs in the warm helper", "\(String(describing: parakeet))")
+    check(
+      list?.catalogModels.first { $0.id == "whisper-small-q5_1" }?.engine == .whisper,
+      "catalog Whisper stays Whisper")
+    check(
+      list?.installedModels.first { $0.id == "tinyasr-ar" }?.isCompatible == false,
+      "a runtime that Windwake doesn’t know stays incompatible")
   }
 }

@@ -31,6 +31,14 @@ if CommandLine.arguments.contains("--live-agent") {
     .trimmingCharacters(in: .whitespacesAndNewlines)
   await liveAgentCheck(key: key)
 }
+if let flag = CommandLine.arguments.firstIndex(of: "--local-steps"), CommandLine.arguments.count > flag + 2 {
+  await localStepsCheck(
+    runtime: URL(fileURLWithPath: CommandLine.arguments[flag + 1]),
+    model: URL(fileURLWithPath: CommandLine.arguments[flag + 2]))
+}
+if wants("LocalBrainTests") { try await LocalBrainTests().all(); try await LocalBrainTests().wholeTasks()
+  try await LocalBrainTests().onlyThisMac(); try await LocalBrainTests().gate() }
+if wants("LocalPredictionTests") { LocalPredictionTests().all() }
 SpokenStepsTests().growsWithTheSentence()
 SpokenStepsTests().readsNames()
 SpokenStepsTests().searches()

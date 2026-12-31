@@ -596,15 +596,17 @@ struct SpeechRuntimeCapabilities: Equatable, Sendable {
   let parakeetCoreMLAvailable: Bool
   let parakeetONNXAvailable: Bool
   let parakeetGGUFAvailable: Bool
+  let parakeetGGMLAvailable: Bool
   let sandboxAvailable: Bool
   let sandboxProblem: String?
 
   var hasAnyTranscriptionRuntime: Bool {
-    whisperCLIAvailable || parakeetCoreMLAvailable || parakeetONNXAvailable || parakeetGGUFAvailable
+    whisperCLIAvailable || hasAnyParakeetRuntime
   }
 
   var hasAnyParakeetRuntime: Bool {
     parakeetCoreMLAvailable || parakeetONNXAvailable || parakeetGGUFAvailable
+      || parakeetGGMLAvailable
   }
 
   func isAvailable(for runtime: SpeechRuntimeKind) -> Bool {
@@ -613,6 +615,7 @@ struct SpeechRuntimeCapabilities: Equatable, Sendable {
     case .parakeetCoreML: parakeetCoreMLAvailable
     case .parakeetONNX: parakeetONNXAvailable
     case .parakeetGGUF: parakeetGGUFAvailable
+    case .parakeetGGML: parakeetGGMLAvailable
     }
   }
 
@@ -622,6 +625,7 @@ struct SpeechRuntimeCapabilities: Equatable, Sendable {
     parakeetCoreMLAvailable: false,
     parakeetONNXAvailable: false,
     parakeetGGUFAvailable: false,
+    parakeetGGMLAvailable: false,
     sandboxAvailable: false,
     sandboxProblem: "Speech runtime directory is unavailable."
   )
@@ -710,6 +714,7 @@ struct SpeechRuntimePaths: Equatable, Sendable {
     case .parakeetCoreML: parakeetCoreMLURL
     case .parakeetONNX: parakeetONNXURL
     case .parakeetGGUF: parakeetGGUFURL
+    case .parakeetGGML: warmHelperURL
     }
   }
 
@@ -895,6 +900,7 @@ struct SpeechRuntimePaths: Equatable, Sendable {
         parakeetCoreMLAvailable: false,
         parakeetONNXAvailable: false,
         parakeetGGUFAvailable: false,
+        parakeetGGMLAvailable: false,
         sandboxAvailable: sandboxProblem == nil,
         sandboxProblem: sandboxProblem
       )
@@ -910,6 +916,7 @@ struct SpeechRuntimePaths: Equatable, Sendable {
       parakeetCoreMLAvailable: ok(parakeetCoreMLURL, SpeechRuntimeKind.parakeetCoreML.displayName),
       parakeetONNXAvailable: ok(parakeetONNXURL, SpeechRuntimeKind.parakeetONNX.displayName),
       parakeetGGUFAvailable: ok(parakeetGGUFURL, SpeechRuntimeKind.parakeetGGUF.displayName),
+      parakeetGGMLAvailable: ok(warmHelperURL, SpeechRuntimeKind.parakeetGGML.displayName),
       sandboxAvailable: sandboxProblem == nil,
       sandboxProblem: sandboxProblem
     )
@@ -1874,6 +1881,7 @@ struct SpeechWorkerFileStamp: Equatable, Hashable, Sendable {
 struct SpeechWarmWorkerIdentity: Equatable, Hashable, Sendable {
   let helper: SpeechWorkerFileStamp
   let model: SpeechWorkerFileStamp
+  var detector: SpeechWorkerFileStamp? = nil
   let runtimeRootPath: String
   let requireSandbox: Bool
 }
@@ -2347,7 +2355,7 @@ final class SpeechWarmHelperProcess: @unchecked Sendable {
   }
 }
 
-/// Serializes optional warm helper requests and keeps one loaded Whisper model warm across
+/// Serializes optional warm helper requests and keeps one loaded Whisper or Parakeet model warm across
 /// partial and final utterances. The slot is tied to the exact helper binary, model file stamp,
 /// runtime root, and sandbox mode, and is released on failure, idle timeout, or shutdown.
 final class SpeechWarmWorkerPool: @unchecked Sendable {
@@ -2389,7 +2397,8 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     timeout: Duration,
     totalStart: ContinuousClock.Instant,
     requireSandbox: Bool,
-    metrics: SpeechWorkerMetrics = .shared
+    engine: SpeechEngineKind = .whisper,
+    metrics: SpeechWorkerMetrics = .shared, detector: SpeechWorkerFileStamp? = nil
   ) async throws -> SpeechTranscript {
     try Task.checkCancellation()
     let deadline = ContinuousClock.now + timeout
@@ -2397,23 +2406,24 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     defer { gate.release() }
     let process = try await loadedHelper(
       runtimePaths: runtimePaths, modelURL: modelURL, modelID: modelID, deadline: deadline,
-      requireSandbox: requireSandbox, metrics: metrics)
+      requireSandbox: requireSandbox, engine: engine, metrics: metrics, detector: detector)
     return try await runAndCleanup(
       process, wavURL: wavURL, modelID: modelID, language: language, threads: threads,
-      deadline: deadline, totalStart: totalStart, metrics: metrics)
+      deadline: deadline, totalStart: totalStart, engine: engine, metrics: metrics)
   }
 
   /// Loads the model before it is needed, so that the first words do not wait for it.
   func prewarm(
     runtimePaths: SpeechRuntimePaths, modelURL: URL, modelID: String, requireSandbox: Bool,
-    metrics: SpeechWorkerMetrics = .shared
+    engine: SpeechEngineKind = .whisper, metrics: SpeechWorkerMetrics = .shared, detector: SpeechWorkerFileStamp? = nil
   ) async throws {
     try await gate.acquire()
     defer { gate.release() }
     touch(
       try await loadedHelper(
         runtimePaths: runtimePaths, modelURL: modelURL, modelID: modelID,
-        deadline: .now + .seconds(60), requireSandbox: requireSandbox, metrics: metrics))
+        deadline: .now + .seconds(60), requireSandbox: requireSandbox, engine: engine,
+        metrics: metrics, detector: detector))
   }
 
   /// Gives the model's memory back unless it is used again within `delay`.
@@ -2425,7 +2435,8 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
   /// The helper with this model, started when there is none. Call with the gate held.
   private func loadedHelper(
     runtimePaths: SpeechRuntimePaths, modelURL: URL, modelID: String,
-    deadline: ContinuousClock.Instant, requireSandbox: Bool, metrics: SpeechWorkerMetrics
+    deadline: ContinuousClock.Instant, requireSandbox: Bool, engine: SpeechEngineKind,
+    metrics: SpeechWorkerMetrics, detector: SpeechWorkerFileStamp?
   ) async throws -> SpeechWarmHelperProcess {
     guard let helperURL = runtimePaths.validatedWarmHelperURL(),
       let helperStamp = SpeechWorkerFileStamp.read(helperURL)
@@ -2436,7 +2447,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     }
     let identity = SpeechWarmWorkerIdentity(
       helper: helperStamp,
-      model: modelStamp,
+      model: modelStamp, detector: detector,
       runtimeRootPath: runtimePaths.rootURL.resolvingSymlinksInPath().path(percentEncoded: false),
       requireSandbox: requireSandbox
     )
@@ -2473,6 +2484,8 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     } catch {
       throw SpeechError.failed("Local transcription couldn’t create a private work directory.")
     }
+    // Only Whisper models have a copy that the helper can map.
+    let copies = engine == .whisper ? self.copies : nil
     // The helper checks the copy against the model and reads the model itself when they differ.
     let copy = copies.flatMap { MappedWeights.ready(for: resolvedModelURL, in: $0) }
     let wrapped: (executableURL: URL, arguments: [String])
@@ -2517,15 +2530,17 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     do {
       let loadID = process.nextRequestID()
       let loadStarted = ContinuousClock.now
-      try process.send([
+      var load: [String: Any] = [
         "type": "load",
         "id": loadID,
         "model": resolvedModelURL.path(percentEncoded: false),
-      ])
+      ]
+      if let detector { load["tinyVad"] = detector.path }
+      try process.send(load)
       let reply = try await process.waitForReply(expectedID: loadID, deadline: deadline)
       guard reply.type == "ready" else { throw SpeechError.invalidResponse }
       let measuredLoadMs = SpeechWorkerMetrics.elapsedMilliseconds(since: loadStarted)
-      metrics.recordModelLoad(engine: .whisper, loadMs: reply.modelLoadMs ?? measuredLoadMs)
+      metrics.recordModelLoad(engine: engine, loadMs: reply.modelLoadMs ?? measuredLoadMs)
       state.withLock {
         activity &+= 1
         slot = Slot(
@@ -2585,12 +2600,13 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     threads: Int,
     deadline: ContinuousClock.Instant,
     totalStart: ContinuousClock.Instant,
+    engine: SpeechEngineKind,
     metrics: SpeechWorkerMetrics
   ) async throws -> SpeechTranscript {
     do {
       return try await transcribe(
         on: process, wavURL: wavURL, modelID: modelID, language: language, threads: threads,
-        deadline: deadline, totalStart: totalStart, metrics: metrics)
+        deadline: deadline, totalStart: totalStart, engine: engine, metrics: metrics)
     } catch {
       if let speechError = error as? SpeechError, speechError == .noSpeech {
         throw speechError
@@ -2618,6 +2634,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
     threads: Int,
     deadline: ContinuousClock.Instant,
     totalStart: ContinuousClock.Instant,
+    engine: SpeechEngineKind,
     metrics: SpeechWorkerMetrics
   ) async throws -> SpeechTranscript {
     if Task.isCancelled { throw CancellationError() }
@@ -2659,7 +2676,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
         touch(process)
         retireIfDead(process)
         metrics.recordWorkerLatency(
-          engine: .whisper, worker: .warmHelper, outcome: .noSpeech, durationMs: roundTripMs)
+          engine: engine, worker: .warmHelper, outcome: .noSpeech, durationMs: roundTripMs)
         throw SpeechError.noSpeech
       }
       let detected = reply.detectedLanguage.flatMap(AfterquillTranscriber.sanitizeDetectedLanguage)
@@ -2670,7 +2687,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
       touch(process)
       retireIfDead(process)
       metrics.recordWorkerLatency(
-        engine: .whisper, worker: .warmHelper, outcome: .success, durationMs: roundTripMs)
+        engine: engine, worker: .warmHelper, outcome: .success, durationMs: roundTripMs)
       return SpeechTranscript(
         text: trimmed,
         modelID: modelID,
@@ -2692,7 +2709,7 @@ final class SpeechWarmWorkerPool: @unchecked Sendable {
         outcome = .failure
       }
       metrics.recordWorkerLatency(
-        engine: .whisper, worker: .warmHelper, outcome: outcome, durationMs: elapsed)
+        engine: engine, worker: .warmHelper, outcome: outcome, durationMs: elapsed)
       if outcome == .cancelled, await settle(process, requestID: requestID, started: started) {
         throw SettledCancellation()
       }
@@ -3520,6 +3537,7 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
   let requireSandbox: Bool
   let busyGate: SpeechBusyGate
   let minModelBytes: UInt64
+  let warmWorkerPool: SpeechWarmWorkerPool
   let metrics: SpeechWorkerMetrics
 
   init(
@@ -3528,6 +3546,7 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
     requireSandbox: Bool = true,
     busyGate: SpeechBusyGate = .shared,
     minModelBytes: UInt64 = SpeechModelFormatValidator.defaultMinModelBytes,
+    warmWorkerPool: SpeechWarmWorkerPool = .shared,
     metrics: SpeechWorkerMetrics = .shared
   ) {
     self.runtimePaths = runtimePaths
@@ -3535,7 +3554,28 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
     self.requireSandbox = requireSandbox
     self.busyGate = busyGate
     self.minModelBytes = minModelBytes
+    self.warmWorkerPool = warmWorkerPool
     self.metrics = metrics
+  }
+
+  /// What to ask of the warm helper, which transcribes only English with a Parakeet ggml model.
+  /// Nil when the user chose another language: it would come out as wrong English.
+  static func warmHelperLanguage(for language: String) -> String? {
+    let code = AfterquillTranscriber.sanitizeLanguage(language)
+    return code == "auto" || code == "en" || code.hasPrefix("en-") ? "en" : nil
+  }
+
+  /// Loads a ggml model into the warm helper ahead of the first words. The other formats start a
+  /// process for each request. A problem shows when the words are transcribed.
+  func prewarm() async {
+    guard model.format == .parakeetGGMLBin, SpeechModelRuntimeValidator.validate(model) == nil,
+      runtimePaths.validateParakeetRuntime(model.runtime, requireSandbox: requireSandbox) == nil,
+      case .success(let info) = SpeechModelFormatValidator.validateGGMLBin(
+        at: model.locationURL, runtime: model.runtime, minSizeBytes: minModelBytes)
+    else { return }
+    try? await warmWorkerPool.prewarm(
+      runtimePaths: runtimePaths, modelURL: info.resolvedURL, modelID: model.id,
+      requireSandbox: requireSandbox, engine: .parakeet, metrics: metrics)
   }
 
   func transcribe(
@@ -3544,6 +3584,7 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
     language: String = "auto",
     timeout: Duration = .seconds(180)
   ) async throws -> SpeechTranscript {
+    let totalStart = ContinuousClock.now
     let normalizedLanguage = AfterquillTranscriber.sanitizeLanguage(language)
     try SpeechWAVValidator.validateFile(at: wavURL)
     if let issue = SpeechModelRuntimeValidator.validate(model) {
@@ -3562,10 +3603,36 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
     }
     defer { busyGate.release() }
 
+    let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
+    if model.format == .parakeetGGMLBin {
+      guard let helperLanguage = Self.warmHelperLanguage(for: normalizedLanguage) else {
+        throw SpeechError.runtimeUnavailable(
+          "“\(model.displayName)” transcribes only English. Choose English or Auto as the spoken language, or use a Whisper model."
+        )
+      }
+      guard case .success(let info) = SpeechModelFormatValidator.validateGGMLBin(
+        at: model.locationURL, runtime: runtime, minSizeBytes: minModelBytes)
+      else {
+        throw SpeechError.modelUnavailable(model.id)
+      }
+      return try await warmWorkerPool.transcribe(
+        runtimePaths: runtimePaths,
+        modelURL: info.resolvedURL,
+        modelID: modelID.isEmpty ? model.id : modelID,
+        wavURL: wavURL,
+        language: helperLanguage,
+        threads: threads,
+        timeout: timeout,
+        totalStart: totalStart,
+        requireSandbox: requireSandbox,
+        engine: .parakeet,
+        metrics: metrics
+      )
+    }
+
     let tempDir = try SpeechTempFiles.createPrivateDirectory(prefix: "WindwakeParakeetRun")
     defer { SpeechTempFiles.removeIfPresent(tempDir) }
 
-    let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
     let rawArgs: [String]
     let readOnlyDir: URL
 
@@ -3624,8 +3691,8 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
       ]
       readOnlyDir = info.resolvedURL
 
-    case .whisperGGMLBin:
-      throw SpeechError.runtimeUnavailable("Expected a Parakeet model for ParakeetTranscriber.")
+    case .whisperGGMLBin, .parakeetGGMLBin:
+      throw SpeechError.runtimeUnavailable("Expected a standalone Parakeet model for ParakeetTranscriber.")
     }
 
     let wrapped = try SpeechSandbox.wrap(
@@ -3648,6 +3715,7 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
     case .parakeetGGUF: workerKind = .parakeetGGUF
     case .parakeetCoreML: workerKind = .parakeetCoreML
     case .whisperGGMLBin: workerKind = .whisperCLI
+    case .parakeetGGMLBin: workerKind = .warmHelper
     }
     do {
       let result = try await SpeechProcessRunner.run(
@@ -3679,7 +3747,7 @@ final class ParakeetTranscriber: SpeechTranscribing, @unchecked Sendable {
           requestedLanguage: normalizedLanguage,
           totalElapsedMs: elapsedMs
         )
-      case .whisperGGMLBin:
+      case .whisperGGMLBin, .parakeetGGMLBin:
         throw SpeechError.failed("Invalid runtime format.")
       }
       metrics.recordWorkerLatency(
@@ -4037,6 +4105,15 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
   /// Parses `hewn models list --json`, strictly filtering to `kind == "speech"` models so
   /// rewrite/translation models are never surfaced in Windwake's speech UI.
+  /// The model format behind a runtime name in Afterquill's records; nil when Windwake can't run it.
+  private static func format(forRuntime name: String) -> SpeechModelFormat? {
+    switch name {
+    case "whisper-cli": .whisperGGMLBin
+    case "parakeet": .parakeetGGMLBin
+    default: nil
+    }
+  }
+
   static func parseModelsList(stdout: Data) throws -> SpeechCatalogSnapshot {
     guard let root = try? JSONSerialization.jsonObject(with: stdout) as? [String: Any] else {
       throw SpeechError.invalidResponse
@@ -4060,7 +4137,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       let firstSHA = files.first?["blobSha256"] as? String
       let runtime = (item["runtime"] as? String) ?? "whisper-cli"
       let source = (item["source"] as? String) == "imported" ? SpeechModelSource.imported : .curated
-      let compatible = runtime == "whisper-cli"
+      let format = Self.format(forRuntime: runtime)
       let verifiedAt = (item["verifiedAtUnix"] as? NSNumber)?.uint64Value
       installedModels.append(
         SpeechModelDescriptor(
@@ -4081,8 +4158,11 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           verifiedAtUnix: verifiedAt,
           totalSizeBytes: totalSize,
           fileSHA256: firstSHA,
-          isCompatible: compatible,
-          isVerified: verifiedAt != nil || source == .curated
+          isCompatible: format != nil,
+          isVerified: verifiedAt != nil || source == .curated,
+          engine: (format ?? .whisperGGMLBin).engine,
+          formatLabel: (format ?? .whisperGGMLBin).label,
+          runtimeName: format?.runtime.binaryName ?? runtime
         )
       )
     }
@@ -4094,7 +4174,8 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         AfterquillTranscriber.isSafeModelID(id)
       else { continue }
       let runtime = (entry["runtime"] as? String) ?? "whisper-cli"
-      let compatible = runtime == "whisper-cli" && Self.isHostCompatible(entry: entry)
+      let format = Self.format(forRuntime: runtime)
+      let compatible = format != nil && Self.isHostCompatible(entry: entry)
       let license = entry["license"] as? [String: Any]
       let provenance = entry["provenance"] as? [String: Any]
       let files = (entry["files"] as? [[String: Any]]) ?? []
@@ -4119,7 +4200,10 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           totalSizeBytes: installed?.totalSizeBytes,
           fileSHA256: (files.first?["sha256"] as? String) ?? installed?.fileSHA256,
           isCompatible: compatible,
-          isVerified: installed != nil
+          isVerified: installed != nil,
+          engine: (format ?? .whisperGGMLBin).engine,
+          formatLabel: (format ?? .whisperGGMLBin).label,
+          runtimeName: format?.runtime.binaryName ?? runtime
         )
       )
     }
@@ -4146,7 +4230,10 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         totalSizeBytes: model.totalSizeBytes,
         fileSHA256: model.fileSHA256 ?? entry.fileSHA256,
         isCompatible: model.isCompatible && entry.isCompatible,
-        isVerified: model.isVerified
+        isVerified: model.isVerified,
+        engine: model.engine,
+        formatLabel: model.formatLabel,
+        runtimeName: model.runtimeName
       )
     }
 
@@ -4216,6 +4303,13 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   private(set) var discoveryWarnings: [String] = []
   private(set) var selectedModelID: String?
   private(set) var language: String
+  private(set) var tinyPacks: [TinySpeechPack] = []
+  var tinyLanguage: String {
+    didSet { defaults.set(tinyLanguage, forKey: "windwake.tinyLanguage") }
+  }
+  private var tinyPack: TinySpeechPack? {
+    tinyPacks.first { $0.languages.contains(tinyLanguage) }
+  }
   private(set) var migrationNotice: String?
   private(set) var isRefreshing = false
   private(set) var isTranscribing = false
@@ -4286,6 +4380,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     self.warmWorkerPool = warmWorkerPool
     self.requestScheduler = SpeechWorkerScheduler(metrics: workerMetrics)
     self.defaults = userDefaults
+    self.tinyLanguage = userDefaults.string(forKey: "windwake.tinyLanguage") ?? ""
     self.requireSandbox = requireSandbox
     self.usesCustomTranscriber = transcriber != nil
     self.usesCustomModelManager = modelManager != nil
@@ -4382,6 +4477,11 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         }.value
 
         guard let self, self.refreshGeneration == gen, !Task.isCancelled else { return }
+        if self.explicitKnownCacheRoots == nil && !self.usesCustomModelManager {
+          let packs = await Task.detached(priority: .utility) { TinySpeechPack.installed() }.value
+          guard self.refreshGeneration == gen, !Task.isCancelled else { return }
+          self.tinyPacks = packs
+        }
         self.hasRefreshed = true
         self.applyRefreshResults(
           runtimeProblem: runtimeProblem,
@@ -4570,13 +4670,13 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       return
     }
     if ext == "bin" {
-      if case .failure(let issue) = SpeechModelFormatValidator.validateWhisperGGMLBin(
+      if case .failure(let issue) = SpeechModelFormatValidator.inspectGGMLBin(
         at: url, minSizeBytes: minDiscoveredModelBytes
       ) {
         lastError = issue.reason
         return
       }
-      // Avoid duplicating an existing Whisper file if `hewn` isn't bundled or if the file matches a known local/curated model.
+      // Avoid duplicating an existing model file if `hewn` isn't bundled or if the file matches a known local/curated model.
       if !runtimeCapabilities.hewnHelperAvailable && !usesCustomModelManager {
         _ = await addAuthorizedFolder(url.deletingLastPathComponent())
         return
@@ -4614,8 +4714,10 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       let result: Result<String, Error> = await Task.detached(priority: .utility) {
         let verifyBlock: () -> Result<String, Error> = {
           switch discovered.format {
-          case .whisperGGMLBin:
-            switch SpeechModelFormatValidator.validateWhisperGGMLBin(at: discovered.locationURL, minSizeBytes: minBytes) {
+          case .whisperGGMLBin, .parakeetGGMLBin:
+            switch SpeechModelFormatValidator.validateGGMLBin(
+              at: discovered.locationURL, runtime: discovered.runtime, minSizeBytes: minBytes)
+            {
             case .success(let info):
               let sha = (try? SpeechSHA256.hashFile(at: info.resolvedURL)) ?? ""
               if let expected = discovered.fileSHA256?.lowercased(), !expected.isEmpty, sha != expected {
@@ -4798,6 +4900,14 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     }
 
     let kind: SpeechRequestKind = marksTranscribing ? .final : .partial
+    if !usesCustomTranscriber, overrideModelID == nil, let pack = tinyPack {
+      let runner = TinySpeechRunner(pack: pack, code: tinyLanguage, runtime: runtimePaths,
+        pool: warmWorkerPool, sandbox: requireSandbox, metrics: workerMetrics)
+      return try await requestScheduler.submit(priority: kind) {
+        try await runner.transcribe(wavURL: wavURL, modelID: preferredModelID,
+          language: runner.code, timeout: timeout)
+      }
+    }
     let lang = AfterquillTranscriber.sanitizeLanguage(overrideLanguage ?? language)
     var candidates: [String] = [preferredModelID]
     if allowFallback {
@@ -4941,7 +5051,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           warmWorkerPool: warmWorkerPool,
           metrics: workerMetrics
         )
-      case .parakeetCoreML, .parakeetONNX, .parakeetGGUF:
+      case .parakeetCoreML, .parakeetONNX, .parakeetGGUF, .parakeetGGMLBin:
         guard runtimeCapabilities.isAvailable(for: discovered.runtime) else {
           throw SpeechError.runtimeUnavailable(discovered.runtime.missingRuntimeExplanation)
         }
@@ -4950,6 +5060,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           model: discovered,
           requireSandbox: requireSandbox,
           minModelBytes: minDiscoveredModelBytes,
+          warmWorkerPool: warmWorkerPool,
           metrics: workerMetrics
         )
       }
@@ -5003,16 +5114,36 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
 
   /// Loads the chosen model now, because the user is about to speak.
   func prewarm() {
+    if !usesCustomTranscriber, let pack = tinyPack, pack.unchanged {
+      Task { [warmWorkerPool, runtimePaths, tinyLanguage, requireSandbox, workerMetrics] in
+        try? await warmWorkerPool.prewarm(runtimePaths: runtimePaths,
+          modelURL: URL(fileURLWithPath: pack.weights.path), modelID: "tinyasr-" + tinyLanguage,
+          requireSandbox: requireSandbox, metrics: workerMetrics, detector: pack.detector)
+      }
+      return
+    }
     guard !usesCustomTranscriber, let modelID = selectedModelID,
       let model = discoveredByID[modelID]
         ?? (!managedModelIDs.contains(modelID) ? curatedMatchToDiscovered[modelID] : nil),
-      model.format == .whisperGGMLBin, model.hasCompatibleRuntime,
-      runtimePaths.validatedWarmHelperURL() != nil
+      model.hasCompatibleRuntime, runtimePaths.validatedWarmHelperURL() != nil
     else { return }
-    let runner = WhisperDirectTranscriber(
-      runtimePaths: runtimePaths, modelURL: model.locationURL, modelID: modelID,
-      requireSandbox: requireSandbox, minModelBytes: minDiscoveredModelBytes,
-      warmWorkerPool: warmWorkerPool, metrics: workerMetrics)
+    let load: @Sendable () async -> Void
+    switch model.format {
+    case .whisperGGMLBin:
+      load = WhisperDirectTranscriber(
+        runtimePaths: runtimePaths, modelURL: model.locationURL, modelID: modelID,
+        requireSandbox: requireSandbox, minModelBytes: minDiscoveredModelBytes,
+        warmWorkerPool: warmWorkerPool, metrics: workerMetrics
+      ).prewarm
+    case .parakeetGGMLBin where ParakeetTranscriber.warmHelperLanguage(for: language) != nil:
+      load = ParakeetTranscriber(
+        runtimePaths: runtimePaths, model: model, requireSandbox: requireSandbox,
+        minModelBytes: minDiscoveredModelBytes, warmWorkerPool: warmWorkerPool,
+        metrics: workerMetrics
+      ).prewarm
+    case .parakeetGGMLBin, .parakeetCoreML, .parakeetONNX, .parakeetGGUF:
+      return
+    }
     let store = folderStore
     let folderID = model.folderAuthorizationID
     Task.detached(priority: .userInitiated) {
@@ -5020,7 +5151,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       if folderID != nil, folder == nil { return }
       let needsAccess = folder?.windwakeStartSecurityScope() == true
       defer { if needsAccess { folder?.windwakeStopSecurityScope() } }
-      await runner.prewarm()
+      await load()
     }
   }
 
@@ -5029,7 +5160,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     warmWorkerPool.release(after: .seconds(90))
   }
 
-  /// Releases any idle warm Whisper helper process (for example after removing or switching models).
+  /// Releases any idle warm helper process (for example after removing or switching models).
   func releaseWarmWorkers() async {
     await warmWorkerPool.releaseLoadedHelper()
   }
@@ -5096,8 +5227,9 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     // Enrich curated catalog models: mark already-discovered verified Whisper matches so duplicate downloads are prevented.
     let baseCatalog = catalogSnapshot?.catalogModels ?? (capabilities.whisperCLIAvailable ? Self.fallbackCatalogDescriptors() : [])
     catalogModels = baseCatalog.map { entry in
+      let runtime = Self.runtime(of: entry)
       if entry.isInstalled {
-        let runtimeOK = capabilities.whisperCLIAvailable
+        let runtimeOK = capabilities.isAvailable(for: runtime)
         return SpeechModelDescriptor(
           id: entry.id, displayName: entry.displayName, modelVersion: entry.modelVersion,
           source: entry.source, languages: entry.languages,
@@ -5108,12 +5240,12 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           installedAtUnix: entry.installedAtUnix, verifiedAtUnix: entry.verifiedAtUnix,
           totalSizeBytes: entry.totalSizeBytes, fileSHA256: entry.fileSHA256,
           isCompatible: entry.isCompatible, isVerified: entry.isVerified,
-          engine: .whisper, formatLabel: SpeechModelFormat.whisperGGMLBin.label,
-          runtimeName: SpeechRuntimeKind.whisperCLI.binaryName,
+          engine: entry.engine, formatLabel: entry.formatLabel,
+          runtimeName: entry.runtimeName,
           runtimeAvailable: runtimeOK,
           localPath: entry.localPath, cacheLabel: entry.cacheLabel,
           reusesExistingModel: false,
-          unavailableReason: runtimeOK ? nil : SpeechRuntimeKind.whisperCLI.missingRuntimeExplanation,
+          unavailableReason: runtimeOK ? nil : runtime.missingRuntimeExplanation,
           matchedCuratedID: entry.id
         )
       }
@@ -5130,7 +5262,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
           installedAtUnix: nil, verifiedAtUnix: nil,
           totalSizeBytes: reused.sizeBytes, fileSHA256: reused.fileSHA256 ?? entry.fileSHA256,
           isCompatible: true, isVerified: true,
-          engine: .whisper, formatLabel: reused.format.label,
+          engine: reused.engine, formatLabel: reused.format.label,
           runtimeName: reused.runtime.binaryName,
           runtimeAvailable: runtimeOK,
           localPath: reused.locationURL.path(percentEncoded: false),
@@ -5153,18 +5285,19 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         installedAtUnix: nil, verifiedAtUnix: nil,
         totalSizeBytes: nil, fileSHA256: entry.fileSHA256,
         isCompatible: entry.isCompatible, isVerified: false,
-        engine: .whisper, formatLabel: SpeechModelFormat.whisperGGMLBin.label,
-        runtimeName: SpeechRuntimeKind.whisperCLI.binaryName,
-        runtimeAvailable: capabilities.whisperCLIAvailable,
+        engine: entry.engine, formatLabel: entry.formatLabel,
+        runtimeName: entry.runtimeName,
+        runtimeAvailable: capabilities.isAvailable(for: runtime),
         localPath: nil, cacheLabel: nil, reusesExistingModel: false,
-        unavailableReason: capabilities.whisperCLIAvailable ? nil : SpeechRuntimeKind.whisperCLI.missingRuntimeExplanation,
+        unavailableReason: capabilities.isAvailable(for: runtime) ? nil : runtime.missingRuntimeExplanation,
         matchedCuratedID: entry.id
       )
     }
 
     // Reused curated matches are surfaced once under their curated ID inside installedModels too.
     var mergedInstalled: [SpeechModelDescriptor] = managed.map { model in
-      let runtimeOK = capabilities.whisperCLIAvailable
+      let runtime = Self.runtime(of: model)
+      let runtimeOK = capabilities.isAvailable(for: runtime)
       return SpeechModelDescriptor(
         id: model.id, displayName: model.displayName, modelVersion: model.modelVersion,
         source: model.source, languages: model.languages,
@@ -5180,7 +5313,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         localPath: newDiscoveredByID[model.id]?.locationURL.path(percentEncoded: false) ?? model.localPath,
         cacheLabel: model.source == .imported ? "Imported" : "Managed",
         reusesExistingModel: false,
-        unavailableReason: runtimeOK ? nil : SpeechRuntimeKind.whisperCLI.missingRuntimeExplanation,
+        unavailableReason: runtimeOK ? nil : runtime.missingRuntimeExplanation,
         matchedCuratedID: model.matchedCuratedID
       )
     }
@@ -5240,6 +5373,14 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
         discoveryWarnings.append(warning)
       }
     }
+    // A file that the catalog knows is listed once, under its catalog ID.
+    if let selectedModelID, !installedModels.contains(where: { $0.id == selectedModelID }),
+      let curatedID = newDiscoveredByID[selectedModelID]?.matchedCuratedID,
+      installedModels.contains(where: { $0.id == curatedID })
+    {
+      self.selectedModelID = curatedID
+      defaults.set(curatedID, forKey: SpeechPreferencesMigration.selectedModelKey)
+    }
 
     if let runtimeProblem {
       readiness = runtimeProblem
@@ -5254,6 +5395,19 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       discoveryWarnings.append("Managed catalog helper unavailable: \(managerError.localizedDescription)")
     }
     reconcileSelectionAndReadiness()
+  }
+
+  /// The runtime of a catalog or managed model, which is always a ggml file.
+  private static func runtime(of model: SpeechModelDescriptor) -> SpeechRuntimeKind {
+    model.runtimeName == SpeechRuntimeKind.parakeetGGML.binaryName ? .parakeetGGML : .whisperCLI
+  }
+
+  /// The model to use while the user has chosen none. A Parakeet ggml model writes only English, so
+  /// it comes last.
+  private static func automaticModel(in models: [SpeechModelDescriptor]) -> SpeechModelDescriptor? {
+    models.first { $0.id == defaultModelID }
+      ?? models.first { runtime(of: $0) != .parakeetGGML }
+      ?? models.first
   }
 
   private func descriptor(from model: DiscoveredSpeechModel, runtimeAvailable: Bool) -> SpeechModelDescriptor {
@@ -5304,7 +5458,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
   private static func buildCuratedRegistry(from snapshot: SpeechCatalogSnapshot?) -> [KnownCuratedSpeechModel] {
     var byID = Dictionary(uniqueKeysWithValues: KnownCuratedSpeechModel.defaults.map { ($0.id, $0) })
     if let snapshot {
-      for model in snapshot.catalogModels {
+      for model in snapshot.catalogModels where model.isCompatible {
         if let sha = model.fileSHA256?.lowercased(), sha.count == 64, model.downloadSizeBytes > 0 {
           byID[model.id] = KnownCuratedSpeechModel(
             id: model.id,
@@ -5356,10 +5510,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
     if let selectedModelID {
       return compatible.contains(where: { $0.id == selectedModelID }) ? selectedModelID : nil
     }
-    if compatible.contains(where: { $0.id == Self.defaultModelID }) {
-      return Self.defaultModelID
-    }
-    return compatible.first?.id
+    return Self.automaticModel(in: compatible)?.id
   }
 
   private func reconcileSelectionAndReadiness() {
@@ -5368,7 +5519,7 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       return
     }
     let compatible = compatibleInstalledModels
-    guard !compatible.isEmpty else {
+    guard let automatic = Self.automaticModel(in: compatible) else {
       if let selectedModelID,
         let pending = installedModels.first(where: { $0.id == selectedModelID && !$0.runtimeAvailable })
       {
@@ -5384,12 +5535,10 @@ final class AfterquillModelManager: SpeechModelManaging, @unchecked Sendable {
       return
     }
     if selectedModelID == nil {
-      let picked =
-        compatible.first(where: { $0.id == Self.defaultModelID })?.id ?? compatible[0].id
-      selectedModelID = picked
-      defaults.set(picked, forKey: SpeechPreferencesMigration.selectedModelKey)
+      selectedModelID = automatic.id
+      defaults.set(automatic.id, forKey: SpeechPreferencesMigration.selectedModelKey)
     }
-    readiness = .ready(installedCount: compatible.count, activeModelID: selectedModelID ?? compatible[0].id)
+    readiness = .ready(installedCount: compatible.count, activeModelID: selectedModelID ?? automatic.id)
   }
 
   private func error(for readiness: SpeechReadiness) -> SpeechError {

@@ -27,6 +27,8 @@ enum SpeechRuntimeKind: String, Codable, Equatable, Sendable, CaseIterable {
   case parakeetCoreML
   case parakeetONNX
   case parakeetGGUF
+  /// The warm helper that also runs Whisper; it reads the kind of model from the file.
+  case parakeetGGML
 
   var binaryName: String {
     switch self {
@@ -34,6 +36,7 @@ enum SpeechRuntimeKind: String, Codable, Equatable, Sendable, CaseIterable {
     case .parakeetCoreML: "parakeet-coreml-cli"
     case .parakeetONNX: "sherpa-onnx-offline"
     case .parakeetGGUF: "parakeet-cli"
+    case .parakeetGGML: "hewn-whisper-helper"
     }
   }
 
@@ -43,13 +46,14 @@ enum SpeechRuntimeKind: String, Codable, Equatable, Sendable, CaseIterable {
     case .parakeetCoreML: "Parakeet CoreML runtime (parakeet-coreml-cli)"
     case .parakeetONNX: "Parakeet ONNX runtime (sherpa-onnx-offline)"
     case .parakeetGGUF: "Parakeet GGUF runtime (parakeet-cli)"
+    case .parakeetGGML: "Parakeet ggml runtime (hewn-whisper-helper)"
     }
   }
 
   var engine: SpeechEngineKind {
     switch self {
     case .whisperCLI: .whisper
-    case .parakeetCoreML, .parakeetONNX, .parakeetGGUF: .parakeet
+    case .parakeetCoreML, .parakeetONNX, .parakeetGGUF, .parakeetGGML: .parakeet
     }
   }
 
@@ -63,6 +67,8 @@ enum SpeechRuntimeKind: String, Codable, Equatable, Sendable, CaseIterable {
       "Valid Parakeet ONNX (sherpa-onnx) model detected, but no standalone ONNX Parakeet runtime (sherpa-onnx-offline) is bundled in this Windwake build. Use a Whisper ggml (.bin) model, or install a Windwake build with sherpa-onnx-offline bundled."
     case .parakeetGGUF:
       "Valid Parakeet GGUF model detected, but no standalone Parakeet GGUF runtime (parakeet-cli) is bundled in this Windwake build. Use a Whisper ggml (.bin) model, or install a Windwake build with parakeet-cli bundled."
+    case .parakeetGGML:
+      "Valid Parakeet ggml (.bin) model detected, but the warm speech helper (hewn-whisper-helper) isn’t bundled in this Windwake build. Use a Whisper ggml (.bin) model, or install a Windwake build with the helper bundled."
     }
   }
 }
@@ -72,6 +78,7 @@ enum SpeechModelFormat: String, Codable, Equatable, Sendable {
   case parakeetCoreML
   case parakeetONNX
   case parakeetGGUF
+  case parakeetGGMLBin
 
   var label: String {
     switch self {
@@ -79,13 +86,14 @@ enum SpeechModelFormat: String, Codable, Equatable, Sendable {
     case .parakeetCoreML: "Parakeet CoreML (.mlmodelc)"
     case .parakeetONNX: "Parakeet ONNX (sherpa-onnx)"
     case .parakeetGGUF: "Parakeet GGUF (.gguf)"
+    case .parakeetGGMLBin: "Parakeet ggml (.bin)"
     }
   }
 
   var engine: SpeechEngineKind {
     switch self {
     case .whisperGGMLBin: .whisper
-    case .parakeetCoreML, .parakeetONNX, .parakeetGGUF: .parakeet
+    case .parakeetCoreML, .parakeetONNX, .parakeetGGUF, .parakeetGGMLBin: .parakeet
     }
   }
 
@@ -95,6 +103,7 @@ enum SpeechModelFormat: String, Codable, Equatable, Sendable {
     case .parakeetCoreML: .parakeetCoreML
     case .parakeetONNX: .parakeetONNX
     case .parakeetGGUF: .parakeetGGUF
+    case .parakeetGGMLBin: .parakeetGGML
     }
   }
 }
@@ -197,19 +206,17 @@ enum SpeechModelRuntimeValidator {
     architecture: GGMLBinArchitecture,
     runtime: SpeechRuntimeKind
   ) -> SpeechFormatIssue? {
+    guard architecture.format.runtime != runtime else { return nil }
     switch architecture {
     case .whisper:
-      guard runtime == .whisperCLI else {
-        return SpeechFormatIssue(
-          formatLabel: "Runtime mismatch",
-          reason: "A Whisper ggml (.bin) model requires whisper-cli, not \(runtime.binaryName)."
-        )
-      }
-      return nil
+      return SpeechFormatIssue(
+        formatLabel: "Runtime mismatch",
+        reason: "A Whisper ggml (.bin) model requires whisper-cli, not \(runtime.binaryName)."
+      )
     case .parakeetTDT:
       return SpeechFormatIssue(
         formatLabel: "Parakeet TDT ggml (.bin)",
-        reason: "This ggml (.bin) contains Parakeet TDT weights, not Whisper weights. No bundled runtime loads Parakeet legacy ggml (.bin) files: whisper-cli only loads Whisper, and bundled parakeet-cli requires Parakeet GGUF (.gguf). Use a Parakeet .gguf model or a genuine Whisper ggml (.bin)."
+        reason: "This ggml (.bin) contains Parakeet TDT weights, not Whisper weights. It requires hewn-whisper-helper, not \(runtime.binaryName)."
       )
     }
   }
@@ -441,6 +448,13 @@ enum GGMLBinArchitecture: String, Codable, Equatable, Sendable {
     switch self {
     case .whisper: "Whisper"
     case .parakeetTDT: "Parakeet TDT"
+    }
+  }
+
+  var format: SpeechModelFormat {
+    switch self {
+    case .whisper: .whisperGGMLBin
+    case .parakeetTDT: .parakeetGGMLBin
     }
   }
 }
@@ -716,16 +730,21 @@ enum SpeechModelFormatValidator {
     minSizeBytes: UInt64 = defaultMinModelBytes,
     allowWithinRoot root: URL? = nil
   ) -> Result<WhisperBinInfo, SpeechFormatIssue> {
-    switch inspectGGMLBin(at: url, minSizeBytes: minSizeBytes, allowWithinRoot: root) {
-    case .success(let info):
-      if let issue = SpeechModelRuntimeValidator.validate(
-        architecture: info.architecture, runtime: .whisperCLI
-      ) {
-        return .failure(issue)
-      }
-      return .success(WhisperBinInfo(resolvedURL: info.resolvedURL, sizeBytes: info.sizeBytes))
-    case .failure(let issue):
-      return .failure(issue)
+    validateGGMLBin(at: url, runtime: .whisperCLI, minSizeBytes: minSizeBytes, allowWithinRoot: root)
+      .map { WhisperBinInfo(resolvedURL: $0.resolvedURL, sizeBytes: $0.sizeBytes) }
+  }
+
+  /// Accepts a legacy ggml `.bin` (or extensionless digest blob) only when `runtime` can load the
+  /// kind of model that its header describes.
+  static func validateGGMLBin(
+    at url: URL,
+    runtime: SpeechRuntimeKind,
+    minSizeBytes: UInt64 = defaultMinModelBytes,
+    allowWithinRoot root: URL? = nil
+  ) -> Result<GGMLBinInfo, SpeechFormatIssue> {
+    inspectGGMLBin(at: url, minSizeBytes: minSizeBytes, allowWithinRoot: root).flatMap { info in
+      SpeechModelRuntimeValidator.validate(ggmlBin: info, runtime: runtime).map { .failure($0) }
+        ?? .success(info)
     }
   }
 
@@ -1869,10 +1888,11 @@ final class SpeechModelScanner: @unchecked Sendable {
         continue
       }
       let blobURL = blobsDir.appendingPathComponent(sha)
-      switch SpeechModelFormatValidator.validateWhisperGGMLBin(
+      switch SpeechModelFormatValidator.inspectGGMLBin(
         at: blobURL, minSizeBytes: minModelBytes, allowWithinRoot: rootURL
       ) {
       case .success(let info):
+        let format = info.architecture.format
         // Avoid emitting Windwake's own managed store as a duplicate external discovery — LocalSpeechService
         // already lists managed records via AfterquillModelManager (or uses this when `hewn` is absent).
         if root.origin == .managedStore {
@@ -1887,16 +1907,16 @@ final class SpeechModelScanner: @unchecked Sendable {
             DiscoveredSpeechModel(
               id: id,
               displayName: displayName,
-              engine: .whisper,
-              runtime: .whisperCLI,
-              format: .whisperGGMLBin,
+              engine: format.engine,
+              runtime: format.runtime,
+              format: format,
               locationURL: info.resolvedURL,
               onnxFiles: nil,
               sizeBytes: info.sizeBytes,
               fileSHA256: sha,
               matchedCuratedID: curated?.id ?? (curatedBySize.values.flatMap { $0 }.contains { $0.id == id } ? id : nil),
               origin: .managedStore,
-              languages: curated?.languages ?? [],
+              languages: languages(curated: curated, format: format),
               licenseName: (json["licenseName"] as? String) ?? curated?.licenseName ?? "Unknown",
               isVerified: true,
               statusNote: "Stored in Windwake’s local speech directory.",
@@ -1914,18 +1934,18 @@ final class SpeechModelScanner: @unchecked Sendable {
         let displayName = (json["displayName"] as? String) ?? curated?.displayName ?? id
         compatible.append(
           DiscoveredSpeechModel(
-            id: discoveredID(format: .whisperGGMLBin, seed: curated?.sha256 ?? info.resolvedURL.path(percentEncoded: false)),
+            id: ggmlBinID(format: format, curated: curated, path: info.resolvedURL.path(percentEncoded: false)),
             displayName: displayName,
-            engine: .whisper,
-            runtime: .whisperCLI,
-            format: .whisperGGMLBin,
+            engine: format.engine,
+            runtime: format.runtime,
+            format: format,
             locationURL: info.resolvedURL,
             onnxFiles: nil,
             sizeBytes: info.sizeBytes,
             fileSHA256: curated?.sha256 ?? sha,
             matchedCuratedID: curated?.id,
             origin: root.origin,
-            languages: curated?.languages ?? [],
+            languages: languages(curated: curated, format: format),
             licenseName: (json["licenseName"] as? String) ?? curated?.licenseName ?? "Unknown",
             isVerified: curated != nil,
             statusNote: curated != nil
@@ -2105,10 +2125,11 @@ final class SpeechModelScanner: @unchecked Sendable {
         || lower.contains("parakeet") || lower.contains("tdt") || lower.contains("nemo")
         || root.origin != .knownCache(label: "FluidAudio")
       guard likelySpeechBin else { return }
-      switch SpeechModelFormatValidator.validateWhisperGGMLBin(
+      switch SpeechModelFormatValidator.inspectGGMLBin(
         at: url, minSizeBytes: minModelBytes, allowWithinRoot: rootURL
       ) {
       case .success(let info):
+        let format = info.architecture.format
         let curated = matchCurated(
           sizeBytes: info.sizeBytes,
           fileURL: info.resolvedURL,
@@ -2117,18 +2138,18 @@ final class SpeechModelScanner: @unchecked Sendable {
         )
         let displayName = curated?.displayName ?? humanModelName(from: url.deletingPathExtension().lastPathComponent, fallback: name)
         let model = DiscoveredSpeechModel(
-          id: discoveredID(format: .whisperGGMLBin, seed: curated?.sha256 ?? SpeechModelFormatValidator.canonicalPath(info.resolvedURL)),
+          id: ggmlBinID(format: format, curated: curated, path: SpeechModelFormatValidator.canonicalPath(info.resolvedURL)),
           displayName: displayName,
-          engine: .whisper,
-          runtime: .whisperCLI,
-          format: .whisperGGMLBin,
+          engine: format.engine,
+          runtime: format.runtime,
+          format: format,
           locationURL: info.resolvedURL,
           onnxFiles: nil,
           sizeBytes: info.sizeBytes,
           fileSHA256: curated?.sha256,
           matchedCuratedID: curated?.id,
           origin: root.origin,
-          languages: curated?.languages ?? [],
+          languages: languages(curated: curated, format: format),
           licenseName: curated?.licenseName ?? "User/cache file",
           isVerified: curated != nil,
           statusNote: curated != nil
@@ -2309,8 +2330,22 @@ final class SpeechModelScanner: @unchecked Sendable {
     case .parakeetCoreML: prefix = "local-parakeet-coreml-"
     case .parakeetONNX: prefix = "local-parakeet-onnx-"
     case .parakeetGGUF: prefix = "local-parakeet-gguf-"
+    case .parakeetGGMLBin: prefix = "local-parakeet-ggml-"
     }
     return prefix + SpeechSHA256.hashData(Data(seed.utf8)).prefix(12)
+  }
+
+  /// A Parakeet ID follows the path alone, so that it stays the same with and without a catalog.
+  private func ggmlBinID(
+    format: SpeechModelFormat, curated: KnownCuratedSpeechModel?, path: String
+  ) -> String {
+    let digest = format == .whisperGGMLBin ? curated?.sha256 : nil
+    return discoveredID(format: format, seed: digest ?? path)
+  }
+
+  /// The helper gets only English from a Parakeet ggml model.
+  private func languages(curated: KnownCuratedSpeechModel?, format: SpeechModelFormat) -> [String] {
+    format == .parakeetGGMLBin ? ["en"] : curated?.languages ?? []
   }
 
   private func candidateID(for url: URL) -> String {
@@ -2329,7 +2364,8 @@ final class SpeechModelScanner: @unchecked Sendable {
       .replacingOccurrences(of: "-", with: " ")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     if cleaned.lowercased().hasPrefix("ggml ") {
-      cleaned = "Whisper " + cleaned.dropFirst(5)
+      let rest = cleaned.dropFirst(5)
+      cleaned = rest.lowercased().hasPrefix("parakeet") ? String(rest) : "Whisper " + rest
     }
     cleaned = cleaned.split(separator: " ").map { token -> String in
       let s = String(token)

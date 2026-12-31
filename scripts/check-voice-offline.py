@@ -35,8 +35,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_AQ_COMMIT = "239b15ed9c092bc8967129fcafaa9145851d11b5"
-EXPECTED_AQ_SHA = "24ea61d9fd631f47a38a9f1539e63140926df66173e375fc3c706eab1411c803"
+EXPECTED_AQ_COMMIT = "caecd0c0096e11fca14aae3a68acd76f7a995cb5"
+EXPECTED_AQ_SHA = "6dd9eb155dd9cd1b2e3d833e48e1be528072e1ca6f87123c49b6029fb9ab3c54"
 EXPECTED_WH_COMMIT = "96ec4d9823e9d0211944172da35f9f29134af990"
 EXPECTED_WH_SHA = "4d46e659151f31535b3947e322a58b0c604d3cbe93dfb284294e989a19d25ad7"
 EXPECTED_PK_COMMIT = "5c9b0fbbd8e611d88e47d7e1ebae9bca9b447e8f"
@@ -411,7 +411,7 @@ def test_static_invariants() -> None:
     build_sh = (ROOT / "scripts/build-speech-helper.sh").read_text(encoding="utf-8")
     verify_sh = (ROOT / "scripts/verify-speech-bundle.sh").read_text(encoding="utf-8")
     for label, text in [("build-speech-helper.sh", build_sh), ("verify-speech-bundle.sh", verify_sh)]:
-        check(EXPECTED_AQ_COMMIT in text and EXPECTED_AQ_SHA in text, f"{label} pins Afterquill alpha.7 commit and SHA-256")
+        check(EXPECTED_AQ_COMMIT in text and EXPECTED_AQ_SHA in text, f"{label} pins Afterquill caecd0c commit and SHA-256")
         check(EXPECTED_WH_COMMIT in text and EXPECTED_WH_SHA in text, f"{label} pins whisper.cpp v1.9.6 commit and SHA-256")
         check(EXPECTED_PK_COMMIT in text and EXPECTED_PK_SHA in text, f"{label} pins parakeet.cpp v0.6.1 commit and SHA-256")
         check(EXPECTED_PK_GGML_COMMIT in text and EXPECTED_PK_GGML_SHA in text, f"{label} pins parakeet.cpp ggml commit and SHA-256")
@@ -474,6 +474,14 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def mock_executable(path: Path) -> None:
+    # A shell script lacks the signature required by the macOS verifier.
+    if sys.platform == "darwin":
+        shutil.copyfile("/usr/bin/true", path)
+    else:
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+
 def make_mock_bundle(dest: Path, manifest_patch: dict | None = None, include_parakeet: bool = True) -> None:
     if dest.exists():
         shutil.rmtree(dest)
@@ -483,7 +491,7 @@ def make_mock_bundle(dest: Path, manifest_patch: dict | None = None, include_par
         names.append("parakeet-cli")
     for name in names:
         p = dest / name
-        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        mock_executable(p)
         os.chmod(p, 0o755)
     (dest / "LICENSES.txt").write_text(
         f"MIT license notices\nparakeet.cpp v0.6.1\nggml {EXPECTED_PK_GGML_COMMIT}\n",
@@ -707,7 +715,7 @@ def test_verify_bundle_matrix(tmp: Path) -> None:
     # Standalone whisper-cli-only bundle (without hewn) passes.
     solo = tmp / "bundle-solo-whisper"
     solo.mkdir()
-    (solo / "whisper-cli").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    mock_executable(solo / "whisper-cli")
     os.chmod(solo / "whisper-cli", 0o755)
     (solo / "LICENSES.txt").write_text("MIT\n", encoding="utf-8")
     os.chmod(solo / "LICENSES.txt", 0o644)
@@ -733,7 +741,7 @@ def test_verify_bundle_matrix(tmp: Path) -> None:
     pk_manifest = json.loads((pk_good / "manifest.json").read_text(encoding="utf-8"))
     for opt in ("sherpa-onnx-offline", "parakeet-coreml-cli"):
         p = pk_good / opt
-        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        mock_executable(p)
         os.chmod(p, 0o755)
         pk_manifest["binaries"][opt] = {"sha256": sha256_file(p)}
     pk_manifest["runtimes"]["parakeetONNX"] = True

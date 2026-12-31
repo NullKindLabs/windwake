@@ -746,7 +746,8 @@ final class FileCatalogStorage: ModelCatalogStorage, @unchecked Sendable {
     let url = fileURL(for: account)
     guard let data = try? Data(contentsOf: url),
       let snapshot = try? JSONDecoder().decode(ModelCatalogSnapshot.self, from: data),
-      snapshot.account == account
+      snapshot.account == account,
+      !snapshot.isMissingEfforts
     else { return nil }
     return snapshot.asCached()
   }

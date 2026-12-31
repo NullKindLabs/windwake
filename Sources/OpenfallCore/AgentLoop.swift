@@ -262,7 +262,7 @@ public enum AgentPrompt {
     - Never claim something you did not see. When the needed facts are on screen, answer at once.
     - If there is no step for what GOAL asks, answer so in one short sentence at once; do not try it with another app.
     - SCREEN lists the page as far as it is loaded, unless it says that there is more. Long lists and feeds load the rest only when they are scrolled: use "find" for something you can name, "scroll" to read on.
-    - NOTE lines keep facts between steps. Add "note":"..." to any step to remember something you will need after the screen changes.
+    - You see only the current SCREEN; an earlier one is forgotten. When you leave a page or app whose facts you still need (a price to write down elsewhere, a name, a number), put them in that same reply: {"do":"open","app":"Notes","note":"Blue lamp: $40, in stock"}. NOTES gives them back in every later step; use them and never go back to look again.
     """
 
   /// Addresses without query and fragment, which can hold private things.
@@ -391,6 +391,35 @@ public enum AgentPrompt {
     return (step, plan.note)
   }
 
+  /// The one JSON object of a reply with stray words after it, or with the same object twice. Nil when
+  /// there are several different ones: then nobody knows which was meant.
+  static func onlyObject(in body: String) -> String? {
+    guard body.hasPrefix("{") else { return nil }
+    var found: [Substring] = []
+    var depth = 0
+    var inString = false, escaped = false
+    var start = body.startIndex
+    for index in body.indices {
+      let character = body[index]
+      if inString {
+        if escaped { escaped = false } else if character == "\\" { escaped = true } else if character == "\"" { inString = false }
+        continue
+      }
+      switch character {
+      case "\"" where depth > 0: inString = true
+      case "{":
+        if depth == 0 { start = index }
+        depth += 1
+      case "}" where depth > 0:
+        depth -= 1
+        if depth == 0, body[start...index] != "{}" { found.append(body[start...index]) }
+      default: break
+      }
+    }
+    guard depth == 0, let first = found.first, found.allSatisfy({ $0 == first }) else { return nil }
+    return String(first)
+  }
+
   /// One step, or several that follow each other. Only the first may lead to another app or page, and
   /// a step that needs a new look first, such as an answer, ends the list before it.
   public static func parsePlan(_ raw: String) throws -> AgentPlan {
@@ -400,6 +429,7 @@ public enum AgentPrompt {
     {
       body = String(body[start...end])
     }
+    if let only = onlyObject(in: body) { body = only }
     let data = Data(body.utf8)
     if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
       let parsed = try item(reply)
@@ -1494,6 +1524,10 @@ final class StreamArbiter: Sendable {
   @ObservationIgnored private var hearingWaiters: [CheckedContinuation<Void, Never>] = []
   /// Counts how often the goal grew while it was being said.
   @ObservationIgnored private var goalRevision = 0
+  /// The request may go on after the pause it was begun at, so no step runs before it is whole.
+  @ObservationIgnored private var holdsAllSteps = false
+  /// The request as it was planned for, when the final text only writes it in another way.
+  @ObservationIgnored private var earlierWording: String?
   @ObservationIgnored private var hearingDeadline: Task<Void, Never>?
   /// How long a task waits for more of a request that never ends.
   @ObservationIgnored public var hearingTimeout: Duration = .seconds(60)
@@ -1632,7 +1666,7 @@ final class StreamArbiter: Sendable {
     goal: String, granted: [String], brain: any AgentBrain, sites: [KnownSite] = [],
     opening: KnownSite? = nil, isHearing: Bool = false, already: [String] = [],
     taught: [TaughtStep] = [], from program: String? = nil, isKnownProgram: Bool = false, mayBrowse: Bool = false,
-    isHeld: Bool = false
+    isHeld: Bool = false, isGuess: Bool = false
   ) {
     if isInChain {
       endChainForStop("Replaced by a new task.")
@@ -1675,6 +1709,8 @@ final class StreamArbiter: Sendable {
     activeSites = sites
     goalRevision = 0
     self.isHearing = isHearing
+    holdsAllSteps = isHearing && isGuess
+    earlierWording = nil
     watchHearing()
     inputDedup.reset()
     actionDedup.reset()
@@ -1756,17 +1792,24 @@ final class StreamArbiter: Sendable {
     let whole = text.trimmingCharacters(in: .whitespacesAndNewlines)
     if !whole.isEmpty, whole != context.baseGoal {
       let isMore = !isCorrected && Self.continues(whole, context.baseGoal)
+      // Two recognizers write one sentence with other commas and capitals. That is no new request.
+      let isSame = isMore && AgentPolicy.words(whole) == AgentPolicy.words(context.baseGoal)
+      if isSame { earlierWording = earlierWording ?? context.baseGoal }
       context.replaceGoal(whole)
       baseGoal = context.baseGoal
       effectiveGoal = context.effectiveGoal
       goal = effectiveGoal
-      goalRevision += 1
+      if !isSame { goalRevision += 1 }
       activeGranted.formUnion(granted.filter { !AgentPolicy.isBlocked(app: $0) })
       if !sites.isEmpty { activeSites = sites }
       if !isMore {
         context.appendHistory("The request was misheard or changed at first. GOAL is right now.")
         needsImmediateReplan = true
         correctionEpoch &+= 1
+        interruptActivePlan(countAsDiscarded: true)
+      } else if holdsAllSteps, !isSame {
+        // Nothing was done for the guess yet, so its answer is not worth waiting for.
+        needsImmediateReplan = true
         interruptActivePlan(countAsDiscarded: true)
       }
       contextStats = context.stats(pendingDirectiveCount: pendingDirectives.count)
@@ -1817,7 +1860,7 @@ final class StreamArbiter: Sendable {
   private func needsWholeRequest(_ step: AgentStep, on screen: ScreenState, needsApproval: Bool)
     -> Bool
   {
-    if needsApproval { return true }
+    if needsApproval || holdsAllSteps { return true }
     switch step {
     case .answer, .ask, .type, .keep, .show, .showMenu, .arrange, .draw: return true
     case .press(let key): return ![
@@ -1830,6 +1873,12 @@ final class StreamArbiter: Sendable {
     case .open(let app): return rules.everyday && !activeGranted.contains(app)
     case .search, .url, .scroll, .find, .wait: return false
     }
+  }
+
+  /// Text to be typed is taken from the final wording, with its commas and capitals.
+  private func typesEarlierWording(_ step: AgentStep) -> Bool {
+    guard case .type(_, let text, _) = step, let earlierWording, !goal.contains(text) else { return false }
+    return earlierWording.contains(text)
   }
 
   /// Appends a complete follow-up clause to the active session.
@@ -4191,7 +4240,9 @@ final class StreamArbiter: Sendable {
               await withCheckedContinuation { hearingWaiters.append($0) }
               guard isCurrent(run) else { return }
             }
-            guard plannedGoalRevision == goalRevision, !isStalePlanning(plannedGeneration) else {
+            guard plannedGoalRevision == goalRevision, !isStalePlanning(plannedGeneration),
+              !typesEarlierWording(step)
+            else {
               // It was decided for half the request.
               nextRequestReason = hasPendingCorrection() ? .correction : .moreWords
               discardStalePlanning()

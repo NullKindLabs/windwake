@@ -456,12 +456,18 @@ struct WindwakeSpeechTests {
       let reason = issue.reason.lowercased()
       check(
         issue.formatLabel.lowercased().contains("parakeet") && reason.contains("parakeet")
-          && reason.contains("gguf") && reason.contains("whisper"),
+          && reason.contains("hewn-whisper-helper") && reason.contains("whisper-cli"),
         "validator rejects Parakeet TDT ggml .bin as a Whisper architecture mismatch"
       )
     } else {
       check(false, "validator rejects Parakeet TDT ggml .bin as a Whisper architecture mismatch")
     }
+    check(
+      (try? SpeechModelFormatValidator.validateGGMLBin(
+        at: parakeetGGMLBin, runtime: .parakeetGGML, minSizeBytes: 1024
+      ).get())?.architecture == .parakeetTDT,
+      "validator accepts Parakeet TDT ggml .bin for the warm helper"
+    )
     if case .failure = SpeechModelFormatValidator.validateParakeetGGUF(at: parakeetGGMLBin, minSizeBytes: 1024) {
       check(true, "Parakeet GGUF validator rejects legacy ggml .bin")
     } else {
@@ -497,13 +503,16 @@ struct WindwakeSpeechTests {
     // Engine/format/runtime consistency rejects mismatched combinations.
     check(
       SpeechModelRuntimeValidator.validate(format: .whisperGGMLBin, runtime: .whisperCLI) == nil
-        && SpeechModelRuntimeValidator.validate(format: .parakeetGGUF, runtime: .parakeetGGUF) == nil,
+        && SpeechModelRuntimeValidator.validate(format: .parakeetGGUF, runtime: .parakeetGGUF) == nil
+        && SpeechModelRuntimeValidator.validate(format: .parakeetGGMLBin, runtime: .parakeetGGML) == nil
+        && SpeechModelRuntimeValidator.validate(architecture: .parakeetTDT, runtime: .parakeetGGML) == nil,
       "runtime validator accepts matching format/runtime pairs"
     )
     check(
       SpeechModelRuntimeValidator.validate(format: .whisperGGMLBin, runtime: .parakeetGGUF) != nil
         && SpeechModelRuntimeValidator.validate(engine: .parakeet, format: .parakeetGGUF, runtime: .whisperCLI) != nil
-        && SpeechModelRuntimeValidator.validate(architecture: .parakeetTDT, runtime: .parakeetGGUF) != nil,
+        && SpeechModelRuntimeValidator.validate(architecture: .parakeetTDT, runtime: .parakeetGGUF) != nil
+        && SpeechModelRuntimeValidator.validate(architecture: .whisper, runtime: .parakeetGGML) != nil,
       "runtime validator rejects engine/format/runtime and Parakeet-ggml mismatches"
     )
 
@@ -676,38 +685,34 @@ struct WindwakeSpeechTests {
       "scanner emits only engine/format/runtime-consistent models"
     )
     let parakeetGGMLPath = SpeechModelFormatValidator.canonicalPath(parakeetGGMLBin)
-    check(
-      !scanRes.compatibleModels.contains {
-        SpeechModelFormatValidator.canonicalPath($0.locationURL) == parakeetGGMLPath
-      },
-      "scanner never classifies Parakeet TDT ggml .bin as local-whisper"
-    )
-    if let rejectedParakeetGGML = scanRes.unsupportedCandidates.first(where: {
-      SpeechModelFormatValidator.canonicalPath($0.url) == parakeetGGMLPath
-    }) {
-      check(
-        rejectedParakeetGGML.formatLabel.lowercased().contains("parakeet")
-          && rejectedParakeetGGML.reason.lowercased().contains("gguf"),
-        "scanner reports Parakeet TDT ggml .bin as unsupported with GGUF runtime guidance"
-      )
-      let legacyID = SpeechSelectionMigration.legacyWhisperModelID(for: parakeetGGMLBin)
-      check(
-        legacyID.hasPrefix("local-whisper-") && rejectedParakeetGGML.legacyModelIDs.contains(legacyID),
-        "unsupported Parakeet ggml .bin carries legacy local-whisper selection alias"
-      )
-      let stale = SpeechSelectionMigration.resolve(selectedModelID: legacyID, discovery: scanRes)
-      if case .cleared(let from, let reason) = stale.action {
-        check(
-          from == legacyID && stale.selectedModelID == nil && stale.warning != nil
-            && reason.lowercased().contains("gguf"),
-          "migration clears stale local-whisper selection for Parakeet ggml .bin"
-        )
-      } else {
-        check(false, "migration clears stale local-whisper selection for Parakeet ggml .bin")
-      }
-    } else {
-      check(false, "scanner surfaces Parakeet TDT ggml .bin as unsupported")
+    let foundParakeetGGML = scanRes.compatibleModels.first {
+      SpeechModelFormatValidator.canonicalPath($0.locationURL) == parakeetGGMLPath
     }
+    check(
+      foundParakeetGGML?.engine == .parakeet && foundParakeetGGML?.runtime == .parakeetGGML
+        && foundParakeetGGML?.format == .parakeetGGMLBin && foundParakeetGGML?.languages == ["en"]
+        && foundParakeetGGML?.id.hasPrefix("local-parakeet-ggml-") == true,
+      "scanner discovers Parakeet TDT ggml .bin for the warm helper, never as Whisper",
+      "\(String(describing: foundParakeetGGML))"
+    )
+    let legacyID = SpeechSelectionMigration.legacyWhisperModelID(for: parakeetGGMLBin)
+    let stale = SpeechSelectionMigration.resolve(selectedModelID: legacyID, discovery: scanRes)
+    check(
+      foundParakeetGGML.map { stale.action == .migrated(from: legacyID, to: $0.id) } == true
+        && stale.selectedModelID == foundParakeetGGML?.id && stale.warning != nil,
+      "migration moves a stale local-whisper selection to the Parakeet ggml model"
+    )
+    let unknownPath = SpeechModelFormatValidator.canonicalPath(headerOnlyWhisperBin)
+    let unknownID = SpeechSelectionMigration.legacyWhisperModelID(for: headerOnlyWhisperBin)
+    let unknown = scanRes.unsupportedCandidates.first {
+      SpeechModelFormatValidator.canonicalPath($0.url) == unknownPath
+    }
+    let cleared = SpeechSelectionMigration.resolve(selectedModelID: unknownID, discovery: scanRes)
+    check(
+      unknown?.legacyModelIDs.contains(unknownID) == true && cleared.didChange
+        && cleared.selectedModelID == nil && cleared.warning != nil,
+      "migration clears a stale selection of an unrecognized ggml .bin"
+    )
     let unrelatedMissing = SpeechSelectionMigration.resolve(
       selectedModelID: "local-whisper-unrelated00", discovery: scanRes
     )
@@ -734,10 +739,11 @@ struct WindwakeSpeechTests {
       defaults: staleSelectionDefaults, discovery: scanRes
     )
     check(
-      migratedStored.didChange && migratedStored.selectedModelID == nil
-        && staleSelectionDefaults.string(forKey: SpeechSelectionMigration.selectedModelKey) == nil
+      migratedStored.didChange && migratedStored.selectedModelID == foundParakeetGGML?.id
+        && staleSelectionDefaults.string(forKey: SpeechSelectionMigration.selectedModelKey)
+          == foundParakeetGGML?.id
         && FileManager.default.fileExists(atPath: parakeetGGMLBin.path(percentEncoded: false)),
-      "stored stale selection is cleared without deleting the model file"
+      "stored stale selection is migrated without touching the model file"
     )
 
     // 7. Authorized folder persistence (remove revokes permission without deleting files).

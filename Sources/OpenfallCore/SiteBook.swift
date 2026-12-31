@@ -51,6 +51,8 @@ public struct SiteBook: Sendable {
   private let entries: [Entry]
   private let vocabulary: [Word]
   private let recent = Recent()
+  /// The same number of history entries may refer to entirely different pages after refresh.
+  public let revision = UUID()
   public var count: Int { entries.count }
 
   /// The last answer. The bar and the task ask about the same request several times in a row.
