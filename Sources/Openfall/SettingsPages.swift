@@ -131,7 +131,7 @@ struct SettingsForm: View {
           : "Windwake starts soon after you pause. Turn this on if it cuts you off.",
         $bar.isPatient)
     } footer: {
-      Text("While the bar is listening, talk nearby that sounds like a request can start one. Stop remains available while you speak. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
+      Text("While the bar is listening, talk nearby that sounds like a request can start one. Stop remains available while you speak. Partial words are shown only as a draft. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
         .foregroundStyle(.secondary)
     }
     SpeechSettingsSection(service: model.speech)
