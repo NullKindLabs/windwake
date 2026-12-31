@@ -1,0 +1,117 @@
+name: Desktop
+
+# Windows and Linux tests and test packages for desktop/. A file of its own, so
+# the macOS build in ci.yml never waits for it and it only runs when it matters.
+on:
+  pull_request:
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  push:
+    branches: [main]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # A platform test that cannot reach its real window fails here instead of skipping.
+  WINDWAKE_REQUIRE_PLATFORM_TESTS: "1"
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  linux:
+    name: Linux tests and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: desktop/requirements*.txt
+
+      - name: Check scripts
+        run: |
+          for script in desktop/scripts/*.sh; do bash -n "$script"; done
+          python -m compileall -q desktop
+
+      - name: Install system packages
+        run: |
+          sudo rm -f /var/lib/man-db/auto-update
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            python3-gi gir1.2-gtk-4.0 gir1.2-atspi-2.0 gir1.2-secret-1 at-spi2-core \
+            xdg-desktop-portal dbus-x11 xvfb xauth \
+            libxtst6 libegl1 libgl1 libfontconfig1 libxcb-cursor0
+
+      - name: Install Python packages
+        run: python -m pip install --disable-pip-version-check -q -r desktop/requirements-dev.txt
+
+      - name: Test
+        env:
+          PYTHONPATH: /usr/lib/python3/dist-packages
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" desktop/scripts/test.sh
+
+      - name: Package
+        run: desktop/scripts/package-linux.sh
+
+      - name: Check the package
+        run: desktop/scripts/verify-linux-package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windwake-linux-x64-${{ github.event.pull_request.head.sha || github.sha }}
+          path: desktop/dist/linux/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows tests and package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: desktop/requirements*.txt
+
+      - name: Install Python packages
+        run: python -m pip install --disable-pip-version-check -q -r desktop/requirements-dev.txt -r desktop/requirements-windows.txt
+
+      - name: Test
+        env:
+          WINDWAKE_DISABLE_HOTKEY: "1"
+        run: python -m pytest desktop/tests -q
+
+      - name: Package and check
+        run: ./desktop/scripts/package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windwake-windows-x64-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            desktop/dist/windows/*.zip
+            desktop/dist/windows/*.exe
+            desktop/dist/windows/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
