@@ -67,7 +67,7 @@ private struct StripHost: View {
   }
 }
 
-private struct RailDrawerView: View {
+struct RailDrawerView: View {
   let bar: QuickBar
   let open: RailDrawer
   static let width: CGFloat = 312
@@ -83,6 +83,7 @@ private struct RailDrawerView: View {
         ComposeLine(bar: bar, isMain: true)
         if let kept = bar.kept, !kept.watches.isEmpty { WatchLines(kept: kept) }
         if let tasks = bar.background, !tasks.items.isEmpty { BackgroundLines(tasks: tasks) }
+        if let updater = bar.updater, let line = updater.quietLine { UpdateLine(updater: updater, text: line) }
       case .background:
         if let tasks = bar.background { BackgroundLines(tasks: tasks) }
         if bar.isPanelKey { ComposeLine(bar: bar, isMain: true) }
@@ -289,6 +290,36 @@ private struct WatchLines: View {
           Button("End") { kept.endWatch(watch.id) }
             .buttonStyle(PlainWord())
             .accessibilityLabel("Stop watching \(watch.app)")
+        }
+      }
+    }
+  }
+}
+
+/// A new version, in one line that waits until it is wanted.
+private struct UpdateLine: View {
+  let updater: Updater
+  let text: String
+  var body: some View {
+    let isOffer = if case .available = updater.phase { true } else { false }
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .firstTextBaseline, spacing: 12) {
+        Label(text, systemImage: "arrow.down.circle")
+          .font(Look.ours(11.5))
+          .foregroundStyle(Look.quiet)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+        if isOffer {
+          Button("Later") { updater.putAway() }.buttonStyle(PlainWord()).accessibilityLabel("Hide this new version here")
+          Button("Update") { updater.install() }.buttonStyle(PlainWord(color: Look.falls))
+        }
+      }
+      // What went wrong needs the whole width.
+      if updater.phase.mayStart, !isOffer {
+        HStack(spacing: 12) {
+          Spacer(minLength: 0)
+          Button("Release page") { updater.openReleasePage() }.buttonStyle(PlainWord())
+          Button("Try again") { updater.install() }.buttonStyle(PlainWord(color: Look.falls))
         }
       }
     }

@@ -121,7 +121,7 @@
         .write(to: folder.appendingPathComponent(name + ".png"))
     }
 
-    private static func draw(_ page: some View, _ size: CGSize?, _ folder: URL, _ name: String) async {
+    static func draw(_ page: some View, _ size: CGSize?, _ folder: URL, _ name: String, isBehind: Bool = false) async {
       let view = NSHostingView(rootView: page)
       let size = size ?? view.fittingSize
       view.sizingOptions = []
@@ -134,7 +134,7 @@
       window.contentView = view
       window.setContentSize(size)
       window.center()
-      window.orderFrontRegardless()
+      if isBehind { window.orderBack(nil) } else { window.orderFrontRegardless() }
       try? await Task.sleep(for: .milliseconds(500))
       await picture(window, folder, name)
       window.close()

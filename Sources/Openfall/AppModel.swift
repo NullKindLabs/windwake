@@ -41,6 +41,7 @@ enum KeyStore {
   let background = BackgroundTasks()
   let recorder = Recorder()
   let door = AgentDoor()
+  let updater = Updater()
   /// What the user means by "this".
   @ObservationIgnored let finger = Finger()
   let miniApps = MiniApps(folder: KeptRequests.defaultFile.deletingLastPathComponent().appending(path: "mini-apps"))
@@ -466,7 +467,35 @@ enum KeyStore {
     }
     startKept()
     startDoor()
+    startUpdater()
     bar.activate()
+  }
+
+  /// New versions. A restart takes away nothing that is still going on.
+  private func startUpdater() {
+    updater.holds = { [weak self] in
+      guard let self else { return [.task] }
+      var holds: Set<UpdateHold> = []
+      if agent.loop.state.isActive { holds.insert(agent.loop.isForeign ? .agent : .task) }
+      if bar.isTakingWords || bar.isStarting || !bar.text.isEmpty { holds.insert(.words) }
+      if !background.working.isEmpty || !miniApps.making.isEmpty { holds.insert(.background) }
+      if !kept.watches.isEmpty { holds.insert(.watch) }
+      if recorder.isOn { holds.insert(.lesson) }
+      if localModel.isInstalling || speech.installingModelID != nil { holds.insert(.download) }
+      return holds
+    }
+    updater.tell = { [weak self] in self?.bar.tell($0) }
+    updater.endHelpers = { [weak self] in
+      guard let self else { return }
+      // Coding agents come back by themselves, to the new version.
+      door.close()
+      localModel.release()
+      bar.close()
+      await speech.releaseWarmWorkers()
+    }
+    updater.goOn = { [weak self] in self?.door.begin() }
+    bar.updater = updater
+    updater.start()
   }
 
   /// Coding agents, when the user lets them in.

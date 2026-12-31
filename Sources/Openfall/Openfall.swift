@@ -13,6 +13,7 @@ import SwiftUI
       if WaitSmoke.isAsked { return WaitSmoke.run() }
       if WindowSmoke.isAsked { return WindowSmoke.run() }
       if HomeSmoke.isUnseen { return HomeSmoke.runUnseen() }
+      if UpdateSmoke.isAsked { return UpdateSmoke.run() }
     #endif
     Openfall.main()
   }
@@ -65,7 +66,12 @@ struct Openfall: App {
             model.start()
             guard !AppDelegate.didRunHomeTask else { return }
             AppDelegate.didRunHomeTask = true
-            NSApp.activate()
+            // After an update it comes back the way it was, and in front of nobody.
+            if let restart = Updater.restart {
+              if !restart.hadWindow { AppDelegate.hide() }
+            } else {
+              NSApp.activate()
+            }
             #if DEBUG
               await HomeSmoke.runIfAsked(model)
             #endif
@@ -136,6 +142,13 @@ private struct MenuBarContents: View {
   var body: some View {
     let phase = model.bar.phase
     Text("Windwake · \(phase.badgeText)")
+    if let line = model.updater.phase.line {
+      if model.updater.phase.mayStart {
+        Button("\(line) · Update…") { model.openSettings(page: .general) }
+      } else {
+        Text(line)
+      }
+    }
     Divider()
     Button("Request bar  ⌥Space") { AppDelegate.toggleBar?() }
     Button("Show Windwake") { AppDelegate.show() }

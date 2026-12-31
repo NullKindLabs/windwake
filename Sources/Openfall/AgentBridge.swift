@@ -58,7 +58,7 @@ enum AgentWay {
 
   /// Splits what arrives into lines.
   struct Lines {
-    private var rest = Data()
+    private(set) var rest = Data()
     /// The whole lines in it now; nil when somebody sends more than any line may have.
     mutating func take(_ new: Data) -> [Data]? {
       rest.append(new)
@@ -81,8 +81,21 @@ enum AgentBridge {
     let lock = NSLock()
     var client = ""
     var socket: Int32 = -1
-    /// Calls that wait for an answer of the app.
-    var waiting: Set<String> = []
+    /// Calls that wait for an answer of the app, as they came in.
+    var waiting: [(id: String, line: Data)] = []
+    /// Held while input is taken in, so that none is lost between two programs.
+    let input = NSLock()
+    var lines = AgentWay.Lines()
+
+    func waits(_ id: String) -> Bool { lock.withLock { waiting.contains { $0.id == id } } }
+    /// False when nobody waits for it any more.
+    func finish(_ id: String) -> Bool {
+      lock.withLock {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return false }
+        waiting.remove(at: index)
+        return true
+      }
+    }
     /// One line at a time goes out.
     let out = NSLock()
     /// A call goes to the app before the word that takes it back, or not at all.
@@ -91,37 +104,99 @@ enum AgentBridge {
 
   static func run() -> Never {
     signal(SIGPIPE, SIG_IGN)
+    _ = origin
     let state = State()
     // One call after another; a ping is answered meanwhile.
     let calls = DispatchQueue(label: "calls")
-    var lines = AgentWay.Lines()
+    var isOpen = true
+    if let left = takeOver() {
+      state.client = left.client
+      isOpen = state.input.withLock { hear(left.input, state, calls) }
+    }
     var buffer = [UInt8](repeating: 0, count: 65_536)
-    while true {
-      let count = Darwin.read(0, &buffer, buffer.count)
-      if count < 0, errno == EINTR { continue }
-      guard count > 0, let new = lines.take(Data(buffer.prefix(count))) else { break }
-      for line in new {
-        switch MCP.read(line) {
-        case .nothing: break
-        case .answer(let data): say(data, state)
-        case .hello(let client, let answer):
-          state.lock.withLock { state.client = client }
-          say(answer, state)
-        case .cancel(let id): cancel(id, state)
-        case .call(let id, let tool, let arguments):
-          state.lock.withLock { _ = state.waiting.insert(id) }
-          calls.async { pass(id, tool, arguments, state) }
-        }
+    while isOpen {
+      var input = pollfd(fd: 0, events: Int16(POLLIN), revents: 0)
+      if poll(&input, 1, -1) < 0, errno == EINTR { continue }
+      isOpen = state.input.withLock {
+        let count = Darwin.read(0, &buffer, buffer.count)
+        if count < 0, errno == EINTR { return true }
+        return count > 0 && hear(Data(buffer.prefix(count)), state, calls)
       }
     }
     // The agent is gone. What it asked for ends with the connection, but what is on its way out arrives.
     exit(0)
   }
 
+  /// False when it is nothing that can be answered.
+  private static func hear(_ data: Data, _ state: State, _ calls: DispatchQueue) -> Bool {
+    guard let new = state.lines.take(data) else { return false }
+    for line in new {
+      switch MCP.read(line) {
+      case .nothing: break
+      case .answer(let data): say(data, state)
+      case .hello(let client, let answer):
+        state.lock.withLock { state.client = client }
+        say(answer, state)
+      case .cancel(let id): cancel(id, state)
+      case .call(let id, let tool, let arguments):
+        state.lock.withLock { state.waiting.append((id, line)) }
+        calls.async { pass(id, tool, arguments, state) }
+      }
+    }
+    return true
+  }
+
+  // MARK: After an update
+
+  /// The file this program was started from.
+  private static let origin = (path: AgentWay.path(of: getpid()) ?? "", file: file(AgentWay.path(of: getpid()) ?? ""))
+  private static func file(_ path: String) -> UInt64? {
+    var info = stat()
+    return stat(path, &info) == 0 ? info.st_ino : nil
+  }
+  private struct Left: Codable {
+    let client: String
+    let input: Data
+  }
+
+  /// An update has put a new Windwake where this one was, which talks only to its own kind. So the new
+  /// program goes on in this very process: it keeps the coding agent and gets what is not answered yet.
+  private static func handOver(_ state: State) {
+    guard let new = file(origin.path), new != origin.file else { return }
+    state.input.lock()
+    defer { state.input.unlock() }
+    let left = state.lock.withLock {
+      Left(client: state.client, input: Data(state.waiting.map { $0.line + Data([10]) }.joined()) + state.lines.rest)
+    }
+    // In a file without a name, because every program can read arguments.
+    var name = Array((NSTemporaryDirectory() + "windwake.XXXXXX").utf8CString)
+    let store = mkstemp(&name)
+    guard store >= 0, let data = try? JSONEncoder().encode(left) else { return }
+    unlink(name)
+    guard AgentWay.send(data, to: store), lseek(store, 0, SEEK_SET) == 0 else { return _ = close(store) }
+    state.lock.withLock {
+      if state.socket >= 0 { close(state.socket) }
+      state.socket = -1
+    }
+    let words = [origin.path, "--mcp", "--go-on", String(store)]
+    var arguments: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
+    execv(origin.path, &arguments)
+    // It did not start. This one goes on as it is.
+    arguments.forEach { free($0) }
+    close(store)
+  }
+
+  private static func takeOver() -> Left? {
+    let words = CommandLine.arguments
+    guard words.count == 4, words[2] == "--go-on", let store = Int32(words[3]) else { return nil }
+    let data = FileHandle(fileDescriptor: store, closeOnDealloc: true).readDataToEndOfFile()
+    return try? JSONDecoder().decode(Left.self, from: data)
+  }
+
   private static func say(_ data: Data, _ state: State) { state.out.withLock { _ = AgentWay.send(data, to: 1) } }
 
   private static func cancel(_ id: String, _ state: State) {
-    let socket = state.lock.withLock { state.waiting.remove(id) == nil ? -1 : state.socket }
+    let socket = state.finish(id) ? state.lock.withLock { state.socket } : -1
     if socket >= 0 { state.wire.withLock { _ = AgentWay.send(line(["cancel": id]), to: socket) } }
   }
   private static func line(_ value: [String: Any]) -> Data {
@@ -129,8 +204,9 @@ enum AgentBridge {
   }
 
   private static func pass(_ id: String, _ tool: String, _ arguments: String, _ state: State) {
-    let (isWanted, client) = state.lock.withLock { (state.waiting.contains(id), state.client) }
-    guard isWanted else { return }
+    guard state.waits(id) else { return }
+    handOver(state)
+    let client = state.lock.withLock { state.client }
     let request = line(["id": id, "tool": tool, "arguments": arguments, "client": client])
     var text = "Windwake is not there. Ask the user to open it.", isError = true
     for _ in 0..<2 {
@@ -148,7 +224,7 @@ enum AgentBridge {
       guard socket >= 0 else { break }
       // Taken back while the app was starting.
       let isSent = state.wire.withLock {
-        state.lock.withLock({ state.waiting.contains(id) }) ? AgentWay.send(request, to: socket) : nil
+        state.waits(id) ? AgentWay.send(request, to: socket) : nil
       }
       guard let isSent else { return }
       if isSent, let answer = answer(on: socket) {
@@ -166,7 +242,7 @@ enum AgentBridge {
       }
     }
     // Whoever gave up on a call wants no answer to it.
-    guard state.lock.withLock({ state.waiting.remove(id) != nil }) else { return }
+    guard state.finish(id) else { return }
     say(MCP.reply(id, text, isError: isError), state)
   }
 

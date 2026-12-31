@@ -791,13 +791,24 @@ import SwiftUI
 
   @ObservationIgnored weak var background: BackgroundTasks?
   @ObservationIgnored weak var recorder: Recorder?
+  @ObservationIgnored weak var updater: Updater?
   /// The name of something the user has shown.
   @ObservationIgnored var isTaught: (String) -> Bool = { _ in false }
   private var isWatching: Bool { recorder?.isOn == true }
   @ObservationIgnored var openMiniApp: (String) -> Bool = { _ in false }
 
-  /// What needs neither the task nor the Mac: something for the background, or a mini app.
+  private func updateOrder(_ words: String) -> UpdateOrder? {
+    UpdateOrder(words, hasOffer: updater?.phase.offer != nil)
+  }
+  /// Is done at once and without a model, so nothing needs to think ahead or ask what was heard.
+  private func isPlainOrder(_ words: String) -> Bool { updateOrder(words) != nil || screenOrder(for: words) != nil }
+
+  /// What needs neither the task nor the Mac: a new version, something for the background, or a mini app.
   private func runsBeside(_ request: String) -> Bool {
+    if !isTaskActive, let updater, let order = updateOrder(request) {
+      message = updater.order(order)
+      return true
+    }
     if !isTaskActive, openMiniApp(request) { return true }
     guard let background, let goal = BackgroundTasks.goal(in: request) else { return false }
     do {
@@ -2307,7 +2318,7 @@ import SwiftUI
     if canStartEarly {
       let isKnownRoute = BarRoute.route(
         words, installedApps: Array(Desktop.apps.keys), sites: sites()) != .agent
-        || screenOrder(for: words) != nil
+        || isPlainOrder(words)
       shouldStartEarly = !isKnownRoute
         && decideUtterance(
           words, utteranceID: id, isKnownCommand: false, checkGrammarOnFirst: true) == .accept
@@ -2354,7 +2365,7 @@ import SwiftUI
       // What the bar opens by itself is faster than any model, and comes first.
       SpokenSteps.remaining(steps.items, done: turn.steps.map(\.step) + turn.retractedSteps).isEmpty,
       BarRoute.route(words, installedApps: Array(Desktop.apps.keys), sites: sites()) == .agent,
-      screenOrder(for: words) == nil,
+      !isPlainOrder(words),
       decideUtterance(words, utteranceID: id, isKnownCommand: false, checkGrammarOnFirst: true) == .accept
     else { return }
     turn.isClear = false
@@ -2621,7 +2632,7 @@ import SwiftUI
   /// undone and waits for the last word before it types, sends or answers anything.
   private func startEarlyIfClear(heard: String?) {
     guard !waitsForFinalWords, early == nil, startEarlyAgent != nil, let heard, savedRequest(heard) == nil,
-      BackgroundTasks.goal(in: heard) == nil, let latest = utteranceClauses.last,
+      BackgroundTasks.goal(in: heard) == nil, updateOrder(heard) == nil, let latest = utteranceClauses.last,
       !isTaskActive, !isPatient, acceptsVoiceSafeClauses, text.isEmpty, voiceDraftText == nil,
       !hasPendingVoiceTurnOrSpelling, pendingBusyInstructions.isEmpty,
       utteranceClauses.allSatisfy(Self.isCompleteExplicitlySafeClause),
@@ -3836,7 +3847,7 @@ import SwiftUI
       message = reason
       mic.forget()
     case .preview, .draft:
-      if screenOrder(for: words) == nil && Self.requiresVoiceReview(words) {
+      if !isPlainOrder(words) && Self.requiresVoiceReview(words) {
         // Risky/uncertain final speech is reviewed with "Do it" / "Cancel" and never auto-started.
         holdForReview(words, note: "Check what I heard before running.")
         return
@@ -3882,7 +3893,7 @@ import SwiftUI
       message = state == .unfinished ? "Go on, I’m listening…" : ""
       if state != .unfinished {
         let routeMs = Self.durationMilliseconds(
-          screenOrder(for: words) != nil
+          isPlainOrder(words)
             ? (isPatient ? .milliseconds(1300) : .zero)
             : EarlyRequest.delay(of: route(words), for: words, isPatient: isPatient))
         let delayMs = VoiceDispatchTiming.startDelayMs(
