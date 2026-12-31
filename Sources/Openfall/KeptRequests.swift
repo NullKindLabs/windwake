@@ -230,7 +230,7 @@ import UserNotifications
     return false
   }
 
-  private static var secondsWithoutInput: Double {
+  static var secondsWithoutInput: Double {
     [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .mouseMoved, .scrollWheel, .leftMouseDragged]
       .map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
   }

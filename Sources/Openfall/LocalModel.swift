@@ -126,7 +126,8 @@ import SwiftUI
     return LocalFirstBrain(cloud: cloud, local: server)
   }
 
-  private func release() {
+  /// Ends the program that has the model in memory. The next request starts it again.
+  func release() {
     guard let server else { return }
     self.server = nil
     Task { await server.stop() }
@@ -158,6 +159,7 @@ import SwiftUI
   }
 
   func cancelInstall() { download?.cancel() }
+  var isInstalling: Bool { phase != .missing && phase != .ready }
 
   func remove() {
     release()

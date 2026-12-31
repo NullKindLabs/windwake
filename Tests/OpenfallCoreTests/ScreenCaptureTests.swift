@@ -82,7 +82,6 @@ struct ScreenCaptureTests {
     var allowConfirmUpload = true
     private(set) var calls = 0
     private(set) var confirmCalls = 0
-    private(set) var declinedTaskIDs: [UUID] = []
     private(set) var endCalls: [(taskID: UUID, reason: String)] = []
 
     init(outcome: VisualHookOutcome) {
@@ -114,10 +113,6 @@ struct ScreenCaptureTests {
     ) -> Bool {
       confirmCalls += 1
       return allowConfirmUpload
-    }
-
-    func visualConsentDeclined(taskID: UUID) {
-      declinedTaskIDs.append(taskID)
     }
 
     func endTask(taskID: UUID, reason: String) async {
@@ -740,7 +735,7 @@ struct ScreenCaptureTests {
       lines: [.control(ScreenControl(id: 1, kind: .button, label: "Refresh"))]
     )
 
-    // 1. Undecided/askUser never blocks the task; it continues AX-only with a quiet note.
+    // 1. Switched off: no picture, no question, no note. The task goes on with the app's words.
     let declineWorld = FixtureWorld(screen)
     let declineBrain = RecordingVisualBrain(
       selection: model,
@@ -749,10 +744,7 @@ struct ScreenCaptureTests {
         #"{"do":"answer","text":"Continued AX-only."}"#,
       ]
     )
-    let declineHook = FakeCaptureHook(outcomes: [
-      .askUser("Allow sending preview?"),
-      .askUser("Should not re-prompt"),
-    ])
+    let declineHook = FakeCaptureHook(outcome: .none)
     let declineLoop = AgentLoop(world: declineWorld)
     declineLoop.captureHook = declineHook
     declineLoop.start(goal: "Summarize the chart", granted: ["Brave Browser"], brain: declineBrain)
@@ -810,29 +802,6 @@ struct ScreenCaptureTests {
     expect(await revokedBrain.visualCalls == 0)
     expect(await revokedBrain.textCalls == 1)
 
-    // 4. Legacy .askUser from hook cannot bypass consent via plain text "approved" and does not re-prompt.
-    let legacyWorld = FixtureWorld(screen)
-    let legacyBrain = RecordingVisualBrain(
-      selection: model,
-      replies: [#"{"do":"wait"}"#, #"{"do":"answer","text":"Done AX-only."}"#]
-    )
-    let legacyHook = FakeCaptureHook(outcomes: [
-      .askUser("Approve sending preview?"),
-      .askUser("Should not re-prompt"),
-    ])
-    let legacyLoop = AgentLoop(world: legacyWorld)
-    legacyLoop.captureHook = legacyHook
-    legacyLoop.start(goal: "Read chart", granted: ["Brave Browser"], brain: legacyBrain)
-    for _ in 0..<200 {
-      if !legacyLoop.state.isActive { break }
-      try await Task.sleep(for: .milliseconds(10))
-    }
-    expect(legacyLoop.state == .finished("Done AX-only."))
-    expect(await legacyBrain.visualCalls == 0)
-    expect(await legacyBrain.textCalls == 2)
-    for prompt in await legacyBrain.prompts {
-      expect(!prompt.contains("User's answer"))
-    }
   }
 
   func capturePolicyModesGateLiveAndLocalReplaySafely() throws {

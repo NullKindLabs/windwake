@@ -32,7 +32,7 @@ public enum ObservationMode: String, CaseIterable, Codable, Identifiable, Sendab
     case .accessibility:
       "Reads window controls and text only. No Screen Recording prompt or pixel capture."
     case .screenshot:
-      "Takes on-demand still captures of your selected target. No live stream or video recording. Uploads only with explicit consent to a vision model."
+      "Takes on-demand still captures of your selected target. No live stream or video recording. Sent only while the switch below is on."
     case .live:
       "Continuous task-scoped ScreenCaptureKit stream with local change detection and bounded fresh sampling. Never falls back to still capture; uses Accessibility while warming or unavailable. Audio is always off."
     case .adaptive:
@@ -828,7 +828,6 @@ public enum ObservationPlan: Equatable, Sendable {
   case accessibilityOnly(reason: String)
   case captureAndAttach(source: CaptureFrameSource, reason: String)
   case captureLocalOnly(source: CaptureFrameSource, reason: String)
-  case askUser(question: String, fallbackToAX: Bool)
   case pauseSensitive(reason: String)
 }
 
@@ -1174,7 +1173,7 @@ public enum VisualAdaptationPolicy {
     guard hasRemoteConsent else {
       return .captureLocalOnly(
         source: preferredSource,
-        reason: "Remote visual consent is required before sending any captured frame."
+        reason: "Sending pictures of the screen is switched off for this AI provider."
       )
     }
 

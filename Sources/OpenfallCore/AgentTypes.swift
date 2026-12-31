@@ -893,7 +893,7 @@ public enum AgentSessionPhase: Equatable, Sendable {
   case acting
   case paused(reason: String, waitingForUser: Bool)
   case confirming(id: UUID, step: String, reason: String)
-  case asking(id: UUID, text: String, isVisualConsent: Bool)
+  case asking(id: UUID, text: String)
   case finished(String)
   case stopped(String)
 

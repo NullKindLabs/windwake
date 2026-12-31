@@ -230,6 +230,48 @@ else
 	echo "warning: no local AI in this build; run scripts/fetch-local-ai.sh first to include it" >&2
 fi
 
+# Sparkle, and the small library around it, put an update in place (scripts/fetch-sparkle.sh). The app
+# is not linked to them: it loads them only once the user starts an update. A build looks for updates only
+# with WINDWAKE_UPDATE_PUBLIC_KEY, the public half of the key that releases are signed with.
+update_key="${WINDWAKE_UPDATE_PUBLIC_KEY:-}"
+if [[ -n "$update_key" ]] && ! python3 -c 'import base64, sys; sys.exit(len(base64.b64decode(sys.argv[1], validate=True)) != 32)' "$update_key" 2>/dev/null; then
+	echo "error: WINDWAKE_UPDATE_PUBLIC_KEY must be 32 bytes in base64" >&2
+	exit 1
+fi
+sparkle_src="${WINDWAKE_SPARKLE_DIR:-$build_dir/sparkle}"
+if [[ -d "$sparkle_src/Sparkle.framework" ]]; then
+	"$root/scripts/fetch-sparkle.sh" --verify "$sparkle_src"
+	frameworks="$staged_app/Contents/Frameworks"
+	sparkle="$frameworks/Sparkle.framework"
+	mkdir -p "$frameworks"
+	ditto "$sparkle_src/Sparkle.framework" "$sparkle"
+	# For sandboxed apps, for building against it, and for windows that Windwake never shows.
+	for unused in Headers PrivateHeaders Modules XPCServices; do
+		rm -rf "$sparkle/$unused" "$sparkle/Versions/B/$unused"
+	done
+	for code in Sparkle Autoupdate Updater.app/Contents/MacOS/Updater; do
+		/usr/bin/lipo "$sparkle/Versions/B/$code" -thin arm64 -output "$sparkle/Versions/B/$code"
+	done
+	find "$sparkle/Versions/B" -name '*.lproj' ! -name Base.lproj ! -name en.lproj -prune -exec rm -rf {} +
+	cp "$sparkle_src/LICENSE" "$sparkle/Versions/B/Resources/LICENSE"
+	swiftc -swift-version 6 -Osize -target arm64-apple-macosx26.0 -parse-as-library -module-name WindwakeInstaller \
+		-emit-library -F "$sparkle_src" -framework Sparkle -Xlinker -rpath -Xlinker @loader_path \
+		-Xlinker -install_name -Xlinker @rpath/libWindwakeInstaller.dylib -Xlinker -dead_strip -Xlinker -x \
+		-o "$frameworks/libWindwakeInstaller.dylib" \
+		"$root/Sources/Openfall/UpdateInstalling.swift" "$root/Sources/WindwakeInstaller/Installer.swift"
+	# From the inside out. All of it, and the app, by the same identity and without the hardened runtime,
+	# which would refuse a library when neither it nor the app has an Apple team.
+	for code in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle" "$frameworks/libWindwakeInstaller.dylib"; do
+		codesign --force --sign "$identity" "$code"
+		codesign --verify --strict "$code"
+	done
+elif [[ -n "${WINDWAKE_SPARKLE_DIR:-}" || -n "$update_key" ]]; then
+	echo "error: no Sparkle in $sparkle_src; run scripts/fetch-sparkle.sh" >&2
+	exit 1
+else
+	echo "warning: this build cannot install updates; run scripts/fetch-sparkle.sh first to include that" >&2
+fi
+
 cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -263,7 +305,7 @@ cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Windwake listens to your spoken requests. Audio is transcribed on this Mac and is not sent to the cloud. Text from requests and read windows may be sent to your chosen AI provider.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>When you explicitly switch from Accessibility-only to Screenshot, Live, or Adaptive mode, Windwake uses Screen Recording to capture your selected window, app, or display with exclusions. Audio is never recorded, optional replay video stays local on this Mac, and still frames are sent to your vision-capable AI provider only with explicit consent.</string>
+	<string>When you explicitly switch from Accessibility-only to Screenshot, Live, or Adaptive mode, Windwake uses Screen Recording to capture your selected window, app, or display with exclusions. Audio is never recorded, optional replay video stays local on this Mac, and still frames are sent to your vision-capable AI provider only while its switch in Settings is on.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Windwake adds reminders you ask for to your default Reminders list and reads them back to confirm the title and due date. Nothing is sent anywhere else.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
@@ -272,11 +314,33 @@ cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 	<string>Windwake creates notes you ask for in Apple Notes and reads them back to confirm the title and text. Notes stays in the background.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<integer>0</integer>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
 </dict>
 </plist>
 PLIST
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$staged_app/Contents/Info.plist"
+# An update goes in place only over a lower number here. Sparkle reads 1.2.0beta.1, but not 1.2.0-beta.1,
+# as something before 1.2.0.
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version/-/}" "$staged_app/Contents/Info.plist"
+if [[ -n "$update_key" ]]; then
+	/usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $update_key" "$staged_app/Contents/Info.plist"
+fi
 plutil -lint "$staged_app/Contents/Info.plist" >/dev/null
 
 codesign --force --sign "$identity" --identifier app.openfall.desktop "$staged_app"

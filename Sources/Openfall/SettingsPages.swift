@@ -110,6 +110,7 @@ struct SettingsForm: View {
         Text("Preview and approve single steps, and save them as workflows.")
       }
     }
+    UpdateSection(updater: model.updater)
   }
 
   @ViewBuilder private var voice: some View {

@@ -138,6 +138,7 @@ if wants("ProviderTests") { try await ProviderTests().all() }
 if wants("ChatGPTTests") { try await ChatGPTTests().all() }
 if wants("PrivacyTests") { try await PrivacyTests().all() }
 if wants("ScreenCaptureTests") { try await ScreenCaptureTests().all() }
+if wants("UpdateTests") { try UpdateTests().all() }
 if wants("VisualConsentSessionTests") { try VisualConsentSessionTests().all() }
 if wants("VisualSpeedAndTimingTests") { try await VisualSpeedAndTimingTests().all() }
 if wants("ChainLoopTests") { try await ChainLoopTests().all() }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import OpenfallCore
 #if canImport(FoundationNetworking)
@@ -6,7 +7,7 @@ import OpenfallCore
 
 /// Offline behavioural tests for Part A: shared speed/retry fields on visual requests,
 /// `.once` non-resend with text-only fallback, live revoke guards during credential refresh and
-/// before retries, per-person hashed identity & `VisualPermissionState`, SSE first-text hook,
+/// before retries, one screen switch per provider, SSE first-text hook,
 /// and per-request typed endings (`answered`, `stale`, `failed`, `interrupted`).
 struct VisualSpeedAndTimingTests {
   private actor ScriptedResponsesTransport: HTTPTransport {
@@ -386,144 +387,99 @@ struct VisualSpeedAndTimingTests {
     expect(!requestContainsImage(reqs2[1]))
   }
 
-  func personIdentityDistinguishesTeamMembersAndFailsSafeWhenMissing() {
-    // Same person across sign-ins with different client IDs -> same hash.
-    let sameA = VisualPersonIdentity.hash(
-      provider: .chatGPT,
-      accountID: "https://auth.openai.com|client-old|sub-1",
-      chatGPTAccountID: "team-ws-1",
-      email: "Jordan@Example.COM",
-      issuer: "https://auth.openai.com",
-      subject: "sub-1"
-    )
-    let sameB = VisualPersonIdentity.hash(
-      provider: .chatGPT,
-      accountID: "https://auth.openai.com|client-new|sub-1",
-      chatGPTAccountID: "team-ws-1",
-      email: "jordan@example.com",
-      issuer: "https://auth.openai.com",
-      subject: "sub-1"
-    )
-    expect(sameA != nil && sameA == sameB)
-    expect(!(sameA?.contains("team-ws-1") ?? true))
-    expect(!(sameA?.contains("jordan@example.com") ?? true))
-
-    // Two people in the SAME team workspace -> DIFFERENT hashes!
-    let member1 = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "a", chatGPTAccountID: "team-ws-1", email: "member1@example.com")
-    let member2 = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "b", chatGPTAccountID: "team-ws-1", email: "member2@example.com")
-    expect(member1 != nil && member2 != nil && member1 != member2)
-
-    // Without email: falls back to account ID + issuer + subject (still distinguishes team members).
-    let noMail1 = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "a", chatGPTAccountID: "team-ws-1", email: nil,
-      issuer: "https://auth.openai.com/", subject: "sub-one")
-    let noMail2 = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "b", chatGPTAccountID: "team-ws-1", email: nil,
-      issuer: "https://auth.openai.com", subject: "sub-two")
-    expect(noMail1 != nil && noMail2 != nil && noMail1 != noMail2)
-
-    // Without account ID: issuer + subject only (`issuer + email` is dropped).
-    let noAcctMail = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "a", chatGPTAccountID: nil, email: "alex@example.com",
-      issuer: "https://auth.openai.com", subject: nil)
-    expect(noAcctMail == nil)
-    let issSub1 = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "a", chatGPTAccountID: nil, email: nil,
-      issuer: "https://auth.openai.com/", subject: "sub-solo")
-    let issSub2 = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "b", chatGPTAccountID: nil, email: nil,
-      issuer: "https://auth.openai.com", subject: "sub-solo")
-    expect(issSub1 != nil && issSub1 == issSub2)
-
-    // Missing required identity parts -> nil (reads as undecided!).
-    expect(VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "fallback-only", chatGPTAccountID: "team-ws-1",
-      email: nil, issuer: nil, subject: nil) == nil)
-    expect(VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: "fallback-only", chatGPTAccountID: nil,
-      email: "solo@example.com", issuer: nil, subject: nil) == nil)
-
-    // Non-ChatGPT providers stay distinct by provider.
-    let go = ProviderAccountRef.openCodeDefault(provider: .go).visualPersonHash()
-    let console = ProviderAccountRef.openCodeDefault(provider: .console).visualPersonHash()
-    expect(go != nil && console != nil && go != console)
+  /// Runs `body` with defaults of its own, never the app's.
+  private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
+    let suite = "windwake.tests.screen-switch.\(UUID().uuidString)"
+    let defaults = try require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    try body(defaults)
   }
 
-  func permissionStateHandlesMigrationRevokeOffersAndNoCapture() {
-    let selA = chatGPTSelection(modelID: "m-1", accountID: "https://auth.openai.com|c-1|sub-a")
-    let hashA = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: selA.account.accountID,
-      chatGPTAccountID: "ws-1", email: "alice@example.com",
-      issuer: "https://auth.openai.com", subject: "sub-a"
-    )!
-    let selB = chatGPTSelection(modelID: "m-1", accountID: "https://auth.openai.com|c-2|sub-b")
-    let hashB = VisualPersonIdentity.hash(
-      provider: .chatGPT, accountID: selB.account.accountID,
-      chatGPTAccountID: "ws-1", email: "bob@example.com",
-      issuer: "https://auth.openai.com", subject: "sub-b"
-    )!
+  private static let answersKey = "windwake.capture.visualPermissionByPerson.v1"
+  private static let sharedKey = "windwake.capture.alwaysSharesWith.v1"
 
-    // Legacy migration applies only when signed-in account matches, never to another person.
-    var migrated = VisualPermissionState()
-    expect(!migrated.migrateLegacy(
-      legacyProfileKey: selA.account.profileKey, activeAccount: selB.account, activePersonHash: hashB))
-    expect(migrated.choice(for: hashB) == .undecided)
-    expect(migrated.migrateLegacy(
-      legacyProfileKey: selA.account.profileKey, activeAccount: selA.account, activePersonHash: hashA))
-    expect(migrated.choice(for: hashA) == .yes)
-    expect(migrated.choice(for: hashB) == .undecided)
+  private static func hash(_ raw: String) -> String {
+    SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
 
-    // Missing person hash reads as undecided even after another person chose yes.
-    expect(migrated.choice(for: nil) == .undecided)
-
-    // Revoke resets to undecided (never writes lasting `.no`).
-    migrated.revokeToUndecided(for: hashA)
-    expect(migrated.choice(for: hashA) == .undecided)
-
-    // Undecided never captures and opens ONE offer; dismissed offer stays away for this run.
-    let d1 = migrated.evaluateCapture(
-      selection: selA, personHash: hashA, hasExplicitGrant: false, localReplayOn: false)
-    guard case .skipCapture(let offer) = d1, let offer else {
-      fatalError("Expected skipCapture with offer for undecided")
+  /// What earlier versions stored: a hash of whoever was signed in, and "yes" or "no".
+  private func carried(_ answers: [String: String], shared: String? = nil) throws -> ScreenPictureSwitches {
+    var result = ScreenPictureSwitches()
+    try withDefaults { defaults in
+      defaults.set(answers, forKey: Self.answersKey)
+      if let shared { defaults.set(shared, forKey: Self.sharedKey) }
+      result = ScreenPictureSwitches.load(from: defaults)
+      expect(defaults.object(forKey: Self.answersKey) == nil && defaults.object(forKey: Self.sharedKey) == nil)
+      // The next start reads the same, now without the old keys.
+      expect(ScreenPictureSwitches.load(from: defaults) == result)
     }
-    expect(offer.account == selA.account)
-    // Local replay keeps running without enabling capture for upload.
-    expect(migrated.evaluateCapture(
-      selection: selA, personHash: hashA, hasExplicitGrant: false, localReplayOn: true) == .localReplayOnly)
+    return result
+  }
 
-    // Account switch while offer is open refuses to apply the old offer to the new account.
-    expect(!migrated.answerOffer(true, currentAccount: selB.account, currentPersonHash: hashB))
-    expect(migrated.choice(for: hashA) == .undecided)
-    expect(migrated.choice(for: hashB) == .undecided)
-    expect(migrated.pendingOffer == nil)
+  func earlierAnswersBecomeOneSwitchPerProvider() throws {
+    // One person, four sign-ins, four hashes: the reason the app asked again and again.
+    let raws = [
+      "chatgpt:acct-email:ws|a@example.com", "chatgpt:acct-oidc:ws|iss|sub",
+      "chatgpt:iss-sub:iss|sub", "chatgpt:iss-sub:iss|other",
+    ]
+    var answers: [String: String] = [:]
+    for raw in raws { answers[Self.hash(raw)] = "yes" }
+    let fourTimesYes = try carried(answers)
+    expect(fourTimesYes.isOn(.chatGPT))
+    expect(!fourTimesYes.isOn(.go) && !fourTimesYes.isOn(.console))
 
-    // Dismissing an offer suppresses it for this run without changing `.undecided`.
-    _ = migrated.evaluateCapture(
-      selection: selA, personHash: hashA, hasExplicitGrant: false, localReplayOn: false)
-    migrated.dismissOffer()
-    expect(migrated.pendingOffer == nil)
-    expect(migrated.choice(for: hashA) == .undecided)
-    let afterDismiss = migrated.evaluateCapture(
-      selection: selA, personHash: hashA, hasExplicitGrant: false, localReplayOn: false)
-    expect(afterDismiss == .skipCapture(offer: nil))
+    // A single "no" wins, whatever the order of the dictionary.
+    answers[Self.hash(raws[2])] = "no"
+    let oneNo = try carried(answers)
+    expect(!oneNo.isOn(.chatGPT))
 
-    // Explicit `.no` never captures and never offers, even when an explicit grant exists.
-    migrated.set(.no, for: hashB)
-    expect(migrated.evaluateCapture(
-      selection: selB, personHash: hashB, hasExplicitGrant: false, localReplayOn: false) == .skipCapture(offer: nil))
-    expect(migrated.evaluateCapture(
-      selection: selB, personHash: hashB, hasExplicitGrant: true, localReplayOn: false) == .skipCapture(offer: nil))
-    expect(migrated.evaluateCapture(
-      selection: selB, personHash: hashB, hasExplicitGrant: true, localReplayOn: true) == .localReplayOnly)
+    // The hashes of OpenCode's two plans are known, so their answers go to their own switch.
+    let go = Self.hash("\(Provider.go.rawValue):default")
+    let console = Self.hash("\(Provider.console.rawValue):default")
+    let mixed = try carried([go: "yes", console: "no", Self.hash(raws[0]): "yes"])
+    expect(mixed.isOn(.go) && !mixed.isOn(.console) && mixed.isOn(.chatGPT))
+    let onlyGo = try carried([go: "yes"])
+    expect(onlyGo.isOn(.go) && !onlyGo.isOn(.chatGPT))
 
-    // Key reset clears identity-less provider choices back to `.undecided`.
-    let goHash = ProviderAccountRef.openCodeDefault(provider: .go).visualPersonHash()!
-    migrated.set(.yes, for: goHash)
-    expect(migrated.choice(for: goHash) == .yes)
-    migrated.reset(personHashes: [goHash])
-    expect(migrated.choice(for: goHash) == .undecided)
+    // The still older single account counts as a yes, but not against a "no".
+    let account = ProviderAccountRef(provider: .chatGPT, accountID: "iss|client|sub")
+    let shared = try carried([:], shared: account.profileKey)
+    expect(shared.isOn(.chatGPT) && !shared.isOn(.go))
+    let sharedGo = try carried([:], shared: ProviderAccountRef.openCodeDefault(provider: .go).profileKey)
+    expect(sharedGo.isOn(.go) && !sharedGo.isOn(.chatGPT))
+    let sharedAndNo = try carried([Self.hash(raws[0]): "no"], shared: account.profileKey)
+    expect(!sharedAndNo.isOn(.chatGPT))
+  }
+
+  func switchIsOffUntilSetAndOutlivesRestartsAndOldAnswers() throws {
+    try withDefaults { defaults in
+      var switches = ScreenPictureSwitches.load(from: defaults)
+      for provider in Provider.allCases { expect(!switches.isOn(provider)) }
+      expect(!switches.isOn(nil))
+      // Reading stores nothing: never decided stays never decided.
+      expect(switches.stored.isEmpty)
+
+      switches.set(true, for: .chatGPT)
+      switches.save(to: defaults)
+      switches = ScreenPictureSwitches.load(from: defaults)
+      expect(switches.isOn(.chatGPT) && !switches.isOn(.go))
+
+      // Old answers that turn up later (an older version was started again) change no switch.
+      defaults.set([Self.hash("chatgpt:iss-sub:iss|sub"): "no"], forKey: Self.answersKey)
+      switches = ScreenPictureSwitches.load(from: defaults)
+      expect(switches.isOn(.chatGPT))
+      switches.set(false, for: .chatGPT)
+      switches.save(to: defaults)
+      expect(!ScreenPictureSwitches.load(from: defaults).isOn(.chatGPT))
+    }
+
+    // One short line where the mode is chosen, and only when the two do not fit together.
+    for mode in ObservationMode.allCases {
+      let whenOff = ScreenPictureSwitches.hint(isOn: false, mode: mode)
+      let whenOn = ScreenPictureSwitches.hint(isOn: true, mode: mode)
+      expect((whenOff != nil) == mode.usesScreenCapture)
+      expect((whenOn != nil) == !mode.usesScreenCapture)
+    }
   }
 
   @MainActor
@@ -744,8 +700,8 @@ struct VisualSpeedAndTimingTests {
     print("[VisualSpeedAndTimingTests] visualRequestRetriesOnSpeedFieldRefusalAndSharesCache"); try await visualRequestRetriesOnSpeedFieldRefusalAndSharesCache()
     print("[VisualSpeedAndTimingTests] onceVisualFrameIsNeverResentAfter400AndContinuesTextOnly"); try await onceVisualFrameIsNeverResentAfter400AndContinuesTextOnly()
     print("[VisualSpeedAndTimingTests] revokeDuringCredentialRefreshAndBeforeRetryFallsBackToTextOnly"); try await revokeDuringCredentialRefreshAndBeforeRetryFallsBackToTextOnly()
-    print("[VisualSpeedAndTimingTests] personIdentityDistinguishesTeamMembersAndFailsSafeWhenMissing"); personIdentityDistinguishesTeamMembersAndFailsSafeWhenMissing()
-    print("[VisualSpeedAndTimingTests] permissionStateHandlesMigrationRevokeOffersAndNoCapture"); permissionStateHandlesMigrationRevokeOffersAndNoCapture()
+    print("[VisualSpeedAndTimingTests] earlierAnswersBecomeOneSwitchPerProvider"); try earlierAnswersBecomeOneSwitchPerProvider()
+    print("[VisualSpeedAndTimingTests] switchIsOffUntilSetAndOutlivesRestartsAndOldAnswers"); try switchIsOffUntilSetAndOutlivesRestartsAndOldAnswers()
     print("[VisualSpeedAndTimingTests] requestReasonsEndingsAndFirstTextHookWork"); try await requestReasonsEndingsAndFirstTextHookWork()
     print("[VisualSpeedAndTimingTests] imageRejectionRetriesTextOnlyOnBothTransportsAndRemembers"); try await imageRejectionRetriesTextOnlyOnBothTransportsAndRemembers()
     print("[VisualSpeedAndTimingTests] stopWritesInterruptedRecordAndHadPictureTracksTransport"); try await stopWritesInterruptedRecordAndHadPictureTracksTransport()

@@ -1033,490 +1033,6 @@ struct VisualConsentSessionTests {
     ) {} else { fatalError("Expected provider model rejection") }
   }
 
-  func promptTrackerDeduplicatesScopeAndHonorsDeclinesAndLive() {
-    let store = VisualConsentStore()
-    let tracker = VisualConsentPromptTracker()
-    let selection = visionSelection()
-    let screenshot = CapturePolicy(mode: .screenshot)
-    let sessionID = UUID()
-    let taskID = UUID()
-
-    func evaluate(
-      _ tracker: VisualConsentPromptTracker,
-      _ store: VisualConsentStore,
-      model: ModelSelection? = nil,
-      policy: CapturePolicy = screenshot,
-      session: UUID? = nil,
-      task: UUID? = nil,
-      appName: String = "Brave Browser",
-      bundleID: String? = "com.brave.Browser",
-      scopeKey: String = "window:101:com.brave.browser",
-      source: CaptureFrameSource = .still,
-      isSensitive: Bool = false,
-      targetApproved: Bool = true,
-      allowedApps: Set<String> = ["Brave Browser", "Notes"],
-      candidates: [VisualApprovedApp] = [],
-      explicit: Bool = false
-    ) -> VisualConsentPreparationDecision {
-      tracker.evaluate(
-        selection: model ?? selection,
-        policy: policy,
-        consentStore: store,
-        sessionID: session,
-        taskID: task,
-        appName: appName,
-        bundleID: bundleID,
-        windowID: 101,
-        frameScopeKey: scopeKey,
-        source: source,
-        isSensitiveContext: isSensitive,
-        targetApproved: targetApproved,
-        allowedTargetApps: allowedApps,
-        candidateSessionApps: candidates,
-        pendingFrame: nil,
-        isExplicitUserAction: explicit
-      )
-    }
-
-    // First request prompts once, identical scope dedupes, including window title/ID updates.
-    guard case .promptRequired(let firstID, let prompt, let suggested, let liveFlag) = tracker.evaluate(
-      selection: selection,
-      policy: screenshot,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser"],
-      candidateSessionApps: [notes, onePassword]
-    ) else { fatalError("Expected first prompt") }
-    expect(!liveFlag)
-    expect(prompt.contains("this frame, task, or session"))
-    expect(prompt.contains("Replay video always stays local"))
-    expect(suggested.contains(brave) && suggested.contains(notes))
-    expect(!suggested.contains(onePassword))
-    expect(tracker.pendingRequestID == firstID)
-    if case .alreadyPending(let pendingID) = tracker.evaluate(
-      selection: selection,
-      policy: screenshot,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 202,
-      frameScopeKey: "window:202:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser", "Notes"],
-      candidateSessionApps: []
-    ) {
-      expect(pendingID == firstID)
-    } else { fatalError("Expected pending dedupe across window updates") }
-    expect(!tracker.resolve(requestID: UUID(), approved: true))
-    expect(tracker.pendingRequestID == firstID)
-    expect(tracker.resolve(requestID: firstID, approved: true))
-    expect(tracker.pendingRequestID == nil)
-
-    // Active session covers all explicitly approved apps with no repeat prompt.
-    guard case .granted = store.grantForSession(
-      sessionID: sessionID, selection: selection, policy: screenshot, approvedApps: [brave, notes]
-    ) else { fatalError("Expected session grant") }
-    for (app, bundle, scope) in [
-      ("Brave Browser", "com.brave.Browser", "window:101:com.brave.browser"),
-      ("Notes", "com.apple.Notes", "window:202:com.apple.notes"),
-    ] {
-      guard case .alreadyAuthorized = tracker.evaluate(
-        selection: selection,
-        policy: screenshot,
-        consentStore: store,
-        sessionID: sessionID,
-        taskID: UUID(),
-        appName: app,
-        bundleID: bundle,
-        windowID: 101,
-        frameScopeKey: scope,
-        source: .still,
-        isSensitiveContext: false,
-        targetApproved: true,
-        allowedTargetApps: ["Brave Browser", "Notes"],
-        candidateSessionApps: []
-      ) else { fatalError("Expected session authorization for \(app)") }
-    }
-
-    // Decline suppresses automatic repeat prompts for that scope until explicit action.
-    let declineStore = VisualConsentStore()
-    let declineTracker = VisualConsentPromptTracker()
-    guard case .promptRequired(let declineID, _, _, _) = evaluate(
-      declineTracker, declineStore, session: sessionID, task: taskID
-    ) else { fatalError("Expected decline prompt") }
-    expect(declineTracker.resolve(requestID: declineID, approved: false))
-    guard case .declined(let declineReason) = evaluate(
-      declineTracker, declineStore, session: sessionID, task: taskID
-    ) else { fatalError("Expected declined suppression") }
-    expect(declineReason.contains("declined"))
-    expect(declineTracker.pendingRequestID == nil)
-    guard case .promptRequired(let explicitID, _, _, _) = evaluate(
-      declineTracker, declineStore, session: sessionID, task: taskID, explicit: true
-    ) else { fatalError("Expected explicit re-prompt") }
-    expect(explicitID != declineID)
-
-    // Reset scoped to a task preserves unrelated task/session state; resetAll cancels pending.
-    let taskTracker = VisualConsentPromptTracker()
-    guard case .promptRequired = evaluate(
-      taskTracker, VisualConsentStore(), session: nil, task: taskID, scopeKey: "window:101:com.brave.browser"
-    ) else { fatalError("Expected task prompt") }
-    let taskPending = taskTracker.pendingRequestID
-    taskTracker.resetForTaskEnd(UUID())
-    expect(taskTracker.pendingRequestID == taskPending)
-    taskTracker.resetForTaskEnd(taskID)
-    expect(taskTracker.pendingRequestID == nil)
-    expect(taskTracker.resolve(requestID: taskPending ?? UUID(), approved: true) == false)
-
-    // Live mode never auto-uploads; first prompt is explicit and declines suppress re-prompts.
-    let liveStore = VisualConsentStore()
-    let liveTracker = VisualConsentPromptTracker()
-    let livePolicy = CapturePolicy(mode: .live)
-    guard case .promptRequired(let liveID, let livePrompt, _, let liveFlag) = liveTracker.evaluate(
-      selection: selection,
-      policy: livePolicy,
-      consentStore: liveStore,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .liveSample,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser"],
-      candidateSessionApps: [],
-      pendingFrame: nil,
-      isExplicitUserAction: false
-    ) else { fatalError("Expected Live consent prompt") }
-    expect(liveFlag)
-    expect(livePrompt.contains("NOT uploaded automatically"))
-    expect(livePrompt.contains("keep Live local only"))
-    expect(liveStore.current() == nil)
-    expect(liveTracker.resolve(requestID: liveID, approved: false))
-    if case .declined(let liveDeclined) = liveTracker.evaluate(
-      selection: selection,
-      policy: livePolicy,
-      consentStore: liveStore,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .liveSample,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser"],
-      candidateSessionApps: [],
-      pendingFrame: nil,
-      isExplicitUserAction: false
-    ) {
-      expect(liveDeclined.contains("Live mode never uploads automatically"))
-    } else { fatalError("Expected Live automatic re-prompt suppression") }
-    guard case .promptRequired = liveTracker.evaluate(
-      selection: selection,
-      policy: livePolicy,
-      consentStore: liveStore,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .liveSample,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser"],
-      candidateSessionApps: [],
-      pendingFrame: nil,
-      isExplicitUserAction: true
-    ) else { fatalError("Expected explicit Live prompt") }
-
-    // Sensitive/excluded/unapproved/invalid selections and targets fail closed without prompting.
-    let blockedStore = VisualConsentStore()
-    let blockedTracker = VisualConsentPromptTracker()
-    if case .blocked(.sensitiveContext) = blockedTracker.evaluate(
-      selection: selection, policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Brave Browser",
-      bundleID: "com.brave.Browser", windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser", source: .still,
-      isSensitiveContext: true, targetApproved: true, allowedTargetApps: ["Brave Browser"]
-    ) {} else { fatalError("Expected sensitive block") }
-    if case .blocked(.excludedTarget("1Password")) = blockedTracker.evaluate(
-      selection: selection, policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "1Password",
-      bundleID: "com.1password.1password", windowID: 404,
-      frameScopeKey: "window:404:com.1password.1password", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["1Password"]
-    ) {} else { fatalError("Expected excluded block") }
-    if case .blocked(.unapprovedTarget("Brave Browser")) = blockedTracker.evaluate(
-      selection: selection, policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Brave Browser",
-      bundleID: "com.brave.Browser", windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser", source: .still,
-      isSensitiveContext: false, targetApproved: false, allowedTargetApps: ["Brave Browser"]
-    ) {} else { fatalError("Expected unapproved target block") }
-    if case .blocked(.unapprovedTarget("Notes")) = blockedTracker.evaluate(
-      selection: selection, policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Notes",
-      bundleID: "com.apple.Notes", windowID: 202,
-      frameScopeKey: "window:202:com.apple.notes", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["Brave Browser"]
-    ) {} else { fatalError("Expected allowed-apps block") }
-    if case .blocked(.consentRequired) = blockedTracker.evaluate(
-      selection: nil, policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Brave Browser",
-      bundleID: "com.brave.Browser", windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["Brave Browser"]
-    ) {} else { fatalError("Expected nil selection block") }
-    if case .blocked(.visionModelUnavailable("text-only")) = blockedTracker.evaluate(
-      selection: visionSelection(modelID: "text-only", supportsImageInput: false),
-      policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Brave Browser",
-      bundleID: "com.brave.Browser", windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["Brave Browser"]
-    ) {} else { fatalError("Expected non-vision block") }
-    if case .blocked(.accessibilityMode) = blockedTracker.evaluate(
-      selection: selection, policy: .accessibilityDefault, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Brave Browser",
-      bundleID: "com.brave.Browser", windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["Brave Browser"]
-    ) {} else { fatalError("Expected accessibility block") }
-    // Display frames require displayed target approval and matching display policy.
-    let displayPolicy = CapturePolicy(
-      mode: .screenshot,
-      target: .display(displayID: 7, label: "Main", width: 100, height: 100)
-    )
-    if case .blocked(.unapprovedTarget("Display")) = blockedTracker.evaluate(
-      selection: selection, policy: displayPolicy, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Display",
-      bundleID: nil, windowID: nil, frameScopeKey: "display:7", source: .still,
-      isSensitiveContext: false, targetApproved: false, allowedTargetApps: []
-    ) {} else { fatalError("Expected display target approval block") }
-    if case .blocked(.unapprovedTarget("Display")) = blockedTracker.evaluate(
-      selection: selection, policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Display",
-      bundleID: nil, windowID: nil, frameScopeKey: "display:7", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: []
-    ) {} else { fatalError("Expected display under window policy block") }
-    if case .blocked(.unapprovedTarget("Notes")) = blockedTracker.evaluate(
-      selection: selection, policy: CapturePolicy(
-        mode: .screenshot,
-        target: .window(windowID: 555, appName: "Notes", bundleID: "com.apple.Notes", title: "Draft")
-      ), consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Notes",
-      bundleID: "com.apple.Notes", windowID: 202,
-      frameScopeKey: "window:202:com.apple.notes", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["Notes"]
-    ) {} else { fatalError("Expected fixed target mismatch block") }
-    expect(blockedTracker.pendingRequestID == nil)
-    expect(blockedStore.current() == nil)
-
-    // Selection change during evaluation expires existing session consent before prompting.
-    _ = blockedStore.grantForSession(
-      sessionID: sessionID, selection: selection, policy: screenshot, approvedApps: [brave]
-    )
-    guard case .promptRequired = blockedTracker.evaluate(
-      selection: visionSelection(modelID: "vision-other"),
-      policy: screenshot, consentStore: blockedStore,
-      sessionID: sessionID, taskID: taskID, appName: "Brave Browser",
-      bundleID: "com.brave.Browser", windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser", source: .still,
-      isSensitiveContext: false, targetApproved: true, allowedTargetApps: ["Brave Browser"]
-    ) else { fatalError("Expected prompt after model change") }
-    expect(blockedStore.current() == nil)
-    expect(blockedStore.lastExpirationReason() == .modelChanged)
-  }
-
-  func promptDeduplicationAndSwitchingApprovedVsUnapprovedApps() {
-    let store = VisualConsentStore()
-    let tracker = VisualConsentPromptTracker()
-    let selection = visionSelection()
-    let policy = CapturePolicy(mode: .screenshot)
-    let sessionID = UUID()
-    let taskID = UUID()
-    let allowed: Set<String> = ["Brave Browser", "Notes", "Slack"]
-
-    // One prompt per scope; title/window updates of the same approved app dedupe while pending.
-    guard case .promptRequired(let requestID, _, let suggested, _) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed,
-      candidateSessionApps: [notes]
-    ) else { fatalError("Expected initial session prompt") }
-    expect(suggested.contains(brave) && suggested.contains(notes))
-    if case .alreadyPending(let pendingID) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 999,
-      frameScopeKey: "window:999:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed
-    ) {
-      expect(pendingID == requestID)
-    } else { fatalError("Expected pending window-title update dedupe") }
-    if case .alreadyPending(let pendingID) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Notes",
-      bundleID: "com.apple.Notes",
-      windowID: 202,
-      frameScopeKey: "window:202:com.apple.notes",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed
-    ) {
-      expect(pendingID == requestID)
-    } else { fatalError("Expected only one pending prompt at a time") }
-    expect(tracker.resolve(requestID: requestID, approved: false))
-    if case .declined = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 111,
-      frameScopeKey: "window:111:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed
-    ) {} else { fatalError("Expected automatic re-prompt suppression after decline") }
-    guard case .promptRequired(let explicitID, _, _, _) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: taskID,
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed,
-      isExplicitUserAction: true
-    ) else { fatalError("Expected explicit retry prompt") }
-    expect(tracker.resolve(requestID: explicitID, approved: true))
-
-    // Explicitly approving Brave + Notes allows switching between them with no further prompt.
-    guard case .granted = store.grantForSession(
-      sessionID: sessionID,
-      selection: selection,
-      policy: policy,
-      approvedApps: [brave, notes]
-    ) else { fatalError("Expected scoped session grant") }
-    for (appName, bundleID, scopeKey) in [
-      ("Brave Browser", "com.brave.Browser", "window:101:com.brave.browser"),
-      ("Notes", "com.apple.Notes", "window:202:com.apple.notes"),
-    ] {
-      if case .alreadyAuthorized = tracker.evaluate(
-        selection: selection,
-        policy: policy,
-        consentStore: store,
-        sessionID: sessionID,
-        taskID: UUID(),
-        appName: appName,
-        bundleID: bundleID,
-        windowID: 303,
-        frameScopeKey: scopeKey,
-        source: .still,
-        isSensitiveContext: false,
-        targetApproved: true,
-        allowedTargetApps: allowed
-      ) {} else { fatalError("Expected approved app \(appName) to stay authorized") }
-    }
-
-    // Switching to an unapproved (but task-allowed) app never auto-authorizes and can be declined
-    // without weakening the existing approved-app session grant.
-    guard case .promptRequired(let slackRequestID, _, _, _) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "Slack",
-      bundleID: "com.tinyspeck.slackmacgap",
-      windowID: 404,
-      frameScopeKey: "window:404:com.tinyspeck.slackmacgap",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed
-    ) else { fatalError("Expected explicit prompt for unapproved app") }
-    expect(tracker.resolve(requestID: slackRequestID, approved: false))
-    if case .declined = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "Slack",
-      bundleID: "com.tinyspeck.slackmacgap",
-      windowID: 404,
-      frameScopeKey: "window:404:com.tinyspeck.slackmacgap",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed
-    ) {} else { fatalError("Expected Slack decline to suppress repeat prompt") }
-    guard case .alreadyAuthorized = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "Notes",
-      bundleID: "com.apple.Notes",
-      windowID: 202,
-      frameScopeKey: "window:202:com.apple.notes",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: allowed
-    ) else { fatalError("Expected approved Notes approval preserved after Slack decline") }
-  }
-
   func revokeBetweenPlanningAndUploadFailsClosed() {
     let store = VisualConsentStore()
     let selection = visionSelection()
@@ -1928,8 +1444,11 @@ struct VisualConsentSessionTests {
       expect(quickBar.contains(token))
     }
 
-    for token in ["bar.visualPermissionOfferText", "\"viewfinder\"", "bar.answerVisualPermission?(false)"] {
-      expect(sideRail.contains(token))
+    // Whether pictures may be sent is a switch in the settings. No surface of a task may ask it.
+    for text in [loop, coreConsent, controller, appModel, quickBar, sideRail, capture, captureExtension] {
+      for question in ["PermissionOffer", "see your screen?", "PromptTracker", "askUser(", "isVisualConsentPending"] {
+        expect(!text.contains(question), "a question about pictures is back: \(question)")
+      }
     }
 
     expect(providers.contains("var onSelectionChange: ((ModelSelection?) -> Void)?"))
@@ -1972,13 +1491,12 @@ struct VisualConsentSessionTests {
     // Section 4.1-4.3 state and lifecycle/grant/revoke methods.
     for token in [
       "private(set) var activeSessionID: UUID?",
-      "let visualConsentPromptTracker = VisualConsentPromptTracker()",
       "func beginVisualSession(id: UUID)",
       "func endVisualSession(id: UUID)",
       "handleCapturePolicyChange(from: previous, to: policy)",
       "matchesForSessionPlanning(",
       "activeSessionID: activeSessionID",
-      "visualConsentPromptTracker.resetForTaskEnd(",
+      "seesScreen(selection.provider),",
     ] {
       expect(controller.contains(token))
     }
@@ -2042,7 +1560,7 @@ struct VisualConsentSessionTests {
       .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
       .joined(separator: "\n")
     for forbidden in [
-      "activeSessionID =", "visualConsentPromptTracker", "lastAuthorizedConsumedOnce",
+      "activeSessionID =", "lastAuthorizedConsumedOnce",
       "lastAuthorizedOnceFrameID", "clearPendingConsent", "consentGeneration",
       "stateGeneration", "activeTaskID =", "pendingPreviewFrame =",
       "pendingConsentSelection =", "pendingConsentTaskID =", "pendingConsentRequestID =",
@@ -2078,7 +1596,6 @@ struct VisualConsentSessionTests {
     expect(armed.showsIndicator)
     expect(armed.isSharingEnabled)
     expect(armed.canRevokeImmediately)
-    expect(armed.isPendingReview == false)
     expect(armed.scopeKind == .session)
     expect(armed.approvedAppsLabel?.contains("Brave Browser") == true)
     expect(armed.approvedAppsLabel?.contains("Notes") == true)
@@ -2111,7 +1628,7 @@ struct VisualConsentSessionTests {
     expect(localOnly.canStopCapture)
     expect(localOnly.label.contains("Upload off"))
     expect(localOnly.label.contains("Local MP4"))
-    expect(localOnly.detail.contains("Live mode never uploads frames automatically"))
+    expect(localOnly.detail.contains("Live mode alone sends nothing"))
 
     let dismissed = VisualSharingDescriptor.make(
       consent: nil,
@@ -2123,17 +1640,15 @@ struct VisualConsentSessionTests {
     expect(!dismissed.canRevokeImmediately)
     expect(!dismissed.canStopCapture)
 
-    let pending = VisualSharingDescriptor.make(
+    // Without a grant a picture stays on this Mac, and nothing asks for one.
+    let ungranted = VisualSharingDescriptor.make(
       consent: nil,
       status: .capturingStill(target: "Brave Browser"),
-      policy: screenshot,
-      hasPendingPrompt: true
+      policy: screenshot
     )
-    expect(pending.showsIndicator)
-    expect(pending.isPendingReview)
-    expect(!pending.isSharingEnabled)
-    expect(pending.label.contains("Upload off"))
-    expect(pending.detail.contains("Nothing is sent until you explicitly approve"))
+    expect(ungranted.showsIndicator)
+    expect(!ungranted.isSharingEnabled)
+    expect(ungranted.detail.contains("Remote visual upload is off"))
 
     let paused = VisualSharingDescriptor.make(
       consent: record,
@@ -2152,25 +1667,11 @@ struct VisualConsentSessionTests {
     expect(body.contains("never uploaded"))
     expect(body.contains("Sampled still frames"))
     expect(body.contains("in-memory"))
-    expect(body.contains("explicitly approve"))
+    expect(body.contains("switch is on"))
     expect(VisualPrivacyCopy.localReplayDetail.contains("strictly on this Mac"))
     expect(VisualPrivacyCopy.localReplayDetail.contains("Never uploaded"))
-    expect(VisualPrivacyCopy.sampledFramesDetail.contains("explicit consent"))
-    expect(VisualPrivacyCopy.liveModeNoImplicitUploadNote.contains("never uploads frames automatically"))
-    expect(VisualPrivacyCopy.liveModeNoImplicitUploadNote.contains("does not grant upload permission"))
-    expect(VisualPrivacyCopy.alwaysBlockedExplanation.contains("Keychain Access"))
+    expect(VisualPrivacyCopy.liveModeNoImplicitUploadNote.contains("switch is on"))
     expect(VisualPrivacyCopy.expirationRulesSummary.contains("session ends"))
-    let explanation = VisualPrivacyCopy.sessionScopeExplanation(
-      approvedApps: [brave, notes],
-      selection: selection,
-      mode: .screenshot,
-      target: .frontTaskWindow
-    )
-    expect(explanation.contains("Brave Browser") && explanation.contains("Notes"))
-    expect(explanation.contains("OpenCode Go") && explanation.contains("vision-model"))
-    expect(explanation.contains("without repeat prompts"))
-    expect(explanation.contains("Local replay video stays on this Mac and is never uploaded"))
-    expect(explanation.contains("revoke immediately"))
   }
 
   func sessionRecordCodableRoundTripsAndAuthorizes() throws {
@@ -2802,84 +2303,13 @@ struct VisualConsentSessionTests {
     )) == nil)
   }
 
-  func persistentGrantPromptTrackerDescriptorAndCopyAreTruthful() {
+  func persistentGrantDescriptorAndCopyAreTruthful() {
     let store = VisualConsentStore()
-    let tracker = VisualConsentPromptTracker()
     let selection = visionSelection()
     let policy = CapturePolicy(mode: .screenshot)
-    let sessionID = UUID()
     guard case .granted(let record, _, _) = store.grantForPersistent(
       selection: selection, policy: policy, approvedApps: [brave, notes]
     ) else { fatalError("Expected persistent grant") }
-
-    // Persistent selected apps authorize planning/prompting without a session; others still prompt.
-    if case .alreadyAuthorized = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser", "Notes", "Slack"],
-      isExplicitUserAction: false
-    ) {} else { fatalError("Expected persistent authorization in prompt tracker") }
-    guard case .promptRequired(let slackRequestID, _, _, _) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "Slack",
-      bundleID: "com.tinyspeck.slackmacgap",
-      windowID: 303,
-      frameScopeKey: "window:303:com.tinyspeck.slackmacgap",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser", "Notes", "Slack"],
-      isExplicitUserAction: false
-    ) else { fatalError("Expected prompt for unselected Slack despite persistent grant") }
-    expect(tracker.resolve(requestID: slackRequestID, approved: false))
-    if case .blocked(.excludedTarget("1Password")) = tracker.evaluate(
-      selection: selection,
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "1Password",
-      bundleID: "com.1password.1password",
-      windowID: 404,
-      frameScopeKey: "window:404:com.1password.1password",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["1Password"]
-    ) {} else { fatalError("Expected excluded block despite persistent grant") }
-
-    // Selection drift during evaluation expires persistent consent permanently.
-    guard case .promptRequired = tracker.evaluate(
-      selection: visionSelection(modelID: "vision-other"),
-      policy: policy,
-      consentStore: store,
-      sessionID: sessionID,
-      taskID: UUID(),
-      appName: "Brave Browser",
-      bundleID: "com.brave.Browser",
-      windowID: 101,
-      frameScopeKey: "window:101:com.brave.browser",
-      source: .still,
-      isSensitiveContext: false,
-      targetApproved: true,
-      allowedTargetApps: ["Brave Browser"]
-    ) else { fatalError("Expected prompt after persistent selection expiry") }
-    expect(store.current() == nil)
-    expect(store.lastExpirationReason() == .modelChanged)
 
     let armed = VisualSharingDescriptor.make(
       consent: record,
@@ -2913,28 +2343,10 @@ struct VisualConsentSessionTests {
     expect(recording.label.lowercased().contains("persistent"))
     expect(recording.detail.contains("Local replay video is never uploaded"))
 
-    expect(VisualPrivacyCopy.persistentScopeWarning.contains("checked apps"))
-    expect(VisualPrivacyCopy.persistentScopeWarning.contains("provider, account, model, observation mode, and capture target"))
-    expect(VisualPrivacyCopy.persistentScopeWarning.contains("excluded/sensitive apps stay blocked"))
-    expect(VisualPrivacyCopy.persistentScopeWarning.contains("never uploaded"))
-    expect(VisualPrivacyCopy.persistentScopeWarning.contains("audio is always off"))
     expect(VisualPrivacyCopy.persistentExpirationSummary.contains("revoke"))
-    let explanation = VisualPrivacyCopy.persistentScopeExplanation(
-      approvedApps: [brave, notes],
-      selection: selection,
-      mode: .screenshot,
-      target: .frontTaskWindow
-    )
-    expect(explanation.contains("Persistently"))
-    expect(explanation.contains("Brave Browser") && explanation.contains("Notes"))
-    expect(explanation.contains("OpenCode Go") && explanation.contains("vision-model"))
-    expect(explanation.contains("Excluded, sensitive, and unselected apps stay blocked"))
-    expect(explanation.contains("revoke it or remove an app at any time"))
-    expect(explanation.contains("Local replay video stays on this Mac and is never uploaded"))
-    expect(explanation.contains("audio is always off"))
   }
 
-  func persistentControllerAndSheetContractFixesClippingAndExposesChoices() throws {
+  func switchIsTheOnlyWayToGrantAndNoSheetAsks() throws {
     let root = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -2951,27 +2363,17 @@ struct VisualConsentSessionTests {
     let views = try String(contentsOf: viewsURL, encoding: .utf8)
 
     for token in [
-      "private static let persistentConsentKey",
       "defaults: UserDefaults = .standard",
-      "consentStore.restorePersistentGrant(",
-      "validatedForPersistedRestore(policy: policy)",
-      "persistPersistentConsent(",
+      "defaults.removeObject(forKey: Self.persistentConsentKey)",
       "matchesPersistent(",
       "case .persistent:",
-      "loadPersistedPersistentConsent(",
     ] {
       expect(controller.contains(token), "controller missing token: \(token)")
     }
-    for token in [
-      "var activePersistentVisualConsent: VisualConsentRecord?",
-      "var hasActivePersistentVisualConsent: Bool",
-      "func grantPersistentVisualConsent(",
-      "consentStore.grantForPersistent(",
-      "func approveAppsForPersistentVisualSharing(",
-      "func revokeApprovedPersistentApp(",
-      "consentStore.revokeAppFromPersistent(",
-    ] {
-      expect(extensionSource.contains(token), "extension missing token: \(token)")
+    // The sheet that approved single apps is gone, and with it every way to grant past the switch.
+    for forbidden in ["grantForPersistent(", "grantForSession(", "restorePersistentGrant("] {
+      expect(!controller.contains(forbidden), "controller grants past the switch: \(forbidden)")
+      expect(!extensionSource.contains(forbidden), "extension grants past the switch: \(forbidden)")
     }
     // Extension remains access-control safe.
     let extensionCode = extensionSource
@@ -2979,7 +2381,7 @@ struct VisualConsentSessionTests {
       .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
       .joined(separator: "\n")
     for forbidden in [
-      "activeSessionID =", "visualConsentPromptTracker",
+      "activeSessionID =",
       "consentGeneration", "stateGeneration", "activeTaskID =",
       "pendingPreviewFrame =", "lastAuthorized",
     ] {
@@ -2988,6 +2390,7 @@ struct VisualConsentSessionTests {
 
     // Old consent sheet is removed; Settings keeps local-only preview and honest toggle.
     expect(!views.contains("struct VisualConsentSheet"))
+    expect(!views.contains("PermissionOffer") && views.contains("capture.setSeesScreen("))
     expect(views.contains("struct LocalPreviewSheet"))
     expect(views.contains("Preview still capture"))
     expect(views.contains("Never sends anything".lowercased()) || views.contains("never sends anything"))
@@ -3001,8 +2404,6 @@ struct VisualConsentSessionTests {
     sessionRevocationAndTaskProviderPreservationAreExact()
     approveAppsInSessionNeverWidensFixedTargetsOrWeakensBundlePins()
     uploadGatePreservesOneShotTaskAndProviderSemantics()
-    promptTrackerDeduplicatesScopeAndHonorsDeclinesAndLive()
-    promptDeduplicationAndSwitchingApprovedVsUnapprovedApps()
     revokeBetweenPlanningAndUploadFailsClosed()
     switchingApprovedAndUnapprovedAppsStaysScopedAcrossTasks()
     try controllerViewsAndLifecycleWiringMatchContract()
@@ -3014,8 +2415,8 @@ struct VisualConsentSessionTests {
     persistentGrantsAuthorizeSelectedAppsAndEnforcePrivacyBoundaries()
     persistentGrantsExpireRevokeAndPreserveOtherScopeBoundaries()
     try persistentGrantCodableRestoreAndRevalidationFailClosed()
-    persistentGrantPromptTrackerDescriptorAndCopyAreTruthful()
-    try persistentControllerAndSheetContractFixesClippingAndExposesChoices()
+    persistentGrantDescriptorAndCopyAreTruthful()
+    try switchIsTheOnlyWayToGrantAndNoSheetAsks()
   }
 }
 

@@ -474,8 +474,8 @@ import Foundation
     }
     check(!quickBar.contains("Self.working"), "QuickBar no longer uses old static say-stop copy")
     check(!quickBar.contains("say “stop”") && !quickBar.contains("say \"stop\""), "QuickBar has no old say-stop working message")
-    check(quickBar.contains("!isVisualConsentPending") && quickBar.contains("!hasQuestion"),
-      "QuickBar blocks safe-clause execution during visual consent and questions")
+    check(quickBar.contains("!hasQuestion"),
+      "QuickBar blocks safe-clause execution during questions")
     check(quickBar.contains("isOpen && isListening && wantsVoice && isActivelyListening && !isDismissedWhileActive"),
       "QuickBar requires intentional foreground voice input, never ambient wake-only speech")
     check(quickBar.contains("case .suppress(let notice):") && quickBar.contains("case .replace(let replacement):"),
@@ -492,8 +492,7 @@ import Foundation
       check(!earlyPath.contains("submit()"),
         "early local action never re-enters submit or drops remaining clauses")
       check(earlyPath.contains("acceptsVoiceSafeClauses") && earlyPath.contains("!isTaskActive")
-        && earlyPath.contains("!isConfirming") && earlyPath.contains("!isAsking")
-        && earlyPath.contains("!isVisualConsentPending"),
+        && earlyPath.contains("!isConfirming") && earlyPath.contains("!isAsking"),
         "early local action rechecks intentional non-busy state at the dispatch boundary")
       check(earlyPath.contains("claimEarlyDispatchedClause(id)")
         && earlyPath.contains("earlyDispatchedActionKeys.contains(key)"),
@@ -868,8 +867,7 @@ import Foundation
         check(waitBlock.contains("setVoiceDraft(nameOutcome.text)"),
           "waiting fragments evolve one draft without repeating the prefix")
         check(waitBlock.contains("reason == .confirmationPending")
-          && waitBlock.contains("reason == .questionPending")
-          && waitBlock.contains("reason == .visualConsentPending"),
+          && waitBlock.contains("reason == .questionPending"),
           "waiting speech surfaces pending-prompt hold state")
       } else {
         check(false, "final wait branch stays inspectable")
@@ -1086,7 +1084,7 @@ import Foundation
       "case .accepted, .ignoredDuplicate:",
       "case .ignoredInactive:",
       "return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)",
-      "!self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending",
+      "!self.bar.isConfirming, !self.bar.isAsking else",
       "bar.cancelInFlightRequests =",
       "EphemeralHTTPTransport",
       "cancelAll()",
@@ -1107,8 +1105,8 @@ import Foundation
       "AppModel safeClauseHandler no longer rejects idle early local actions")
     check(appModel.components(separatedBy: "return self.bar.earlyDispatchSafeLocalAction(text: text, id: id)").count == 3,
       "AppModel handles both idle early dispatch and the ignoredInactive busy-state race")
-    check(appModel.contains("guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending"),
-      "AppModel refuses safe-clause execution during approvals, questions, or visual consent")
+    check(appModel.contains("guard !self.bar.isConfirming, !self.bar.isAsking else"),
+      "AppModel refuses safe-clause execution during approvals or questions")
 
     // HomeWindow: retains Airflow look and exposes contextual input/strips/dismiss vs stop.
     let home = stripComments(source("Sources/Openfall/HomeWindow.swift"))

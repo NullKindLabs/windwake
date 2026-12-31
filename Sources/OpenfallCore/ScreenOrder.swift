@@ -454,7 +454,7 @@ public enum ScreenOrder: Equatable, Sendable {
 
   // MARK: - Text helpers
 
-  private static func stripPolite(_ input: String) -> String {
+  static func stripPolite(_ input: String) -> String {
     var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
     let leads = [
       "can you please ", "could you please ", "would you please ",
@@ -481,7 +481,7 @@ public enum ScreenOrder: Equatable, Sendable {
     return trimmed
   }
 
-  private static func collapseSpaces(_ input: String) -> String {
+  static func collapseSpaces(_ input: String) -> String {
     input.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
   }
 

@@ -1458,7 +1458,7 @@ enum InteractionMode: Equatable, Sendable {
   case redirecting(instruction: String, origin: TaskOrigin)
   case busyQueued(count: Int, origin: TaskOrigin)
   case confirming
-  case asking(canSpeakAnswer: Bool, isVisualConsent: Bool)
+  case asking(canSpeakAnswer: Bool)
   case completed(origin: TaskOrigin)
   case cancelled
   case failed(FailureCategory)
@@ -1468,7 +1468,6 @@ struct InteractionInput: Equatable, Sendable {
   let hasActiveTask: Bool
   let isConfirming: Bool
   let isAsking: Bool
-  let isVisualConsent: Bool
   let isActivelyListening: Bool
   let isStartingMicrophone: Bool
   let micPermission: MicrophonePermissionState
@@ -1490,7 +1489,6 @@ struct InteractionInput: Equatable, Sendable {
     hasActiveTask: Bool = false,
     isConfirming: Bool = false,
     isAsking: Bool = false,
-    isVisualConsent: Bool = false,
     isActivelyListening: Bool = false,
     isStartingMicrophone: Bool = false,
     micPermission: MicrophonePermissionState = .authorized,
@@ -1511,7 +1509,6 @@ struct InteractionInput: Equatable, Sendable {
     self.hasActiveTask = hasActiveTask
     self.isConfirming = isConfirming
     self.isAsking = isAsking
-    self.isVisualConsent = isVisualConsent
     self.isActivelyListening = isActivelyListening
     self.isStartingMicrophone = isStartingMicrophone
     self.micPermission = micPermission
@@ -1614,23 +1611,19 @@ struct InteractionPresentation: Equatable, Sendable {
         )
       }
       if input.isAsking {
-        let canSpeak = !input.isVisualConsent && input.isActivelyListening
-        let status = input.isVisualConsent
-          ? "Visual consent requires an explicit button choice."
-          : (canSpeak ? "Waiting for your spoken or typed answer." : "Waiting for your typed answer.")
+        let canSpeak = input.isActivelyListening
         return InteractionPresentation(
-          mode: .asking(canSpeakAnswer: canSpeak, isVisualConsent: input.isVisualConsent),
-          badgeText: input.isVisualConsent ? "Consent needed" : "Needs input",
-          primaryStatus: status,
+          mode: .asking(canSpeakAnswer: canSpeak),
+          badgeText: "Needs input",
+          primaryStatus: canSpeak
+            ? "Waiting for your spoken or typed answer." : "Waiting for your typed answer.",
           dismissLabel: "Dismiss",
           dismissHelp: "Hide overlay; question stays open (⌘W)",
           stopLabel: "Stop task",
           stopHelp: "Cancel the running task (Esc)",
           shortcutHint: "Esc stops task · ⌘W dismisses",
           allowsTypedInput: false,
-          typedPlaceholder: input.isVisualConsent
-            ? "Choose above — typing cannot approve upload"
-            : "Type your answer above",
+          typedPlaceholder: "Type your answer above",
           typedSubmitTitle: "Answer"
         )
       }

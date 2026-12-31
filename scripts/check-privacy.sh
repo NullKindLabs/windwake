@@ -197,7 +197,84 @@ for svg_rel in ("assets/windwake/icon.svg", "assets/windwake/icon-template.svg",
     if "Openfall" in svg_text:
         fail(f"{svg_rel}: still contains 'Openfall' label")
 
-# 9. Cross-workstream awareness notes (non-failing until sibling agents finish).
+# 9. Updates: Sparkle stays out of the app until the user starts an update, only the official releases
+#    are accepted, and the requests say nothing about the user or the Mac.
+for path in sorted((root / "Sources").glob("*/*.swift")):
+    rel = path.relative_to(root).as_posix()
+    code = strip_swift_comments(path.read_text(encoding="utf-8"))
+    if rel != "Sources/WindwakeInstaller/Installer.swift" and re.search(r"\bimport\s+Sparkle\b", code):
+        fail(f"{rel}: only Sources/WindwakeInstaller may import Sparkle, or it is loaded at every start")
+    # What only checks may change is not in a build that people get.
+    shipped = re.sub(r"(?ms)^\s*#if DEBUG\b.*?^\s*#endif", "", code)
+    if re.search(r"WINDWAKE_CHECK_(RELEASES|UPDATE|NEW|SOCKET)", shipped):
+        fail(f"{rel}: a WINDWAKE_CHECK_ override outside #if DEBUG")
+    if re.search(r"\bURLSession(Configuration)?\b", code) and rel not in {
+        "Sources/OpenfallCore/HTTPTransport.swift",
+        "Sources/OpenfallCore/LlamaServer.swift",
+        "Sources/Openfall/LocalModel.swift",
+        "Sources/Openfall/Updater.swift",
+    }:
+        fail(f"{rel}: network code outside the files that are known to have it")
+if "Sparkle" in read("Package.swift") or "WindwakeInstaller" in read("Package.swift"):
+    fail("Package.swift: the app must not be linked to Sparkle or to the library around it")
+
+releases = "https://github.com/NullKindLabs/windwake/releases"
+app_update = read("Sources/OpenfallCore/AppUpdate.swift")
+for rel, text in (("Sources/OpenfallCore/AppUpdate.swift", app_update), ("scripts/update-feed.mjs", read("scripts/update-feed.mjs"))):
+    # The name of Sparkle's words in the list looks like an address, but nobody goes there.
+    addresses = set(re.findall(r'(?<!xmlns:sparkle=)"(https?://[^"]*)"', text))
+    if addresses != {releases}:
+        fail(f"{rel}: updates come from {releases} and nowhere else (found {sorted(addresses)})")
+if 'host == "github.com" || host.hasSuffix(".githubusercontent.com")' not in app_update or 'url.scheme == "https"' not in app_update:
+    fail("Sources/OpenfallCore/AppUpdate.swift: a request for the list may be passed on only to GitHub, over https")
+updater = strip_swift_comments(read("Sources/Openfall/Updater.swift"))
+if re.search(r"https?://", read("Sources/Openfall/Updater.swift")):
+    fail("Sources/Openfall/Updater.swift: addresses belong into UpdateSource")
+if set(re.findall(r'forHTTPHeaderField: "([^"]+)"', updater)) != {"User-Agent", "Accept-Language", "If-None-Match", "ETag"}:
+    fail("Sources/Openfall/Updater.swift: the request says more, or less, than what docs/updates.md tells")
+for token in (
+    "URLSessionConfiguration.ephemeral",
+    "settings.httpCookieStorage = nil",
+    "settings.urlCache = nil",
+    'setValue("Windwake", forHTTPHeaderField: "User-Agent")',
+    "UpdateSource.mayFollow(request.url) ? request : nil",
+):
+    if token not in updater:
+        fail(f"Sources/Openfall/Updater.swift: missing '{token}'")
+installer = strip_swift_comments(read("Sources/WindwakeInstaller/Installer.swift"))
+for token in (
+    "cookieAcceptPolicy = .never",
+    "httpShouldHandleCookies = false",
+    'userAgentString = "Windwake"',
+    "allowedSystemProfileKeys(for updater: SPUUpdater) -> [String]? { [] }",
+    "sendSystemProfile: false",
+):
+    if token not in installer:
+        fail(f"Sources/WindwakeInstaller/Installer.swift: missing '{token}'")
+for key, value in (
+    ("SURequireSignedFeed", "<true/>"),
+    ("SURequireFeedBundleIdentifier", "<true/>"),
+    ("SUVerifyUpdateBeforeExtraction", "<true/>"),
+    ("SUSignedFeedFailureExpirationInterval", "<integer>0</integer>"),
+    ("SUAllowsPackageUpdates", "<false/>"),
+    ("SUEnableAutomaticChecks", "<false/>"),
+):
+    if not re.search(rf"<key>{key}</key>\s*{re.escape(value)}", build_app):
+        fail(f"scripts/build-app.sh: Info.plist must have {key} {value}")
+for key in ("SUFeedURL", "SUEnableSystemProfiling", "NSAllowsArbitraryLoads", "NSExceptionDomains"):
+    if f"<key>{key}</key>" in build_app:
+        fail(f"scripts/build-app.sh: Info.plist must not have {key}")
+
+# The private key is read in one step of the publish job, and nowhere else.
+workflows = {path.name: path.read_text(encoding="utf-8") for path in (root / ".github/workflows").glob("*.y*ml")}
+for name, text in workflows.items():
+    if name != "release.yml" and "UPDATE_PRIVATE_KEY" in text:
+        fail(f".github/workflows/{name}: must not use the private update key")
+before, _, publish = workflows["release.yml"].partition("\n  publish:\n")
+if "UPDATE_PRIVATE_KEY" in before or publish.count("secrets.WINDWAKE_UPDATE_PRIVATE_KEY") != 1:
+    fail(".github/workflows/release.yml: only one step of the publish job may read the private update key")
+
+# 10. Cross-workstream awareness notes (non-failing until sibling agents finish).
 agent_policy = read("Sources/OpenfallCore/AgentPolicy.swift")
 if '"windwake"' not in agent_policy.lower():
     notes.append("NOTE: Sources/OpenfallCore/AgentPolicy.swift blockedApps does not yet include \"windwake\".")

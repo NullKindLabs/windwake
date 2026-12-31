@@ -236,10 +236,9 @@ struct VoiceDirectiveIntentTests {
     let id = UUID()
     let confirmation = VoiceDirectiveHostState.confirming
     let question = VoiceDirectiveHostState.asking
-    let consent = VoiceDirectiveHostState.visualConsent
 
     // Approvals are always refused and never resolve a prompt.
-    for host in [confirmation, question, consent] {
+    for host in [confirmation, question] {
       let approval = VoiceDirectiveIntent.resolve(
         "yes", id: id, source: .voice, pathway: .finalTranscript, host: host)
       expect(approval.intent == .blocked(.approval))
@@ -259,14 +258,9 @@ struct VoiceDirectiveIntentTests {
       pathway: .stableClause, host: question)
     expect(heldQuestion.intent == .hold(.questionPending))
 
-    let heldConsent = VoiceDirectiveIntent.resolve(
-      "actually search for Rahul instead", id: id, source: .voice,
-      pathway: .finalTranscript, host: consent)
-    expect(heldConsent.intent == .hold(.visualConsentPending))
-
     // Local stop/pause/resume/dismiss stay local even with pending prompts; they neither approve
     // nor answer anything.
-    for host in [confirmation, question, consent] {
+    for host in [confirmation, question] {
       for (text, command) in [
         ("stop", VoiceLocalCommand.stop),
         ("pause", .pause),
@@ -390,7 +384,7 @@ struct VoiceDirectiveIntentTests {
     // Pending prompts remain gated before interpreting a spoken safe clause.
     expect(
       appModel.contains(
-        "guard !self.bar.isConfirming, !self.bar.isAsking, !self.bar.isVisualConsentPending"))
+        "guard !self.bar.isConfirming, !self.bar.isAsking else"))
     expect(appModel.contains("snapshot.pendingConfirmationID != nil"))
     expect(appModel.contains("snapshot.pendingQuestionID != nil"))
 
