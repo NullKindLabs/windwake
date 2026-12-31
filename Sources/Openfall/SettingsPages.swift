@@ -154,15 +154,20 @@ struct SettingsForm: View {
     }
     Section {
       Picker(selection: $providers.provider) {
-        ForEach(Provider.allCases) { Text($0.rawValue).tag($0) }
+        ForEach([Provider.chatGPT, .go, .console]) { Text($0.rawValue).tag($0) }
+        Divider()
+        ForEach(Provider.allCases.filter { $0.place != nil }) { Text($0.rawValue).tag($0) }
+        Divider()
+        Text(Provider.own.rawValue).tag(Provider.own)
       } label: {
         Text("Provider")
-        Text(providerSummary)
+        Text(providers.provider.summary)
       }
-      if model.providers.provider.isOpenCode {
+      if providers.provider == .own { OwnServerRow(providers: providers) }
+      if model.providers.provider.usesKey {
         LabeledContent {
           HStack(spacing: 8) {
-            SecureField("OpenCode key", text: $providers.key, prompt: Text("Paste key"))
+            SecureField(providers.provider.keyName, text: $providers.key, prompt: Text("Paste key"))
               .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 170)
             if model.providers.hasSavedKey, model.providers.isKeySaved || model.providers.key.isEmpty {
               Button("Remove") { model.providers.forgetKey() }
@@ -171,13 +176,17 @@ struct SettingsForm: View {
             }
           }
         } label: {
-          Text("OpenCode key")
-          Text(
-            model.providers.key.isEmpty
-              ? "Tasks need a key. Opening apps and sites works without one."
-              : model.providers.isKeySaved
-                ? "Saved in your Keychain."
-                : "In use until Windwake quits. Save keeps it in your Keychain.")
+          Text(providers.provider == .own ? "Key" : providers.provider.keyName)
+          if providers.key.isEmpty, let page = providers.provider.place?.keyPage {
+            Link("Get a key from \(providers.provider.shortName)", destination: page).font(.callout)
+          } else {
+            Text(
+              !model.providers.key.isEmpty
+                ? model.providers.isKeySaved
+                  ? "Saved in your Keychain." : "In use until Windwake quits. Save keeps it in your Keychain."
+                : providers.provider == .own
+                  ? "Only if your server asks for one." : "Tasks need a key. Opening apps and sites works without one.")
+          }
         }
         if !model.providers.key.isEmpty {
           LabeledContent {
@@ -187,19 +196,15 @@ struct SettingsForm: View {
             .controlSize(.small)
           } label: {
             Text("Session access")
-            Text("Cancels active OpenCode requests and removes the key from memory and Keychain.")
+            Text("Cancels what is under way and removes the key from memory and Keychain.")
           }
         }
       } else {
         ChatGPTConnectionView(providers: model.providers, showsKeychainNotices: false)
       }
     } footer: {
-      if model.providers.provider == .go {
-        Text("Go is designed for coding workflows. Check your plan’s balance fallback setting.")
-          .foregroundStyle(.secondary)
-      } else if model.providers.provider == .console {
-        Text("Console requests use paid credits.")
-          .foregroundStyle(.secondary)
+      if model.providers.provider != .chatGPT {
+        Text(model.providers.provider.advice).foregroundStyle(.secondary)
       }
     }
 
@@ -266,14 +271,6 @@ struct SettingsForm: View {
     if day.extra > 0 { parts.append("\(Spending.money(day.extra)) more allowed for today") }
     if day.isGuess { parts.append("one price is not known, so this is a careful guess") }
     return parts.joined(separator: " · ")
-  }
-
-  private var providerSummary: String {
-    switch model.providers.provider {
-    case .go: "Uses your OpenCode Go plan."
-    case .console: "Each request uses paid credits."
-    case .chatGPT: "Optional ChatGPT plan usage via browser sign-in."
-    }
   }
 
   private var testStatusDetail: String {

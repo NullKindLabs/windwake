@@ -2330,8 +2330,8 @@ public enum VisualRequestBuilder {
     maxTokens: Int = 4096,
     stream: Bool = false
   ) throws -> URLRequest {
-    guard selection.provider.isOpenCode, selection.model.transport != .responses else {
-      throw Problem("Chat Completions visual requests require an OpenCode model selection.")
+    guard selection.provider.usesKey, selection.model.transport != .responses else {
+      throw Problem("This model is not asked with a key.")
     }
     guard visualFrame.account == selection.account,
       visualFrame.provider == selection.provider,
@@ -2342,9 +2342,9 @@ public enum VisualRequestBuilder {
       )
     }
     // Checked here too, so that no picture is ever put into a request for another place.
-    let url = selection.provider.inferenceURL(for: selection.model.transport)
-    guard TrustedEndpointPolicy.isTrusted(url: url, for: selection.provider) else {
-      throw CatalogError.untrustedEndpoint("Inference endpoint is outside trusted OpenCode origin.")
+    let url = selection.account.inferenceURL(for: selection.model.transport)
+    guard TrustedEndpointPolicy.isTrusted(url: url, for: selection.account) else {
+      throw CatalogError.untrustedEndpoint("\(selection.provider.shortName) is asked at an address it does not have.")
     }
     return try Planner.openCodeRequest(
       instructions: system + VisualAgentPrompt.untrustedImageAddendum,
@@ -2370,8 +2370,8 @@ public enum VisualRequestBuilder {
     isFast: Bool = false,
     timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
   ) throws -> URLRequest {
-    guard selection.provider == .chatGPT, selection.model.transport == .responses else {
-      throw Problem("Responses API visual requests require a ChatGPT model selection.")
+    guard selection.model.transport == .responses else {
+      throw Problem("Responses API visual requests require a ChatGPT or OpenAI model selection.")
     }
     guard visualFrame.account == selection.account,
       visualFrame.provider == selection.provider,
@@ -2415,7 +2415,8 @@ public enum VisualRequestBuilder {
       "stream": true,
     ]
     ResponsesRequestBuilder.applyOptions(
-      to: &body, modelID: selection.modelID, effort: effort, cacheKey: cacheKey, isFast: isFast)
+      to: &body, modelID: selection.modelID, effort: effort, cacheKey: cacheKey,
+      isFast: isFast && selection.provider == .chatGPT)
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
@@ -2483,14 +2484,14 @@ public enum VisualRequestBuilder {
     canSendImage: (@Sendable () -> Bool)?, transport: any HTTPTransport,
     onUse: @escaping @Sendable (_ use: TokenUse?, _ bytes: Int) -> Void
   ) async throws -> (String, tokens: Int, TokenUse?) {
-    let token = try credential.bearerToken()
+    let secrets = credential.secrets
     switch selection.model.transport {
     case .chatCompletions, .messages, .openResponses:
       if !ImageInputSupport.isUsable(for: selection.modelID) {
         ResponseTimingHook.onImageSent?(false)
         throw FallbackToTextOnly()
       }
-      let useStream = selection.model.transport == .chatCompletions
+      let useStream = Planner.canStream(selection.model)
         && (ResponseTimingHook.onTextDelta != nil || ResponseTimingHook.onFirstTextDelta != nil)
       let request = try chatCompletionsRequest(
         system: system,
@@ -2511,14 +2512,16 @@ public enum VisualRequestBuilder {
       ResponseTimingHook.onImageSent?(true)
       if useStream {
         let result = try await Planner.readChatCompletionsStream(
-          request, selection, secrets: [token], transport: transport, limits: .default,
+          request, selection, secrets: secrets, transport: transport, limits: .default,
           onUse: { if let use = $0 { onUse(use, 0) } },
           onHTTPError: { status, errorBody, _ in
             if ImageInputSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID) {
               ResponseTimingHook.onImageSent?(false)
               throw FallbackToTextOnly()
             }
-            if StreamOptionsSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID) {
+            if StreamOptionsSupport.noteRefusal(status: status, body: errorBody, of: selection.modelID)
+              || ReasoningEffort.isRefusal(status: status, body: errorBody, of: selection.modelID)
+            {
               // Never resend a `.once` frame after an HTTP 400; fall back to text-only instead.
               if visualFrame.isOneTime || (canSendImage.map { !$0() } ?? false) {
                 ResponseTimingHook.onImageSent?(false)
@@ -2535,7 +2538,7 @@ public enum VisualRequestBuilder {
                 stream: true
               )
               return try await Planner.readChatCompletionsStream(
-                retryReq, selection, secrets: [token], transport: transport, limits: .default,
+                retryReq, selection, secrets: secrets, transport: transport, limits: .default,
                 onUse: { if let use = $0 { onUse(use, 0) } })
             }
             return nil
@@ -2554,7 +2557,7 @@ public enum VisualRequestBuilder {
           data: data,
           provider: selection.provider,
           modelID: selection.modelID,
-          secrets: [token],
+          secrets: secrets,
           retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
         )
       }

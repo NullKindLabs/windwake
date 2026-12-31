@@ -258,8 +258,8 @@ public enum ReasoningEffort {
   }
   /// True when this answer means that the request was turned down only for the setting.
   static func isRefusal(status: Int, body: Data, of modelID: String) -> Bool {
-    guard status == 400, String(decoding: body.prefix(4096), as: UTF8.self).lowercased().contains("reasoning")
-    else { return false }
+    let text = String(decoding: body.prefix(4096), as: UTF8.self).lowercased()
+    guard status == 400 || status == 422, text.contains("reasoning") || text.contains("effort") else { return false }
     lock.withLock { _ = refusedBy.insert(modelID) }
     return true
   }
@@ -354,8 +354,8 @@ public enum ResponsesRequestBuilder {
     isFast: Bool = false,
     timeoutInterval: TimeInterval = HTTPStreamLimits.defaultRequestTimeout
   ) throws -> URLRequest {
-    guard selection.provider == .chatGPT, selection.model.transport == .responses else {
-      throw Problem("Responses API requires a ChatGPT model selection.")
+    guard selection.model.transport == .responses else {
+      throw Problem("Responses API requires a ChatGPT or OpenAI model selection.")
     }
     guard TrustedEndpointPolicy.isTrustedOpenAIAPIURL(endpoint) else {
       throw CatalogError.untrustedEndpoint("Responses endpoint is untrusted.")
@@ -381,7 +381,10 @@ public enum ResponsesRequestBuilder {
       "store": false,
       "stream": true,
     ]
-    applyOptions(to: &body, modelID: selection.modelID, effort: effort, cacheKey: cacheKey, isFast: isFast)
+    applyOptions(
+      to: &body, modelID: selection.modelID, effort: effort, cacheKey: cacheKey,
+      // A plan lets one use it up faster. With a key it would cost twice as much.
+      isFast: isFast && selection.provider == .chatGPT)
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     return req
   }
@@ -452,6 +455,7 @@ public struct ResponsesSSEParser: Sendable {
   private static let safeMediaTypeChars = CharacterSet(
     charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789!#$&^_.+-/")
 
+  private let provider: Provider
   private var currentEvent: String?
   private var dataLines: [String] = []
   private var currentEventDataBytes = 0
@@ -519,8 +523,10 @@ public struct ResponsesSSEParser: Sendable {
   public init(
     secrets: [String] = [],
     contentType: String? = nil,
-    limits: ResponsesStreamLimits
+    limits: ResponsesStreamLimits,
+    provider: Provider = .chatGPT
   ) {
+    self.provider = provider
     self.secrets = secrets
     self.contentType = Self.sanitizedContentType(contentType)
     self.maxEventBytes = max(1, limits.maxEventBytes)
@@ -1037,10 +1043,10 @@ public struct ResponsesSSEParser: Sendable {
       || code == "quota_exceeded"
       || code == "rate_limit_exceeded"
     {
-      return CatalogError.quotaExhausted(.chatGPT, message)
+      return CatalogError.quotaExhausted(provider, message)
     }
     if code == "model_not_found" {
-      return CatalogError.unavailableModel("selected model", .chatGPT)
+      return CatalogError.unavailableModel("selected model", provider)
     }
     if let message {
       if message.localizedCaseInsensitiveContains("nothing was executed") {
@@ -1309,10 +1315,11 @@ public enum ResponsesClient {
           cacheKey: cacheKey, isFast: false, allowRetry: false, transport: transport, limits: limits)
       }
       throw ProviderHTTPErrorClassifier.error(
-        statusCode: http.statusCode, data: err, provider: .chatGPT, modelID: selection.modelID,
+        statusCode: http.statusCode, data: err, provider: selection.provider, modelID: selection.modelID,
         secrets: [token], retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"))
     }
-    var parser = ResponsesSSEParser(secrets: [token], contentType: http.value(forHTTPHeaderField: "Content-Type"), limits: limits)
+    var parser = ResponsesSSEParser(secrets: [token], contentType: http.value(forHTTPHeaderField: "Content-Type"), limits: limits,
+      provider: selection.provider)
     var completed: ResponsesCompletion?
     do {
       for try await line in lines {
@@ -1540,7 +1547,7 @@ public enum ResponsesClient {
           throw ImageSendWithdrawn()
         }
         // Record refused optional fields before deciding whether retrying with image is allowed.
-        let refusedReasoning = ReasoningEffort.value(effort, for: selection.modelID) != nil
+        let refusedReasoning = effort != nil
           && ReasoningEffort.isRefusal(status: http.statusCode, body: errorBody, of: selection.modelID)
         let used = SpeedField.allCases.filter {
           $0.isUsable(for: selection.modelID) && ($0 == .tier ? isFast : cacheKey != nil)
@@ -1570,7 +1577,7 @@ public enum ResponsesClient {
         throw ProviderHTTPErrorClassifier.error(
           statusCode: http.statusCode,
           data: errorBody,
-          provider: .chatGPT,
+          provider: selection.provider,
           modelID: selection.modelID,
           secrets: [token],
           retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
@@ -1580,7 +1587,8 @@ public enum ResponsesClient {
       var parser = ResponsesSSEParser(
         secrets: [token],
         contentType: http.value(forHTTPHeaderField: "Content-Type"),
-        limits: limits
+        limits: limits,
+        provider: selection.provider
       )
       defer {
         parserStats = parser.stats

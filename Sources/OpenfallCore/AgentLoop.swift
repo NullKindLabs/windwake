@@ -195,7 +195,7 @@ public struct OpenCodeBrain: AgentBrain {
   }
 
   public func prepare() async {
-    await Planner.connect(to: selection.provider, transport: transport)
+    await Planner.connect(to: selection.account, transport: transport)
   }
 }
 

@@ -19,7 +19,7 @@ public struct TokenUse: Equatable, Sendable {
 }
 
 /// US dollars for a million tokens.
-public struct ModelPrice: Equatable, Sendable {
+public struct ModelPrice: Equatable, Codable, Sendable {
   public let input: Double
   public let cached: Double
   public let output: Double
@@ -31,11 +31,20 @@ public struct ModelPrice: Equatable, Sendable {
   /// reached too soon rather than too late.
   static let unknown = ModelPrice(input: 12.5, cached: 1, output: 50)
 
+  static let nothing = ModelPrice(input: 0, cached: 0, output: 0)
+
+  /// What the provider's own list says goes first. What a server of the user's own costs is not
+  /// Windwake's to guess.
+  static func of(_ selection: ModelSelection) -> (price: ModelPrice, isKnown: Bool) {
+    if selection.provider == .own { return (nothing, true) }
+    return selection.model.price.map { ($0, true) } ?? of(selection.modelID)
+  }
+
   /// The price of `model`, and whether it is known. A name goes by the longest entry it begins with, so
   /// that a dated version costs what its model costs.
   static func of(_ model: String) -> (price: ModelPrice, isKnown: Bool) {
     let name = (model.split(separator: "/").last.map(String.init) ?? model).lowercased()
-    if name.hasSuffix("-free") { return (ModelPrice(input: 0, cached: 0, output: 0), true) }
+    if name.hasSuffix("-free") { return (nothing, true) }
     var best: (key: String, price: ModelPrice)?
     for (key, price) in table where name == key || name.hasPrefix(key + "-") {
       // "gpt-6-sol-pro" is not "gpt-6-sol": only a date or a size of the same thing may follow.
@@ -283,7 +292,7 @@ public final class Spending: @unchecked Sendable {
     if today.day != key { today = SpendingDay(day: key) }
   }
 
-  static func isPlan(_ provider: Provider) -> Bool { provider != .console }
+  static func isPlan(_ provider: Provider) -> Bool { provider == .go || provider == .chatGPT }
 
   /// Throws when nothing more may be asked of `provider` today.
   public func check(_ provider: Provider) throws { try lock.withLock { try look(provider) } }
@@ -295,13 +304,13 @@ public final class Spending: @unchecked Sendable {
   }
 
   func note(_ use: TokenUse, of model: String, from provider: Provider) {
-    lock.withLock { count(use, of: model, from: provider) }
+    lock.withLock { count(use, at: ModelPrice.of(model), from: provider) }
   }
   /// Saved before the lock is let go, so that two replies at once cannot be saved the wrong way round.
-  private func count(_ use: TokenUse, of model: String, from provider: Provider) {
+  private func count(_ use: TokenUse, at price: (price: ModelPrice, isKnown: Bool), from provider: Provider) {
     guard isOn else { return }
     turn()
-    let (price, isKnown) = ModelPrice.of(model)
+    let (price, isKnown) = price
     let cost = price.cost(of: use)
     if Self.isPlan(provider) { today.planned += cost } else { today.paid += cost }
     if !isKnown { today.isGuess = true }
@@ -338,8 +347,9 @@ public final class Spending: @unchecked Sendable {
     _ selection: ModelSelection, sent: Int, wasted: () -> TokenUse? = { nil },
     _ ask: () async throws -> (Reply, TokenUse?)
   ) async throws -> Reply {
-    let expected = ModelPrice.of(selection.modelID).price.cost(of: TokenUse(input: sent / 4 + 1, output: 600))
-    let isSetAside = try await reserve(expected, for: selection.provider)
+    let price = ModelPrice.of(selection)
+    let expected = price.price.cost(of: TokenUse(input: sent / 4 + 1, output: 600))
+    let isSetAside = selection.provider == .own ? false : try await reserve(expected, for: selection.provider)
     /// Counts what it did cost and gives back what was set aside, both at once.
     func settle(_ use: TokenUse?) {
       lock.withLock {
@@ -347,7 +357,7 @@ public final class Spending: @unchecked Sendable {
           requests -= 1
           underWay = requests == 0 ? 0 : max(0, underWay - expected)
         }
-        if let use { count(use, of: selection.modelID, from: selection.provider) }
+        if let use { count(use, at: price, from: selection.provider) }
       }
     }
     do {

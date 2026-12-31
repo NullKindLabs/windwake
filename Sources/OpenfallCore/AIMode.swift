@@ -19,6 +19,11 @@ public final class CloudGate: @unchecked Sendable {
 
   private let lock = NSLock()
   private var closed = false
+  /// Every place of a provider, and the servers of the user's own that are not on this Mac.
+  private var hosts: Set<String> = Set(
+    ProviderPlace.all.values.map(\.host) + [
+      TrustedEndpointPolicy.openCodeHost, TrustedEndpointPolicy.openAIAPIHost, TrustedEndpointPolicy.openAIAuthHost,
+    ])
 
   public var isClosed: Bool { lock.withLock { closed } }
 
@@ -34,9 +39,13 @@ public final class CloudGate: @unchecked Sendable {
   func check(_ url: URL?) throws {
     guard isClosed else { return }
     let host = url?.host()?.lowercased() ?? ""
-    let providers = [
-      TrustedEndpointPolicy.openCodeHost, TrustedEndpointPolicy.openAIAPIHost, TrustedEndpointPolicy.openAIAuthHost,
-    ]
+    let providers = lock.withLock { hosts }
     if providers.contains(where: { host == $0 || host.hasSuffix("." + $0) }) { throw Problem(Self.explanation) }
+  }
+
+  /// Known from the moment its address is made, so before anything can be sent there.
+  func close(forHost host: String?) {
+    guard let host = host?.lowercased() else { return }
+    lock.withLock { _ = hosts.insert(host) }
   }
 }
