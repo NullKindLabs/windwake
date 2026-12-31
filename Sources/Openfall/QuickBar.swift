@@ -568,7 +568,7 @@ import SwiftUI
       return true
     }
     mic.live.vocabulary = { [weak self] in
-      let controls = ["Stop", "Cancel", "Never mind", "Do it", "Yes", "No"]
+      let controls = ["Stop", "Cancel", "Never mind", "Do it", "Yes", "No", "Show numbers", "Hide numbers"]
       return controls + OwnWords.shared.vocabulary + (self?.spokenNames.vocabulary ?? [])
     }
     mic.onPartialDisplayCleared = { [weak self] _ in self?.clearPartialTranscript() }
@@ -1803,6 +1803,7 @@ import SwiftUI
       isDismissedWhileActive = false
     case .thinking:
       ReadAloud.shared.stop()
+      if ScreenNumbers.shared.count > 0 { ScreenNumbers.shared.hide() }
       isResultFolded = false
       instantResult = nil
       hasFailedAtOnce = false
@@ -4443,18 +4444,20 @@ import SwiftUI
   }
 
   @ObservationIgnored private var lastScreenOrderCache: (
-    request: String, hasUndo: Bool, hasDrawing: Bool, appCount: Int, order: ScreenOrder?
+    request: String, hasUndo: Bool, hasDrawing: Bool, numbers: Int, appCount: Int, order: ScreenOrder?
   )?
   @ObservationIgnored private var screenOrderRequestID: UInt64 = 0
 
   private func screenOrder(for request: String) -> ScreenOrder? {
     let hasUndo = WindowArranger.shared.hasUndo
     let hasDrawing = !Sketch.shared.isEmpty
+    let numbers = ScreenNumbers.shared.count
     let appCount = Desktop.apps.count
     if let cached = lastScreenOrderCache,
       cached.request == request,
       cached.hasUndo == hasUndo,
       cached.hasDrawing == hasDrawing,
+      cached.numbers == numbers,
       cached.appCount == appCount
     {
       return cached.order
@@ -4463,11 +4466,12 @@ import SwiftUI
     let order = ScreenOrder.parse(
       request,
       hasUndo: hasUndo,
-      hasDrawing: hasDrawing
+      hasDrawing: hasDrawing,
+      numbers: numbers
     ) { raw in
       AppNames.openTarget(raw, installedApps: installed)
     }
-    lastScreenOrderCache = (request, hasUndo, hasDrawing, appCount, order)
+    lastScreenOrderCache = (request, hasUndo, hasDrawing, numbers, appCount, order)
     return order
   }
 
@@ -4499,6 +4503,9 @@ import SwiftUI
     case .undoArrange: "Restoring windows…"
     case .clearDrawing: "Clearing drawing…"
     case .undoDrawing: "Undoing drawing…"
+    case .number(.show): "Numbering…"
+    case .number(.hide): "Hiding numbers…"
+    case .number: "Clicking…"
     }
     message = working
     releaseKeyboard()
@@ -4523,6 +4530,14 @@ import SwiftUI
             isDone: undone,
             text: undone ? "Undid the last drawing." : "There is no drawing to undo.")
         }()
+      case .number(.show): await ScreenNumbers.shared.show()
+      case .number(.hide):
+        {
+          ScreenNumbers.shared.hide()
+          return ScreenToolResult(isDone: true, text: "Numbers are gone.")
+        }()
+      case .number(.click(let number)): await ScreenNumbers.shared.click(number, opens: false)
+      case .number(.open(let number)): await ScreenNumbers.shared.click(number, opens: true)
       }
       self.onInstant?(request, result.text)
       // Only the latest order may change what the bar says now.

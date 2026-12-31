@@ -7,14 +7,17 @@ public enum ScreenOrder: Equatable, Sendable {
   case undoArrange
   case clearDrawing
   case undoDrawing
+  case number(NumberOrder)
 
   /// Parses `text` using `resolve` to map spoken app names to installed app names.
   /// Returns nil whenever any word is not part of a known window or drawing order.
-  /// Undo and clear orders only match when we actually have something to undo or clear.
+  /// Undo and clear orders only match when we actually have something to undo or clear, and numbers
+  /// only up to `numbers`, which is how many are on screen.
   public static func parse(
     _ text: String,
     hasUndo: Bool = false,
     hasDrawing: Bool = false,
+    numbers: Int = 0,
     resolve: (String) -> String?
   ) -> ScreenOrder? {
     guard text.count <= 200, !text.contains(where: \.isNewline) else { return nil }
@@ -47,6 +50,7 @@ public enum ScreenOrder: Equatable, Sendable {
     if clearDrawingPhrases.contains(collapsed) { return hasDrawing ? .clearDrawing : nil }
     if undoDrawingPhrases.contains(collapsed) { return hasDrawing ? .undoDrawing : nil }
     if undoArrangePhrases.contains(collapsed) { return hasUndo ? .undoArrange : nil }
+    if let order = NumberOrder.parse(collapsed, shown: numbers) { return .number(order) }
 
     if let allPattern = parseAllWindows(collapsed) {
       return .arrange(.all(allPattern))
