@@ -116,6 +116,9 @@ jobs:
           ./scripts/build-speech-helper.sh --out .build/speech-bundle
           ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64 --require-parakeet
 
+      - name: Fetch the pinned llama.cpp runtime for the on-device model (no model weights)
+        run: ./scripts/fetch-local-ai.sh .build/local-ai
+
       # Only this step reads the signing secrets. Pull-request CI has none.
       - name: Load the signing certificate
         env:
@@ -128,6 +131,8 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
           DIST_DIR: ${{ github.workspace }}/dist
           WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
+          # Named, so that a build without it fails instead of only warning.
+          WINDWAKE_LOCAL_AI_DIR: ${{ github.workspace }}/.build/local-ai
         run: |
           set -euo pipefail
           ./scripts/build-app.sh

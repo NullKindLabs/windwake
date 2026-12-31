@@ -145,10 +145,15 @@ jobs:
           ./scripts/build-speech-helper.sh --out .build/speech-bundle
           ./scripts/verify-speech-bundle.sh .build/speech-bundle --expected-arch arm64 --require-parakeet
 
+      - name: Fetch the pinned llama.cpp runtime for the on-device model (no model weights)
+        run: ./scripts/fetch-local-ai.sh .build/local-ai
+
       - name: Build release app, DMG and SHA256SUMS.txt (build only)
         env:
           DIST_DIR: ${{ github.workspace }}/dist
           WINDWAKE_SPEECH_DIR: ${{ github.workspace }}/.build/speech-bundle
+          # Named, so that a build without it fails instead of only warning.
+          WINDWAKE_LOCAL_AI_DIR: ${{ github.workspace }}/.build/local-ai
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
