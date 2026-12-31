@@ -137,7 +137,7 @@ def check_core_contracts() -> None:
 
     # Ensure VisualRequestBuilder enforces trusted endpoint policy and provider match.
     for token in (
-        "TrustedEndpointPolicy.isTrusted(url: url, for: selection.provider)",
+        "TrustedEndpointPolicy.isTrusted(url: url, for: selection.account)",
         "TrustedEndpointPolicy.isTrustedOpenAIAPIURL(endpoint)",
         "visualFrame.account == selection.account",
         "visualFrame.provider == selection.provider",

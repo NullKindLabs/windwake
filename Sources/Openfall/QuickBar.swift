@@ -404,6 +404,9 @@ import SwiftUI
     return agentOrigin()
   }
 
+  /// The answer to a request by voice may be read aloud; no other.
+  @ObservationIgnored private var isSpokenTask = false
+
   var isTaskActive: Bool {
     isAgentActive?() == true || task?.state.isActive == true
   }
@@ -499,6 +502,7 @@ import SwiftUI
     self.mic = MicListener(speech: speech)
     railPlace = (isCheck ? nil : UserDefaults.standard.string(forKey: "railPlace").flatMap(RailPlace.init(saved:))) ?? RailPlace()
     let defaults = UserDefaults.standard
+    if !isCheck { _ = MyWords.shared }
     usesHotKey = isCheck ? false : defaults.object(forKey: "quickBarHotKey") as? Bool ?? true
     listensForName = isCheck ? false : defaults.bool(forKey: "listenForName")
     localPredictionEnabled = isCheck ? false : (defaults.object(forKey: "localPredictionEnabled") as? Bool ?? true)
@@ -565,7 +569,7 @@ import SwiftUI
     }
     mic.live.vocabulary = { [weak self] in
       let controls = ["Stop", "Cancel", "Never mind", "Do it", "Yes", "No"]
-      return controls + (self?.spokenNames.vocabulary ?? [])
+      return controls + OwnWords.shared.vocabulary + (self?.spokenNames.vocabulary ?? [])
     }
     mic.onPartialDisplayCleared = { [weak self] _ in self?.clearPartialTranscript() }
     mic.onTranscript = { [weak self] transcript in
@@ -849,6 +853,7 @@ import SwiftUI
   /// Hides the overlay and stops foreground listening WITHOUT stopping an active task
   /// or discarding queued instructions.
   func dismiss() {
+    ReadAloud.shared.stop()
     if isWatching { return releaseKeyboard() }
     if early != nil { stopActiveTask(reason: "Stopped before the end of your request.") }
     pauseStart()
@@ -899,6 +904,7 @@ import SwiftUI
     if !previousNotice.isEmpty, message == previousNotice {
       message = ""
     }
+    ReadAloud.shared.stop()
     stopHooksHandledByCaller = true
     defer { stopHooksHandledByCaller = false }
     if let task, task.state.isActive {
@@ -946,6 +952,7 @@ import SwiftUI
 
   /// Ends listening too. When a task is running, dismisses the overlay while letting it continue.
   func close() {
+    ReadAloud.shared.stop()
     // Nobody is watched out of sight.
     if isWatching { return releaseKeyboard() }
     if isTaskActive {
@@ -1534,6 +1541,7 @@ import SwiftUI
   /// Stops at once when the live recognizer hears "stop"/"cancel" (even on a quiet or sensitive
   /// burst while a task runs). Runs at most once per utterance ID (guarded in `MicListener`).
   private func handleLiveStop(id: UUID, text: String) {
+    ReadAloud.shared.stop()
     clearSearchingMessage()
     clearPendingReview()
     cancelPendingLocalActions()
@@ -1794,6 +1802,7 @@ import SwiftUI
       busyNotice = ""
       isDismissedWhileActive = false
     case .thinking:
+      ReadAloud.shared.stop()
       isResultFolded = false
       instantResult = nil
       hasFailedAtOnce = false
@@ -1821,7 +1830,9 @@ import SwiftUI
         isDismissedWhileActive = false
         show(takesKeyboard: false)
       }
-    case .finished:
+    case .finished(let answer):
+      if isSpokenTask { ReadAloud.shared.read(answer) }
+      isSpokenTask = false
       activeRedirect = nil
       busyNotice = ""
       isDismissedWhileActive = false
@@ -4247,6 +4258,7 @@ import SwiftUI
       listenAgain()
       return
     }
+    if early != nil || !isTaskActive { isSpokenTask = early != nil || isSpokenRequest }
     if early != nil, isTaskActive { return finishEarly(request) }
     if isTaskActive {
       let disposition = submitBusyInstruction(

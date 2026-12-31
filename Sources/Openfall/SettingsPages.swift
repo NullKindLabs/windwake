@@ -134,6 +134,7 @@ struct SettingsForm: View {
       Text("While the bar is listening, talk nearby that sounds like a request can start one. Stop remains available while you speak. Partial words are shown only as a draft. In patient mode nothing starts until you finish. Dismiss hides the bar without stopping a task; Stop halts the task.")
         .foregroundStyle(.secondary)
     }
+    OwnVoiceSection(bar: bar)
     SpeechSettingsSection(service: model.speech)
   }
 

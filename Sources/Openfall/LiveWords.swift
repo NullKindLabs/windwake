@@ -10,7 +10,7 @@ import Speech
 @MainActor final class LiveWords {
   struct Update {
     let utteranceID: UUID
-    let text: String
+    var text: String
     /// How far into the phrase the words reach.
     let heardSeconds: Double
     /// Lowest per-word confidence reported by macOS (`transcriptionConfidence`), or nil if absent.

@@ -635,6 +635,11 @@ import OpenfallCore
     }
   }
 
+  /// The user chose another microphone.
+  func changeInput() {
+    if isOn { reopenInputAfterStall(id: session) }
+  }
+
   private func reopenInputAfterStall(id: Int) {
     guard isOn, session == id else { return }
     close()
@@ -699,6 +704,7 @@ import OpenfallCore
 
   private func open(_ id: Int) throws {
     let engine = AVAudioEngine()
+    Microphones.useChosen(for: engine)
     let format = engine.inputNode.outputFormat(forBus: 0)
     guard format.sampleRate > 0, format.channelCount > 0,
       let stream = Self.tap(engine.inputNode, format)
@@ -1139,7 +1145,17 @@ import OpenfallCore
     return false
   }
 
-  private func liveWordsChanged(_ update: LiveWords.Update) {
+  /// Every text of a recognizer comes by here first: nothing of Windwake's own voice counts, and what
+  /// the user taught is put right.
+  private func understood(_ text: String) -> String? {
+    if ReadAloud.shared.isOwnVoice(text) { return nil }
+    return OwnWords.shared.applied(to: text)
+  }
+
+  private func liveWordsChanged(_ heard: LiveWords.Update) {
+    guard let text = understood(heard.text) else { return }
+    var update = heard
+    update.text = text
     ensureUtterance(update.utteranceID)
     // Closed, already-stopped, or obsolete utterances never act. Allow a late `isLast` from the
     // phrase that ended just before the current one so its instant path is not lost.
@@ -1528,10 +1544,10 @@ import OpenfallCore
           timeout: partialTimeout
         )
       }
-      guard !Task.isCancelled else { return nil }
+      guard !Task.isCancelled, let text = understood(transcript.text) else { return nil }
       let elapsedMs = UInt64(max(0, (ContinuousClock.now - started) / .milliseconds(1)))
       return PartialDecodeResult(
-        transcript: transcript,
+        transcript: transcript.with(text: text),
         elapsedMs: transcript.totalElapsedMs ?? elapsedMs
       )
     } catch {
@@ -1976,7 +1992,8 @@ import OpenfallCore
           )
         }
         if Task.isCancelled { return .cancelled }
-        return .success(transcript)
+        guard let text = understood(transcript.text) else { return .noSpeech }
+        return .success(transcript.with(text: text))
       } catch is CancellationError {
         return .cancelled
       } catch SpeechError.cancelled {
